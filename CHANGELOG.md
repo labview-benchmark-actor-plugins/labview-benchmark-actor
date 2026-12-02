@@ -39,6 +39,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   prints one warning naming the base tag to use. `--no-tools` offers the local model no tools (no `tools` key,
   `toolsOffered: []`; it cannot be combined with `--allow-tool`). The comparison block adds `promptTokens`
   on both sides, `firstAnswerMs`, local `thinkingChars` and reference `reasoningChars`.
+- User Guide §3.3 and the glossary make Measurement Data Viewer (`wovalab.tdms-viewer`) release 0.6.0 the
+  canonical tool for a person to review TDMS files made from captures. They pin the `.vsix` SHA-256, say to
+  turn off its **Auto Update**, and state that the mprr transport files named `.tdms` (`VHTRSEG1` segments,
+  `DPKT2000` dual packets) are not TDMS and do not open in it (#147).
 
 ### Fixed
 
