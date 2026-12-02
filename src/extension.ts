@@ -11,7 +11,7 @@ import { ActiveCapturePlane, ActiveCaptureState, buildActiveCaptureSession, newC
 import { exportCaptureClip, parseClipArgs } from './captureClip';
 import { appendCaptureMarker, MarkerImageGrabFn, resolveCaptureDir } from './captureMarkers';
 import { GpuSampler, nvidiaSmiRunner, startGpuSampler } from './gpuSamples';
-import { assembleCaptureFromDir, CaptureBuilder, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
+import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
 import { ffmpegRunnable, resolveFfmpegCommand } from './captureHost';
 import { registerHumanTasks } from './humanTasks';
 import { resolveLbabusExecutable } from './lbabusPath';
@@ -30,7 +30,7 @@ import {
 } from './capturePlatform';
 
 // Re-exported: these moved into vscode-free modules shared with the local-model loop CLI (#134 slice 4).
-export { assembleCaptureFromDir, AssembleCaptureExtras, readResourceSamples } from './captureAssemble';
+export { assembleCaptureFromDir, AssembleCaptureExtras, frameFilesInSequence, readResourceSamples } from './captureAssemble';
 export { ffmpegRunnable } from './captureHost';
 export const samplerScript = windowsSamplerScript;
 
@@ -1441,7 +1441,7 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
         windowsHide: true,
       });
       const startSeconds = Date.parse(cap.startedAt) / 1000;
-      readdirSync(cap.dir).filter((name) => /^frame-\d+\.png$/.test(name)).sort().forEach((name, index) => {
+      frameFilesInSequence(readdirSync(cap.dir)).forEach((name, index) => {
         const timestamp = startSeconds + index / 12;
         utimesSync(path.join(cap.dir, name), timestamp, timestamp);
       });

@@ -135,6 +135,7 @@ progressively.
 | LBA-REQ-104 | The system shall verify a fork's wiki-submission issue against upstream's own test definitions, treating fork content strictly as data, and label it attested or not-attested, with a partner allow-list, held outside the repository, that rejects everything while unset or empty. | Only evidence that upstream re-verified without running fork code may be called attested (#112). | `scripts/wiki_submission.py` rejects an unlisted submitter first, then oversize, malformed, tampered, traversing or unknown-test submissions, and accepts a matching one, in offline fixtures; an unset or garbage allow-list rejects all, and a canary login never appears in any output or in the tree. | `node test/wiki-submission.mjs` (T-104). |
 | LBA-REQ-105 | The system shall correlate a local capture's GPU samples, agent cues and screen frames on the capture's own time base and export the frames between two markers as a local clip, returning only metadata over MCP. | A local model needs the GPU load, its own cues and the screen between two instants on one clock, without screen pixels leaving the machine (#134). | GPU samples are taken from the nvidia-smi timestamp column at the existing cadence, or recorded unavailable with a reason; `add_capture_marker` and automatic GPU cues reuse the user-click nearest-frame grab; `export_capture_clip` and the Export Clip command write an H.264 MP4 and a receipt inside the capture. | Host-free parser, cue, clip-plan, CLI, MCP and viewer fixtures in `npm test`; a real nvidia-smi parse and a real ffmpeg clip are recorded on the PR. |
 | LBA-REQ-106 | The system shall run one local-model loop without an editor: record a desktop or test-source capture in the extension's format with CPU/RAM and GPU samples, send a prompt to a local Ollama model through the MCP bridge, mark prompt sent, first token, response done and the GPU edges, export a clip around them, and print one metadata-only receipt. | The operator needs to see what a local model does to the GPU and the screen in one command on the machine that holds the screen, Windows first, without VS Code (#134 slice 4). | `node out/mcp/localModelLoop.js` writes `run-<uuid>/capture.json` with the extension's frames, samples and markers, three loop cues and the automatic GPU cues, `clips/clip-<from>-<to>.mp4` from the earliest of prompt sent and the first GPU cue minus 1 s to response done plus 1 s, and one JSON receipt; each prerequisite failure has its own message and exit code. | Host-free argument, planning, Ollama-stream, cue-order and receipt fixtures in `npm test`; a real run with a local Ollama, nvidia-smi and ffmpeg is recorded on the PR. |
+| LBA-REQ-107 | The system shall order a capture's frames by the number in `frame-<n>.png`, never by the file name. | ffmpeg's `frame-%05d.png` is a minimum width, so frame 100,000 (8,333.25 s at 12 fps) is `frame-100000.png`; a text sort puts it before `frame-99998.png` and gives every later frame the wrong index and earlier frames negative `tMs` (#1). | A capture folder holding `frame-99998.png` to `frame-100001.png` assembles in that order with `index` 0 to 3 and rising `tMs`; other names are skipped and equal numbers fall back to the name. | Test (T-107) |
 
 ---
 
@@ -3276,6 +3277,29 @@ progressively.
 - Verification: `node test/local-model-loop.mjs` and `node test/local-model-loop-reference.mjs` (T-106,
   including a sentinel token grepped in every output and artifact of a full loop against a fake SSE server); a real loop with a local Ollama, nvidia-smi and
   ffmpeg on a LINUX workstation is recorded on the pull request. The Windows laptop run is to be proven.
+
+### LBA-REQ-107: Frames keep their numeric order past frame 99,999
+
+- Status: Proven
+- Area: Actor / run-result (capture frame order)
+- Statement: The system shall order a capture's frames by the number in `frame-<n>.png`, never by the file name.
+- Rationale: Captures name frames `frame-%05d.png`. ffmpeg treats the width as a minimum, so after
+  `frame-99999.png` (8,333.25 s at 12 fps) it writes `frame-100000.png`, and its image2 muxer has no wrap
+  option. A text sort puts `frame-100000.png` between `frame-10000.png` and `frame-10001.png`: in a
+  120,000-frame capture 110,000 frames get the wrong `index`, and the frames before the boundary get
+  negative `tMs` (#1).
+- Acceptance Criteria:
+  - `frameFilesInSequence` (src/captureAssemble.ts) keeps only `frame-<n>.png` names and orders them by n,
+    comparing digits without leading zeros so no length overflows; equal numbers fall back to the name.
+  - `assembleCaptureFromDir` and the Wayland finalize step (which re-times frames by position) both use it.
+  - A capture folder holding `frame-99998.png` to `frame-100001.png` assembles in that order with `index`
+    0 to 3 and `tMs` 0, 1000, 2000, 3000.
+  - A Wayland finalize whose recording decodes to `frame-99998.png` to `frame-100001.png` gives them
+    modification times 1/12 s apart in that order.
+- Verification: `node test/extension-activation.mjs` (T-107). With the text sort restored, the same test
+  fails with `frame-100000.png@0, frame-100001.png@1000, frame-99998.png@-2000, frame-99999.png@-1000`,
+  and with the text sort restored in the Wayland finalize step the frame times come out
+  `0.0, 83.3, -166.7, -83.3` ms.
 
 ## Traceability (requirement → architecture view / test)
 

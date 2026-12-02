@@ -636,6 +636,29 @@ try {
     rmSync(capDir, { recursive: true, force: true });
     rmSync(capEmpty, { recursive: true, force: true });
 
+    // LBA-REQ-107: past frame 99,999 ffmpeg's `frame-%05d.png` writes frame-100000.png, which a text sort puts
+    // before frame-99998.png. Frames keep their numeric order, so index and tMs rise together across it.
+    assert(
+      JSON.stringify(ext.frameFilesInSequence(['frame-100000.png', 'notes.txt', 'frame-10001.png', 'frame-1.png', 'frame-99999.png', 'frame-x.png', 'frame-00001.png', 'frame-10000.png']))
+        === JSON.stringify(['frame-00001.png', 'frame-1.png', 'frame-10000.png', 'frame-10001.png', 'frame-99999.png', 'frame-100000.png']),
+      'frameFilesInSequence orders frame-<n>.png by n, skips other names and breaks equal numbers by name'
+    );
+    const capOrder = join(tmpdir(), 'lba-test-capture-order-xyz');
+    rmSync(capOrder, { recursive: true, force: true });
+    mkdirSync(capOrder, { recursive: true });
+    const boundary = ['frame-99998.png', 'frame-99999.png', 'frame-100000.png', 'frame-100001.png'];
+    boundary.forEach((name, i) => {
+      writeFileSync(join(capOrder, name), 'x'.repeat(100 + i));
+      utimesSync(join(capOrder, name), 1_700_000_000 + i, 1_700_000_000 + i);
+    });
+    const orderRec = ext.assembleCaptureFromDir(capOrder, capBuilder);
+    assert(
+      orderRec.frames.map((f) => f.image).join(',') === boundary.join(',')
+        && orderRec.frames.every((f, i) => f.index === i && f.tMs === i * 1000),
+      `frames across 99,999 -> 100,000 assemble in capture order, got ${orderRec.frames.map((f) => `${f.image}@${f.tMs}`).join(',')}`
+    );
+    rmSync(capOrder, { recursive: true, force: true });
+
     // PerformanceCounter sampler script: CPU %, used RAM (TotalVisible - Available), disk % busy, AND
     // per-physical-disk write/read throughput; plus a single-quote-escaped out path (no injection).
     const script = ext.samplerScript("C:\\lba\\res'ources.jsonl");
@@ -1076,9 +1099,15 @@ try {
         process.env.XDG_SESSION_TYPE = 'wayland';
         configStore.labviewPath = process.execPath;
         configStore.ffmpegPath = process.execPath;
-        execFileHandler = (file) => file === 'xdpyinfo'
-          ? { stdout: '  dimensions:    1280x800 pixels (338x211 millimeters)\n' }
-          : { stdout: '' };
+        // LBA-REQ-107: the GNOME recording's frames cross 99,999 -> 100,000, so the re-time must follow the number.
+        const waylandBoundary = ['frame-99998.png', 'frame-99999.png', 'frame-100000.png', 'frame-100001.png'];
+        execFileHandler = (file, args) => {
+          if (file === 'xdpyinfo') return { stdout: '  dimensions:    1280x800 pixels (338x211 millimeters)\n' };
+          if (Array.isArray(args) && args.includes('fps=12')) {
+            for (const name of waylandBoundary) writeFileSync(join(dirname(args.at(-1)), name), 'x');
+          }
+          return { stdout: '' };
+        };
         const captureRoot = join(gsRoot, 'captures');
         const dirsBefore = existsSync(captureRoot) ? readdirSync(captureRoot).length : 0;
         const spawnsBefore = spawnCalls.length;
@@ -1099,8 +1128,15 @@ try {
         assert(!xvfbSpawn, 'Wayland capture never starts a hidden Xvfb display');
         assert(!ffmpegSpawn, 'Wayland capture does not x11grab the incomplete rootless Xwayland display');
         assert(labviewSpawn?.opts?.env === undefined, 'LabVIEW inherits the operator-visible Wayland session');
+        const waylandVideo = `${gnomeRecorderSpawn.args.at(-1)}.mp4`;
+        writeFileSync(waylandVideo, 'mp4');
         await registered.find((r) => r.id === 'labviewBenchmarkActor.stopCapture').handler();
         assert(gnomeRecorderSpawn.proc.killed === true && gnomeRecorderSpawn.proc.signal === 'SIGINT', 'stopping capture asks GNOME Shell to finalize the visible recording');
+        const waylandTimes = waylandBoundary.map((name) => statSync(join(dirname(waylandVideo), name)).mtimeMs);
+        assert(
+          waylandTimes.every((t, i) => Math.abs(t - waylandTimes[0] - (i * 1000) / 12) < 1),
+          `Wayland re-time spaces frames 99,998 to 100,001 1/12 s apart in numeric order, got ${waylandTimes.map((t) => (t - waylandTimes[0]).toFixed(1)).join(',')}`,
+        );
 
         delete process.env.DISPLAY;
         process.env.XDG_SESSION_TYPE = 'x11';
