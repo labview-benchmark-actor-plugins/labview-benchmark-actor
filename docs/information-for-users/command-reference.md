@@ -102,13 +102,15 @@ a new stream; a size seen before goes back to its stream. Each stream has its ow
   would pass 4 GiB.
 - `index.json`: each frame's capture time, split, byte offset, width, height and SHA-256, in the layout
   wei05 reads.
+- `index.journal.jsonl`, only while the stream is being written: a line per frame read back and per split
+  closed. Stop replaces it with `index.json`.
 
 Next to the stream folders:
 
 - `tdms.json`: frames offered, selected, written and skipped (`framesSkippedBusy` while the background thread
   was busy, `framesSkippedBacklog` while PNG frames waited for the drive, `framesSkippedRam` to stay within
-  TDMS's RAM), the bytes written, the slowest decode and write, each stream's folder, size, frames, splits and
-  bytes, and why TDMS stopped, if it did.
+  TDMS's RAM), the bytes written, the slowest decode and write, each stream's folder, size, frames, splits,
+  bytes and first and last capture time (`firstCaptureMs`, `lastCaptureMs`), and why TDMS stopped, if it did.
 - `frames.jsonl` (in the run folder) holds a stream header (`"record": "stream"` with the stream number,
   width, height, bit depth, colour type, interlace and first frame) just before the first frame of each
   stream, and `ring.json` counts each stream's frames.
@@ -126,7 +128,11 @@ to start without it. If the background thread falls behind, it skips frames, and
 frames and holds back its own writes until they catch up. Each TDMS frame is read back from the drive before
 it counts. If the drive would go below
 `labviewBenchmarkActor.captureMinFreeGiB`, or a frame cannot be converted, TDMS stops with a warning and the
-PNG capture goes on. Turn `captureTdms` off to record PNG frames only.
+PNG capture goes on. If the background thread dies, Stop rebuilds each stream's `index.json` from its
+`index.journal.jsonl`, keeping every frame that was read back and cutting off a frame it was still writing.
+Stop waits at most 120 s for the background thread and 120 s more to read or rebuild the streams; a thread
+that is still writing after that is left alone, and only the streams with an `index.json` count. Turn
+`captureTdms` off to record PNG frames only.
 
 ## Handoff Beacon (agent&#8596;human)
 

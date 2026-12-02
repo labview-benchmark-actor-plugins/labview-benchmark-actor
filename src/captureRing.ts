@@ -291,6 +291,11 @@ export interface CaptureRingOptions {
    * exception thrown here is ignored.
    */
   onFrameWritten?: (packet: CaptureShortPacket, bytes: Uint8Array, stream: CaptureStreamHeader) => void;
+  /**
+   * LBA-SYS-REQ-005: called whenever backlogFraction may have changed, after bytes arrive from the recorder and after
+   * a frame has reached the drive and left the ring; an exception thrown here is ignored.
+   */
+  onBacklogChange?: () => void;
 }
 
 /** A stop ask (ffmpeg `q`, or SIGINT) gets this long before the recorder is killed. */
@@ -380,6 +385,7 @@ export class CaptureRing {
   private readonly onError?: (error: Error) => void;
   private readonly metadataBudget: number;
   private readonly onFrameWritten?: (packet: CaptureShortPacket, bytes: Uint8Array, stream: CaptureStreamHeader) => void;
+  private readonly onBacklogChange?: () => void;
   private head = 0;
   private tail = 0;
   private frameStart = 0;
@@ -428,6 +434,7 @@ export class CaptureRing {
     this.onError = options.onError;
     this.metadataBudget = options.metadataBudget ?? captureMetadataBudget(capacityBytes);
     this.onFrameWritten = options.onFrameWritten;
+    this.onBacklogChange = options.onBacklogChange;
   }
 
   /** Feed bytes from ffmpeg's stdout. */
@@ -448,6 +455,7 @@ export class CaptureRing {
       if (piece.end) this.publish(piece.format as PngFrameFormat);
     }
     if (malformed !== undefined) this.stopIntake(malformed);
+    this.backlogChanged();
   }
 
   stats(): CaptureRingStats {
@@ -689,10 +697,19 @@ export class CaptureRing {
         }
         this.tail = frame.end;
         this.pending.shift();
+        this.backlogChanged();
         this.settle();
       }
     } finally {
       this.running = false;
+    }
+  }
+
+  private backlogChanged(): void {
+    try {
+      this.onBacklogChange?.();
+    } catch {
+      /* a backlog listener must never stop intake or the drain */
     }
   }
 

@@ -11,7 +11,7 @@ import { writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { CaptureShortPacket, CaptureStreamHeader } from './captureRing';
-import { tdmsFrameRamBytes } from './tdms';
+import { readTdmsManifest, recoverTdmsSeries, tdmsFrameRamBytes, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo } from './tdms';
 import type { TdmsRequest, TdmsResponse, TdmsStreamResult, TdmsWorkerData } from './tdmsWorker';
 
 export const CAPTURE_TDMS_SETTING = 'labviewBenchmarkActor.captureTdms';
@@ -66,11 +66,15 @@ export interface CaptureTdmsSummary {
   framesNotWritten: number;
   splits: number;
   bytesWritten: number;
+  /** The first and last capture time in the streams' index.json files, or null when they hold no frame. */
   firstCaptureMs: number | null;
   lastCaptureMs: number | null;
   maxDecodeMs: number;
   maxWriteMs: number;
-  /** LBA-REQ-111: one series per stream, in order of stream number. */
+  /**
+   * LBA-REQ-111: one series per stream, in order of stream number, as its index.json holds it. The frame, split and
+   * byte counts above are the totals of these series.
+   */
   streams: TdmsStreamResult[];
   /** Why TDMS stopped before the capture ended, or null. */
   stopped: string | null;
@@ -91,7 +95,6 @@ export interface CaptureTdmsOptions {
 const round3 = (ms: number): number => Math.round(ms * 1000) / 1000;
 
 interface FinishReply {
-  splits: number;
   streams?: TdmsStreamResult[];
   error?: string;
 }
@@ -105,6 +108,8 @@ export class CaptureTdmsSink {
   /** Shared with the worker: 1 while PNG frames fill TDMS_BACKLOG_LIMIT of the ring or more. */
   private readonly backlogFlag = new Int32Array(new SharedArrayBuffer(4));
   private readonly lastSecond = new Map<number, number>();
+  /** The streams the worker was sent frames of, so their series can be found if it dies. */
+  private readonly posted = new Map<number, TdmsStreamInfo>();
   private inFlight = 0;
   /** The RAM each frame in flight needs (tdmsFrameRamBytes), in the order the worker answers them. */
   private readonly inFlightRam: number[] = [];
@@ -152,8 +157,7 @@ export class CaptureTdmsSink {
 
   /** The ring calls this after it wrote a frame; `bytes` is only valid during the call. */
   offer(packet: CaptureShortPacket, bytes: Uint8Array, stream: CaptureStreamHeader): void {
-    const backedUp = (this.backlog?.() ?? 0) >= TDMS_BACKLOG_LIMIT;
-    this.signalBacklog(backedUp);
+    const backedUp = this.updateBacklog();
     if (this.finishing || this.summary.stopped !== null) return;
     this.summary.framesOffered += 1;
     const captureMs = Math.floor(packet.epochMs);
@@ -182,12 +186,25 @@ export class CaptureTdmsSink {
     }
     const png = new Uint8Array(bytes.byteLength);
     png.set(bytes);
+    const info: TdmsStreamInfo = { stream: stream.stream, width, height, bitDepth, colourType };
     this.lastSecond.set(stream.stream, second);
+    this.posted.set(stream.stream, info);
     this.inFlight += 1;
     this.inFlightRam.push(ram);
     this.inFlightRamBytes += ram;
     this.summary.framesSelected += 1;
-    this.backend.post({ type: 'frame', captureMs, png, stream: { stream: stream.stream, width, height, bitDepth, colourType } }, [png.buffer]);
+    this.backend.post({ type: 'frame', captureMs, png, stream: info }, [png.buffer]);
+  }
+
+  /**
+   * LBA-SYS-REQ-005: reads the ring's backlog and tells the worker whether to wait. The ring calls it as frames arrive
+   * and as they reach the drive (CaptureRingOptions.onBacklogChange), so the worker waits as soon as PNG frames back
+   * up and resumes as soon as they catch up. Once finishing starts, the worker never waits.
+   */
+  updateBacklog(): boolean {
+    const backedUp = this.finishing === undefined && (this.backlog?.() ?? 0) >= TDMS_BACKLOG_LIMIT;
+    this.signalBacklog(backedUp);
+    return backedUp;
   }
 
   /** Waits for the worker, writes tdms.json next to ring.json and returns the summary. Never throws. */
@@ -202,28 +219,19 @@ export class CaptureTdmsSink {
     const reply = await new Promise<FinishReply>((resolve) => {
       const timer = setTimeout(() => {
         timedOut = true;
-        resolve({ splits: 0, error: `the TDMS worker did not finish within ${this.finishTimeoutMs / 1000} s` });
+        resolve({ error: `the TDMS worker did not finish within ${this.finishTimeoutMs / 1000} s` });
       }, this.finishTimeoutMs);
       this.settleFinish = (value) => {
         clearTimeout(timer);
         resolve(value);
       };
-      if (this.workerGone) this.settleFinish({ splits: 0 });
+      if (this.workerGone) this.settleFinish({});
       else this.backend.post({ type: 'finish' });
     });
     this.settleFinish = undefined;
     this.closed = true;
-    this.summary.splits = reply.splits;
-    this.summary.streams = reply.streams ?? [];
     this.summary.framesNotWritten += this.inFlight;
     this.dropInFlight();
-    if (reply.streams) {
-      // Count what the series hold: a torn split's frames were written, then left out of index.json.
-      const held = reply.streams.reduce((sum, stream) => sum + stream.frames, 0);
-      this.summary.framesNotWritten += this.summary.framesWritten - held;
-      this.summary.framesWritten = held;
-      this.summary.bytesWritten = reply.streams.reduce((sum, stream) => sum + stream.bytes, 0);
-    }
     if (reply.error && this.summary.stopped === null) {
       this.summary.stopped = reply.error;
       this.summary.stoppedCode = 'TDMS_FINISH';
@@ -240,6 +248,20 @@ export class CaptureTdmsSink {
         /* the worker is gone either way */
       }
     }
+    // A worker that died never wrote its index.json files: recover them from their journals. One past its deadline
+    // may still be writing, so only the index.json files it has published are read.
+    const streams = reply.streams ?? (await this.salvage(this.workerGone));
+    // Count what the series hold: a torn split's frames were written, then left out of index.json, and a frame the
+    // worker wrote but could not acknowledge before it died is in its recovered series.
+    const held = streams.reduce((sum, stream) => sum + stream.frames, 0);
+    this.summary.framesNotWritten += this.summary.framesWritten - held;
+    this.summary.framesWritten = held;
+    this.summary.bytesWritten = streams.reduce((sum, stream) => sum + stream.bytes, 0);
+    this.summary.splits = streams.reduce((sum, stream) => sum + stream.splits, 0);
+    this.summary.streams = streams;
+    const bounded = streams.filter((stream) => stream.firstCaptureMs !== null);
+    this.summary.firstCaptureMs = bounded.length > 0 ? Math.min(...bounded.map((stream) => stream.firstCaptureMs as number)) : null;
+    this.summary.lastCaptureMs = bounded.length > 0 ? Math.max(...bounded.map((stream) => stream.lastCaptureMs as number)) : null;
     this.summary.maxDecodeMs = round3(this.summary.maxDecodeMs);
     this.summary.maxWriteMs = round3(this.summary.maxWriteMs);
     try {
@@ -256,7 +278,7 @@ export class CaptureTdmsSink {
   private receive(message: TdmsResponse): void {
     if (this.closed) return;
     if (message.type === 'finished') {
-      this.settleFinish?.({ splits: message.splits, streams: message.streams, error: message.error });
+      this.settleFinish?.({ streams: message.streams, error: message.error });
       return;
     }
     this.inFlight -= 1;
@@ -264,8 +286,6 @@ export class CaptureTdmsSink {
     if (message.ok) {
       this.summary.framesWritten += 1;
       this.summary.bytesWritten += message.bytes;
-      this.summary.firstCaptureMs ??= message.captureMs;
-      this.summary.lastCaptureMs = message.captureMs;
       this.summary.maxDecodeMs = Math.max(this.summary.maxDecodeMs, message.decodeMs);
       this.summary.maxWriteMs = Math.max(this.summary.maxWriteMs, message.writeMs);
       return;
@@ -274,13 +294,39 @@ export class CaptureTdmsSink {
     if (message.error !== undefined) this.stop(message.error, message.code ?? 'TDMS_WRITE');
   }
 
+  /**
+   * The series of each stream the worker was sent frames of, in stream order: recovered from its journal when the
+   * worker is gone, else only an index.json already written. Takes no longer than the finish timeout; a series that
+   * cannot be read is left out, and one with no folder had no frame written.
+   */
+  private async salvage(recover: boolean): Promise<TdmsStreamResult[]> {
+    const found: TdmsStreamResult[] = [];
+    let aborted = false;
+    const work = (async () => {
+      for (const info of [...this.posted.values()].sort((a, b) => a.stream - b.stream)) {
+        const dir = path.join(this.dir, tdmsStreamDirName(info));
+        try {
+          const manifest = recover ? await recoverTdmsSeries(dir, () => aborted) : await readTdmsManifest(dir);
+          if (manifest && !aborted) found.push(tdmsStreamResult(info, dir, manifest));
+        } catch {
+          /* left out: its frames count as not written */
+        }
+      }
+    })();
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, this.finishTimeoutMs); })]);
+    clearTimeout(timer);
+    aborted = true;
+    return found.slice();
+  }
+
   private crash(error: Error): void {
     if (this.closed) return;
     this.workerGone = true;
     this.summary.framesNotWritten += this.inFlight;
     this.dropInFlight();
     this.stop(error.message, 'TDMS_WORKER');
-    this.settleFinish?.({ splits: 0 });
+    this.settleFinish?.({});
   }
 
   private dropInFlight(): void {

@@ -8,7 +8,9 @@ import { mkdirSync } from 'node:fs';
 import * as path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { performance } from 'node:perf_hooks';
-import { decodePngToXrgb, TdmsSeriesWriter, tdmsStreamDirName, type TdmsStreamInfo } from './tdms';
+import { decodePngToXrgb, TdmsSeriesWriter, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo, type TdmsStreamResult } from './tdms';
+
+export type { TdmsStreamResult } from './tdms';
 
 export interface TdmsWorkerData {
   dir: string;
@@ -18,28 +20,20 @@ export interface TdmsWorkerData {
   backlog?: Int32Array;
 }
 
-/** The longest the worker waits for the PNG backlog to clear before each chunk it writes. */
+/** How often a waiting worker checks the PNG backlog again, in case a wake-up was missed. */
 export const TDMS_BACKLOG_WAIT_MS = 1000;
 
-/** Waits, up to `maxWaitMs`, while the sink says PNG frames are waiting for the drive; the sink wakes it when they are not. */
-export function waitWhilePngBacklog(backlog: Int32Array | undefined, maxWaitMs = TDMS_BACKLOG_WAIT_MS): void {
-  if (backlog && Atomics.load(backlog, 0) !== 0) Atomics.wait(backlog, 0, 1, maxWaitMs);
+/**
+ * Waits for as long as the sink says PNG frames are waiting for the drive. The sink follows the ring as frames arrive
+ * and as they reach the drive, and wakes the worker when they have caught up; finishing clears the word too.
+ */
+export function waitWhilePngBacklog(backlog: Int32Array | undefined, recheckMs = TDMS_BACKLOG_WAIT_MS): void {
+  while (backlog && Atomics.load(backlog, 0) !== 0) Atomics.wait(backlog, 0, 1, recheckMs);
 }
 
 export type TdmsRequest =
   | { type: 'frame'; captureMs: number; png: Uint8Array; stream: TdmsStreamInfo }
   | { type: 'finish' };
-
-/** One stream's series, as the worker reports it at finish. */
-export interface TdmsStreamResult {
-  stream: number;
-  width: number;
-  height: number;
-  dir: string;
-  frames: number;
-  splits: number;
-  bytes: number;
-}
 
 /** Every frame request gets exactly one `frame` reply; `error` is set only on the reply that stopped TDMS. */
 export type TdmsResponse =
@@ -80,12 +74,9 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
       let error = stopped?.error;
       // Streams are reported by number: a stream whose first frames were deferred can open its series after a later one.
       for (const writer of [...series.values()].sort((a, b) => (a.stream as TdmsStreamInfo).stream - (b.stream as TdmsStreamInfo).stream)) {
-        const { stream, width, height } = writer.stream as TdmsStreamInfo;
         try {
           // What index.json holds: a torn split's frames were written but are left out of it.
-          const manifest = writer.finish();
-          const bytes = manifest.Frames.reduce((sum, frame) => sum + frame.ByteLength, 0);
-          streams.push({ stream, width, height, dir: writer.dir, frames: manifest.Frames.length, splits: manifest.Splits.length, bytes });
+          streams.push(tdmsStreamResult(writer.stream as TdmsStreamInfo, writer.dir, writer.finish()));
         } catch (finishError) {
           error ??= describe(finishError).error;
         }

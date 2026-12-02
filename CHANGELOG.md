@@ -60,9 +60,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   Measurement Data Viewer; the Output channel prints the file to open. TDMS needs 256 MiB more free RAM and
   keeps its frames in flight within it, skips frames rather than slowing the capture, and holds back its own
   drive writes while PNG frames wait for the drive. Each frame is fsynced and read back before it counts, and a
-  split that cannot be cut back after a failed write is left out of `index.json`. TDMS stops with a warning,
-  keeping the PNG capture, before the drive goes below `captureMinFreeGiB`, and Stop waits at most 120 s for
-  it. `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
+  split that cannot be cut back after a failed write is left out of `index.json`. Each frame read back is
+  journaled, so a background thread that dies leaves series that Stop rebuilds with every frame it read back.
+  TDMS stops with a warning, keeping the PNG capture, before the drive goes below `captureMinFreeGiB`, and
+  Stop waits at most 240 s for it (120 s for the thread, 120 s to read or rebuild its series). A Capture
+  command while another capture is starting is refused, and a capture that fails to start leaves a failed
+  `capture-status.json`. `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's
   frames. Each stream gets its own TDMS series in `tdms/stream-<n>-<width>x<height>/`, one frame per second

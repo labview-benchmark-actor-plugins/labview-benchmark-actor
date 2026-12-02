@@ -1226,11 +1226,23 @@ async function captureLaunchMprrCommand(context: vscode.ExtensionContext, output
   );
 }
 
+/** Set while a Capture command is starting, before activeCapture is set, so a second one cannot start beside it. */
+let captureStarting = false;
+
 async function captureLaunchCommand(context: vscode.ExtensionContext, output: vscode.OutputChannel, workload: CaptureWorkload = 'labview-launch'): Promise<void> {
-  if (activeCapture) {
+  if (activeCapture || captureStarting) {
     void vscode.window.showWarningMessage('A LabVIEW capture is already running. Stop it first.');
     return;
   }
+  captureStarting = true;
+  try {
+    await startCaptureLaunch(context, output, workload);
+  } finally {
+    captureStarting = false;
+  }
+}
+
+async function startCaptureLaunch(context: vscode.ExtensionContext, output: vscode.OutputChannel, workload: CaptureWorkload): Promise<void> {
   const desktop = workload === 'desktop-capture';
   if (desktop && process.platform !== 'win32') {
     void vscode.window.showErrorMessage('Standalone desktop capture currently requires Windows.');
@@ -1351,9 +1363,6 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
       return;
     }
   }
-  // Handoff beacon: mark the capture in flight so the agent's poll knows one is running (LBA-REQ-055).
-  const startedAt = new Date().toISOString();
-  void writeCaptureStatusBeacon(context.extensionUri, dir, (b) => b.buildCapturingStatus({ runDir: dir, startedAt }), output);
   const resourcesFile = path.join(dir, 'resources.jsonl');
   const captureMetadata = captureMetadataForPlatform(process.platform, sessionType);
   captureMetadata.workload = workload;
@@ -1362,6 +1371,9 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     path.join(dir, 'capture-meta.json'),
     `${JSON.stringify(captureMetadata, null, 2)}\n`,
   );
+  // Handoff beacon: mark the capture in flight so the agent's poll knows one is running (LBA-REQ-055).
+  const startedAt = new Date().toISOString();
+  const capturingBeacon = writeCaptureStatusBeacon(context.extensionUri, dir, (b) => b.buildCapturingStatus({ runDir: dir, startedAt }), output);
 
   // 1) Capture the operator-visible desktop: direct ffmpeg on Windows/Xorg, GNOME Shell recorder on Wayland.
   let recorder: ChildProcess;
@@ -1402,7 +1414,9 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
           output.appendLine(`capture ring: ${error.message}`);
           void vscode.window.showErrorMessage(`Capture frames are not reaching ${dir}: ${error.message}. Stop the capture and check the drive.`);
         },
-        ...(tdmsSink ? { onFrameWritten: (packet, bytes, stream) => tdmsSink.offer(packet, bytes, stream) } : {}),
+        ...(tdmsSink
+          ? { onFrameWritten: (packet, bytes, stream) => tdmsSink.offer(packet, bytes, stream), onBacklogChange: () => tdmsSink.updateBacklog() }
+          : {}),
       });
       ring = frameRing;
       const ffmpegProcess = spawn(ffmpeg, ffmpegArgs, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -1433,6 +1447,10 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     }
   } catch (err) {
     if (tdms) await finishCaptureTdms(tdms, output);
+    // The capturing beacon must not outlive a capture that never started: the agent's poll would wait on it.
+    const message = err instanceof Error ? err.message : String(err);
+    await capturingBeacon;
+    await writeCaptureStatusBeacon(context.extensionUri, dir, (b) => b.buildFailedStatus({ runDir: dir, startedAt, stoppedAt: new Date().toISOString(), error: message }), output);
     reportUiError(output, 'Capture LabVIEW Launch (screen recorder)', err);
     return;
   }

@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -438,8 +438,8 @@ try {
     const eio = () => Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO' });
 
     let dir = freshDir();
-    // Writes per frame: header, pixels, index entry. Fail frame 2's pixels.
-    let { io, calls } = scripted({ write: (n) => (n === 5 ? eio() : undefined) });
+    // Writes per frame: header, pixels, index entry, then its journal line. Fail frame 2's pixels.
+    let { io, calls } = scripted({ write: (n) => (n === 6 ? eio() : undefined) });
     let writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
     writer.append(T(1), goldenPng(1));
     assert.throws(() => writer.append(T(2), goldenPng(2)), /EIO/);
@@ -460,7 +460,7 @@ try {
     // A split that cannot be cut back is torn: it and the frames it held leave index.json, its files go, and the next
     // split takes its number.
     dir = freshDir();
-    ({ io, calls } = scripted({ write: (n) => (n === 6 ? eio() : undefined), truncate: (n) => (n === 1 ? new Error('EBADF: bad file descriptor') : undefined) }));
+    ({ io, calls } = scripted({ write: (n) => (n === 7 ? eio() : undefined), truncate: (n) => (n === 1 ? new Error('EBADF: bad file descriptor') : undefined) }));
     writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
     writer.append(T(1), goldenPng(1));
     assert.throws(() => writer.append(T(2), goldenPng(2)), (error) => error.code === 'EIO'
@@ -511,9 +511,16 @@ try {
     writer.finish();
     assert.equal(sha(readFileSync(join(dir, 'images-00001.tdms'))), GOLDEN.splitSha, 'chunked writes give the same bytes');
     assert.ok(calls.writeLengths.every((length) => length <= 16), 'no write is longer than a chunk');
-    const perFrame = `(?:pw){${Math.ceil(170 / 16) + Math.ceil(60 / 16) + Math.ceil(170 / 16)}}pssr{${Math.ceil(60 / 16)}}`;
-    assert.match(events.join(''), new RegExp(`^(?:${perFrame}){${GOLDEN.frames.length}}$`), 'each frame: paced chunked writes, a pace, two fsyncs, chunked read-back');
+    // The journal line after each frame's read-back is not paced: the frame is already on the drive.
+    const perFrame = `(?:pw){${Math.ceil(170 / 16) + Math.ceil(60 / 16) + Math.ceil(170 / 16)}}pssr{${Math.ceil(60 / 16)}}w+`;
+    assert.match(events.join(''), new RegExp(`^(?:${perFrame}){${GOLDEN.frames.length}}$`), 'each frame: paced chunked writes, a pace, two fsyncs, chunked read-back, its journal line');
 
+    // LBA-SYS-REQ-004: the read-back chunk is not kept between frames, so an idle stream's writer holds no RAM for it.
+    writer = new tdmsMod.TdmsSeriesWriter(freshDir(), { ioChunkBytes: 1 << 20 });
+    writer.append(T(1), goldenPng(1));
+    assert.deepEqual(Object.entries(writer).filter(([, value]) => Buffer.isBuffer(value) || value instanceof Uint8Array).map(([key]) => key), [],
+      'a writer between frames holds no buffer');
+    writer.finish();
     dir = freshDir();
     ({ io } = scripted({ write: (_n, length) => Math.min(length, 7) }));
     writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
@@ -575,6 +582,188 @@ try {
       'a split that holds only its header takes the next image, even one over the cap, instead of rolling over');
   }
 
+  // ---- A series whose writer died before finish is recovered from its journal (LBA-REQ-110) ----
+  // A writer that dies keeps its files open, as a worker thread's descriptors outlive it; `release` closes them.
+  const dying = (dir, { failWrite = () => false, failTruncate = () => false, ...options } = {}) => {
+    const held = new Set();
+    let writes = 0;
+    let truncates = 0;
+    const io = {
+      ...tdmsMod.nodeTdmsFileIo,
+      open: (file) => { const fd = tdmsMod.nodeTdmsFileIo.open(file); held.add(fd); return fd; },
+      write: (fd, data, offset, length, position) => {
+        writes += 1;
+        if (failWrite(writes)) throw Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO' });
+        return tdmsMod.nodeTdmsFileIo.write(fd, data, offset, length, position);
+      },
+      truncate: (fd, length) => {
+        truncates += 1;
+        if (failTruncate(truncates)) throw new Error('EBADF: bad file descriptor');
+        tdmsMod.nodeTdmsFileIo.truncate(fd, length);
+      },
+      close: (fd) => { held.delete(fd); tdmsMod.nodeTdmsFileIo.close(fd); },
+    };
+    const writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, capBytes: STREAM_HEADER_RGBA + 2 * SEGMENT_5x3, ...options, io });
+    return { writer, release: () => { for (const fd of held) closeSync(fd); held.clear(); } };
+  };
+  const fiveFrames = [1, 2, 3, 4, 5].map((seed) => [T(seed), goldenPng(seed)]);
+  const filesOf = (dir) => Object.fromEntries(readdirSync(dir).sort().map((name) => [name, name === 'index.json' ? 'manifest' : sha(readFileSync(join(dir, name)))]));
+  const splitNames = (manifest) => JSON.parse(JSON.stringify(manifest, (key, value) => (key === 'SplitPath' ? basename(value) : value)));
+  {
+    const finishedDir = freshDir();
+    const finished = dying(finishedDir);
+    for (const [ms, png] of fiveFrames) finished.writer.append(ms, png);
+    assert.ok(existsSync(join(finishedDir, tdmsMod.TDMS_JOURNAL_FILE)), 'the journal is written as frames go in');
+    const expected = finished.writer.finish();
+    assert.deepEqual([expected.Frames.length, expected.Splits.length, existsSync(join(finishedDir, tdmsMod.TDMS_JOURNAL_FILE))], [5, 3, false], 'finish removes the journal');
+    assert.deepEqual(await tdmsMod.recoverTdmsSeries(finishedDir), expected, 'a whole index.json is returned as it is');
+    assert.equal(await tdmsMod.readTdmsManifest(freshDir()), undefined, 'a folder without index.json has no manifest');
+
+    // The worker died while writing frame 6: two closed splits, an open one, a torn tail and no index.json.
+    let dir = freshDir();
+    let died = dying(dir);
+    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+    appendFileSync(join(dir, 'images-00003.tdms'), Buffer.alloc(99, 7));
+    appendFileSync(join(dir, 'images-00003.tdms_index'), Buffer.alloc(33, 7));
+    writeFileSync(join(dir, 'images-00004.tdms'), Buffer.alloc(STREAM_HEADER_RGBA, 1));
+    writeFileSync(join(dir, 'images-00004.tdms_index'), Buffer.alloc(STREAM_HEADER_RGBA, 1));
+    let recovered = await tdmsMod.recoverTdmsSeries(dir);
+    died.release();
+    assert.deepEqual(splitNames(recovered), splitNames(expected), 'the recovered manifest is the one finish would have written');
+    assert.deepEqual(filesOf(dir), filesOf(finishedDir),
+      'the torn tail is cut off both files, a split with no journaled frame is removed, and the journal goes once index.json is written');
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'index.json'), 'utf8')), recovered);
+
+    // A closed split whose size is not the one journaled is left out with its frames.
+    dir = freshDir();
+    died = dying(dir);
+    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+    appendFileSync(join(dir, 'images-00001.tdms'), Buffer.alloc(1));
+    recovered = await tdmsMod.recoverTdmsSeries(dir);
+    died.release();
+    assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), recovered.Splits.map((s) => basename(s.SplitPath))], [[T(3), T(4), T(5)], ['images-00002.tdms', 'images-00003.tdms']]);
+    assert.ok(!existsSync(join(dir, 'images-00001.tdms')) && !existsSync(join(dir, 'images-00001.tdms_index')), 'and its files are removed');
+
+    // An open split, or its index, shorter than journaled is left out with its frames.
+    for (const shorter of ['images-00003.tdms', 'images-00003.tdms_index']) {
+      dir = freshDir();
+      died = dying(dir);
+      for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+      truncateSync(join(dir, shorter), STREAM_HEADER_RGBA);
+      recovered = await tdmsMod.recoverTdmsSeries(dir);
+      died.release();
+      assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), recovered.Splits.length, existsSync(join(dir, 'images-00003.tdms'))], [[T(1), T(2), T(3), T(4)], 2, false], `a short ${shorter}`);
+    }
+
+    // A split number taken again before the new file journaled a frame: as long as the old one, with other pixels.
+    dir = freshDir();
+    died = dying(dir);
+    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+    const other = dying(freshDir());
+    other.writer.append(T(5), goldenPng(9));
+    writeFileSync(join(dir, 'images-00003.tdms'), readFileSync(join(other.writer.dir, 'images-00001.tdms')));
+    other.release();
+    recovered = await tdmsMod.recoverTdmsSeries(dir);
+    died.release();
+    assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), recovered.Splits.length, existsSync(join(dir, 'images-00003.tdms'))], [[T(1), T(2), T(3), T(4)], 2, false],
+      'a split whose frames do not read back with their journaled pixels is left out');
+
+    // A torn split's number taken again after the new file journaled a frame: the frame's offset is below the
+    // length journaled for that number, so the torn split's frames are left out. Writes: two headers, then four per
+    // frame; frame 2's pixels fail and cutting the split back fails too.
+    dir = freshDir();
+    died = dying(dir, { failWrite: (n) => n === 8, failTruncate: (n) => n === 1 });
+    died.writer.append(T(1), goldenPng(1));
+    assert.throws(() => died.writer.append(T(2), goldenPng(2)), /could not be cut back/);
+    died.writer.append(T(3), goldenPng(3));
+    recovered = await tdmsMod.recoverTdmsSeries(dir);
+    died.release();
+    assert.deepEqual([recovered.Frames.map((f) => [f.CaptureMs, basename(f.SplitPath)]), recovered.Splits.map((s) => [basename(s.SplitPath), s.ByteSize])],
+      [[[T(3), 'images-00001.tdms']], [['images-00001.tdms', STREAM_HEADER_RGBA + SEGMENT_5x3]]], 'only the frame of the new file is recovered');
+    assert.equal(recovered.Splits[0].Sha256Hex, sha(readFileSync(join(dir, 'images-00001.tdms'))));
+
+    // The journal is replayed up to its first line that is not whole; a line without its newline is not read.
+    const oneSplit = (cut) => {
+      const d = freshDir();
+      const w = dying(d, { capBytes: undefined });
+      for (const [ms, png] of fiveFrames) w.writer.append(ms, png);
+      const journal = join(d, tdmsMod.TDMS_JOURNAL_FILE);
+      writeFileSync(journal, cut(readFileSync(journal, 'utf8').split('\n')));
+      return { d, w };
+    };
+    for (const [cut, kept, why] of [
+      [(lines) => [...lines.slice(0, 2), '{"Frame":', ...lines.slice(3)].join('\n'), 2, 'a line that is not JSON'],
+      [(lines) => [...lines.slice(0, 2), '{"Other":1}', ...lines.slice(3)].join('\n'), 2, 'a record of no known kind'],
+      [(lines) => `${lines.slice(0, 4).join('\n')}\n${lines[4].slice(0, 40)}`, 4, 'a last line cut short'],
+      [(lines) => lines.slice(0, 5).join('\n'), 4, 'a last line that is whole JSON but lost its newline'],
+    ]) {
+      const { d, w } = oneSplit(cut);
+      recovered = await tdmsMod.recoverTdmsSeries(d);
+      w.release();
+      assert.deepEqual(recovered.Frames.map((f) => f.CaptureMs), fiveFrames.slice(0, kept).map(([ms]) => ms), `replay stops at ${why}`);
+      assert.equal(readFileSync(join(d, 'images-00001.tdms')).length, STREAM_HEADER_RGBA + kept * SEGMENT_5x3, `and the split is cut back to its last replayed frame (${why})`);
+    }
+
+    // The manifest lists splits by number, whatever order the journal closed them in.
+    dir = freshDir();
+    died = dying(dir);
+    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+    const journalFile = join(dir, tdmsMod.TDMS_JOURNAL_FILE);
+    const journalLines = readFileSync(journalFile, 'utf8').split('\n');
+    const closings = journalLines.flatMap((line, i) => (line.startsWith('{"Split"') ? [i] : []));
+    assert.equal(closings.length, 2, 'two splits were closed');
+    // Split 1 is closed after split 2, each still after its own frames.
+    journalLines.splice(closings[1], 0, ...journalLines.splice(closings[0], 1));
+    writeFileSync(journalFile, journalLines.join('\n'));
+    recovered = await tdmsMod.recoverTdmsSeries(dir);
+    died.release();
+    assert.deepEqual(recovered.Splits.map((s) => basename(s.SplitPath)), ['images-00001.tdms', 'images-00002.tdms', 'images-00003.tdms'],
+      'splits are listed by number even when the journal closed them out of order');
+
+    // An index.json that is not whole is replaced from the journal.
+    for (const partial of ['{"Frames": [', '{"Frames": 1, "Splits": []}']) {
+      const { d, w } = oneSplit((lines) => lines.join('\n'));
+      writeFileSync(join(d, 'index.json'), partial);
+      recovered = await tdmsMod.recoverTdmsSeries(d);
+      w.release();
+      assert.equal(recovered.Frames.length, 5, `index.json ${partial} is not whole`);
+    }
+
+    // Stopped before any change on the drive: everything stays for a later recovery.
+    dir = freshDir();
+    died = dying(dir);
+    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+    appendFileSync(join(dir, 'images-00003.tdms'), Buffer.alloc(99, 7));
+    const before = filesOf(dir);
+    await assert.rejects(tdmsMod.recoverTdmsSeries(dir, () => true), /recovery stopped/);
+    died.release();
+    assert.deepEqual(filesOf(dir), before, 'a stopped recovery changes no file and keeps the journal');
+
+    // A series moved to another folder (a run copied off the capture drive) is recovered where it is now; the folder
+    // that its journal names is not touched.
+    dir = freshDir();
+    died = dying(dir);
+    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+    appendFileSync(join(dir, 'images-00003.tdms'), Buffer.alloc(99, 7));
+    died.release();
+    const moved = `${dir}-moved`;
+    renameSync(dir, moved);
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'images-00004.tdms'), 'not this one');
+    recovered = await tdmsMod.recoverTdmsSeries(moved);
+    assert.deepEqual([recovered.Frames.length, recovered.Splits.length, statSync(join(moved, 'images-00003.tdms')).size], [5, 3, STREAM_HEADER_RGBA + SEGMENT_5x3]);
+    assert.deepEqual(readdirSync(dir), ['images-00004.tdms'], 'the journaled folder keeps its files');
+
+    // A writer that died before any frame read back leaves a split with only its header, and no journal.
+    dir = freshDir();
+    died = dying(dir, { failWrite: (n) => n === 4 });
+    assert.throws(() => died.writer.append(T(1), goldenPng(1)), /EIO/);
+    recovered = await tdmsMod.recoverTdmsSeries(dir);
+    died.release();
+    assert.deepEqual([recovered.Frames, recovered.Splits, readdirSync(dir)], [[], [], ['index.json']]);
+    await assert.rejects(tdmsMod.recoverTdmsSeries(join(root, 'no-such-series')), { code: 'ENOENT' }, 'a series that never opened has nothing to recover');
+  }
+
   // ---- Worker message handler: one series per stream (LBA-REQ-111) ----
   const GRAY_4x4 = { stream: 1, width: 4, height: 4, bitDepth: 8, colourType: 0 };
   const grayPng = encodePng(4, 4, 0, samplers[0]);
@@ -597,8 +786,8 @@ try {
     assert.deepEqual(posts[5], {
       type: 'finished', frames: 3, splits: 2, bytes: 184,
       streams: [
-        { stream: 0, width: 5, height: 3, dir: join(dir, 'stream-0-5x3'), frames: 2, splits: 1, bytes: 120 },
-        { stream: 1, width: 4, height: 4, dir: join(dir, 'stream-1-4x4'), frames: 1, splits: 1, bytes: 64 },
+        { stream: 0, width: 5, height: 3, dir: join(dir, 'stream-0-5x3'), frames: 2, splits: 1, bytes: 120, firstCaptureMs: 1000, lastCaptureMs: 2000 },
+        { stream: 1, width: 4, height: 4, dir: join(dir, 'stream-1-4x4'), frames: 1, splits: 1, bytes: 64, firstCaptureMs: 1500, lastCaptureMs: 1500 },
       ],
       error: 'frame is not a PNG (bad signature)',
     }, 'each stream has its own series; a frame that cannot be decoded opens none');
@@ -663,10 +852,29 @@ try {
     let started = performance.now();
     workerMod.waitWhilePngBacklog(backlog, 5000);
     assert.ok(performance.now() - started < 100, 'without a backlog the worker does not wait');
+    // A backlog lasts as long as the ring says so, not one wait: here it clears after 250 ms with no wake-up, and the
+    // worker, checking every 20 ms, waits until it has.
     Atomics.store(backlog, 0, 1);
+    const silentClearer = new Worker(
+      `const { workerData } = require('node:worker_threads');
+       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+       Atomics.store(workerData, 0, 0);`,
+      { eval: true, workerData: backlog },
+    );
+    // The worker sleeps between checks instead of spinning, so a backlog leaves the CPU to the PNG writer.
+    const realWait = Atomics.wait;
+    let sleeps = 0;
+    Atomics.wait = (...args) => { sleeps += 1; return realWait(...args); };
     started = performance.now();
-    workerMod.waitWhilePngBacklog(backlog, 50);
-    assert.ok(performance.now() - started >= 40, 'a backlog that does not clear holds each chunk for the wait limit only');
+    try {
+      workerMod.waitWhilePngBacklog(backlog, 20);
+    } finally {
+      Atomics.wait = realWait;
+    }
+    const waited = performance.now() - started;
+    await silentClearer.terminate();
+    assert.ok(waited >= 200 && Atomics.load(backlog, 0) === 0, `the worker waits until the backlog clears, through many re-checks (waited ${waited.toFixed(0)} ms)`);
+    assert.ok(sleeps >= 2 && sleeps <= 50, `the worker sleeps about once per 20 ms re-check, not spinning (slept ${sleeps} times in ${waited.toFixed(0)} ms)`);
     assert.equal(workerMod.TDMS_BACKLOG_WAIT_MS, 1000);
   }
   // ---- Main-thread sink, with a fake worker ----
@@ -725,7 +933,7 @@ try {
     assert.equal(sink.finish(), finishing, 'finish is idempotent');
     sink.offer(packet(6000), source, H0);
     assert.deepEqual(state.posts.at(-1).message, { type: 'finish' });
-    const streams = [{ stream: 0, width: 5, height: 3, dir: join(runDir, 'tdms', 'stream-0-5x3'), frames: 2, splits: 1, bytes: 120 }];
+    const streams = [{ stream: 0, width: 5, height: 3, dir: join(runDir, 'tdms', 'stream-0-5x3'), frames: 2, splits: 1, bytes: 120, firstCaptureMs: 1000, lastCaptureMs: 2000 }];
     state.reply({ type: 'finished', splits: 1, streams, error: 'later error' });
     const summary = await finishing;
     assert.deepEqual(summary, {
@@ -890,7 +1098,7 @@ try {
     const finishing = sink.finish();
     assert.equal(Atomics.load(flag, 0), 0, 'finishing clears the wait, so the worker drains what it has');
     state.reply({ type: 'frame', captureMs: 1500, ok: true, bytes: 60, decodeMs: 0, writeMs: 0 });
-    state.reply({ type: 'finished', splits: 1, streams: [{ stream: 0, width: 5, height: 3, dir: 'd', frames: 1, splits: 1, bytes: 60 }] });
+    state.reply({ type: 'finished', splits: 1, streams: [{ stream: 0, width: 5, height: 3, dir: 'd', frames: 1, splits: 1, bytes: 60, firstCaptureMs: 1500, lastCaptureMs: 1500 }] });
     const summary = await finishing;
     assert.deepEqual([summary.framesSkippedBacklog, summary.framesSelected, summary.framesWritten], [2, 1, 1]);
   }
@@ -905,9 +1113,26 @@ try {
     sink.offer(packet(3000), Buffer.alloc(1), H0);
     state.reply({ type: 'frame', captureMs: 3000, ok: false, error: 'EIO; images-00001.tdms could not be cut back', code: 'EIO' });
     const finishing = sink.finish();
-    state.reply({ type: 'finished', splits: 0, streams: [{ stream: 0, width: 5, height: 3, dir: 'd', frames: 0, splits: 0, bytes: 0 }] });
+    state.reply({ type: 'finished', splits: 0, streams: [{ stream: 0, width: 5, height: 3, dir: 'd', frames: 0, splits: 0, bytes: 0, firstCaptureMs: null, lastCaptureMs: null }] });
     const summary = await finishing;
     assert.deepEqual([summary.framesWritten, summary.framesNotWritten, summary.bytesWritten], [0, 3, 0]);
+    // The capture's bounds are the ones its series hold, not those of the frames the worker acknowledged.
+    assert.deepEqual([summary.firstCaptureMs, summary.lastCaptureMs], [null, null], 'series that hold no frame give no bounds');
+  }
+  {
+    const { state, factory } = fakeBackend();
+    const sink = new sinkMod.CaptureTdmsSink(freshDir(), { backend: factory });
+    const finishing = sink.finish();
+    state.reply({
+      type: 'finished', splits: 2,
+      streams: [
+        { stream: 0, width: 5, height: 3, dir: 'd', frames: 2, splits: 1, bytes: 120, firstCaptureMs: 2000, lastCaptureMs: 5000 },
+        { stream: 1, width: 4, height: 4, dir: 'e', frames: 0, splits: 0, bytes: 0, firstCaptureMs: null, lastCaptureMs: null },
+        { stream: 2, width: 4, height: 4, dir: 'f', frames: 2, splits: 1, bytes: 128, firstCaptureMs: 1500, lastCaptureMs: 3000 },
+      ],
+    });
+    const summary = await finishing;
+    assert.deepEqual([summary.firstCaptureMs, summary.lastCaptureMs, summary.splits], [1500, 5000, 2], 'the bounds span every stream that holds a frame');
   }
   {
     const { state, factory } = fakeBackend();
@@ -921,6 +1146,67 @@ try {
     const keeps = new sinkMod.CaptureTdmsSink(join(root, 'no-such-run'), { backend: crashed.factory });
     crashed.state.crash(new Error('gone'));
     assert.equal((await keeps.finish()).stoppedCode, 'TDMS_WORKER', 'a summary that cannot be written keeps the earlier reason');
+  }
+  {
+    // LBA-REQ-110: a worker that dies leaves its series without index.json; the sink recovers each stream it sent frames of.
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const { state, factory } = fakeBackend();
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
+    sink.offer(packet(T(1)), Buffer.alloc(1), H0);
+    sink.offer(packet(T(2)), Buffer.alloc(1), H0);
+    // What the worker wrote before it died: both frames read back and journaled, only the first acknowledged.
+    const seriesDir = join(runDir, 'tdms', 'stream-0-5x3');
+    const died = dying(seriesDir, { stream: state.posts[0].message.stream, capBytes: undefined });
+    died.writer.append(T(1), goldenPng(1));
+    died.writer.append(T(2), goldenPng(2));
+    state.reply({ type: 'frame', captureMs: T(1), ok: true, bytes: 60, decodeMs: 0, writeMs: 0 });
+    state.crash(new Error('the TDMS worker exited (code 1)'));
+    const summary = await sink.finish();
+    died.release();
+    assert.deepEqual(summary.streams, [{ stream: 0, width: 5, height: 3, dir: seriesDir, frames: 2, splits: 1, bytes: 120, firstCaptureMs: T(1), lastCaptureMs: T(2) }],
+      'the series is recovered from its journal');
+    assert.deepEqual([summary.framesSelected, summary.framesWritten, summary.framesNotWritten, summary.splits, summary.bytesWritten, summary.stoppedCode], [2, 2, 0, 1, 120, 'TDMS_WORKER'],
+      'a frame journaled but not acknowledged counts as written, because its series holds it');
+    assert.deepEqual([existsSync(join(seriesDir, 'index.json')), existsSync(join(seriesDir, tdmsMod.TDMS_JOURNAL_FILE))], [true, false]);
+  }
+  {
+    // LBA-REQ-110: a worker past its deadline may still be writing, so only the index.json files it has published are read.
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const { state, factory } = fakeBackend();
+    state.closeHangs = true;
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 50 });
+    sink.offer(packet(T(1)), Buffer.alloc(1), H0);
+    sink.offer(packet(T(2), 1), Buffer.alloc(1), H1);
+    const published = dying(join(runDir, 'tdms', 'stream-0-5x3'), { stream: state.posts[0].message.stream });
+    published.writer.append(T(1), goldenPng(1));
+    published.writer.finish();
+    const writing = dying(join(runDir, 'tdms', 'stream-1-4x4'), { stream: GRAY_4x4 });
+    writing.writer.append(T(2), grayPng);
+    const summary = await sink.finish();
+    writing.release();
+    assert.deepEqual([summary.streams.map((s) => [s.stream, s.frames]), summary.framesWritten, summary.framesNotWritten, summary.stoppedCode], [[[0, 1]], 1, 1, 'TDMS_FINISH'],
+      'the published series counts; the other is not touched while its worker may still write');
+    assert.deepEqual(readdirSync(writing.writer.dir).sort(), ['images-00001.tdms', 'images-00001.tdms_index', tdmsMod.TDMS_JOURNAL_FILE].sort());
+  }
+  {
+    // LBA-REQ-110: the ring calls updateBacklog as frames arrive and reach the drive, not only when a frame is offered.
+    const { state, factory } = fakeBackend();
+    let fraction = 0.5;
+    const sink = new sinkMod.CaptureTdmsSink(freshDir(), { backend: factory, backlog: () => fraction });
+    const flag = state.data.backlog;
+    assert.deepEqual([sink.updateBacklog(), Atomics.load(flag, 0)], [true, 1], 'PNG frames back up: the worker waits');
+    fraction = 0.1;
+    assert.deepEqual([sink.updateBacklog(), Atomics.load(flag, 0)], [false, 0], 'they catch up: the worker resumes');
+    fraction = 0.9;
+    sink.updateBacklog();
+    const finishing = sink.finish();
+    assert.deepEqual([Atomics.load(flag, 0), sink.updateBacklog(), Atomics.load(flag, 0)], [0, false, 0], 'once finishing starts the worker never waits again');
+    sink.offer(packet(9000), Buffer.alloc(1), H0);
+    assert.equal(Atomics.load(flag, 0), 0, 'not even for a frame offered while finishing');
+    state.reply({ type: 'finished', splits: 0, streams: [] });
+    await finishing;
   }
 
   // ---- The real worker thread ----
@@ -940,6 +1226,22 @@ try {
     assert.deepEqual(manifest.Frames.map((f) => [basename(f.SplitPath), f.PixelSha256Hex]), [['images-00001.tdms', GOLDEN.pixelSha[0]], ['images-00002.tdms', GOLDEN.pixelSha[1]]]);
     assert.ok(existsSync(join(runDir, 'tdms.json')));
 
+    // LBA-REQ-110: the real worker dies after writing two frames; its series is recovered with both.
+    const crashRun = freshDir();
+    mkdirSync(crashRun);
+    const crashing = new sinkMod.CaptureTdmsSink(crashRun);
+    crashing.offer(packet(T(1)), goldenPng(1), H0);
+    for (let waited = 0; crashing.inFlight > 0 && waited < 10000; waited += 10) await tick(10);
+    crashing.offer(packet(T(2)), goldenPng(2), H0);
+    for (let waited = 0; crashing.inFlight > 0 && waited < 10000; waited += 10) await tick(10);
+    crashing.backend.post(null);
+    for (let waited = 0; !crashing.workerGone && waited < 10000; waited += 10) await tick(10);
+    const crashSummary = await crashing.finish();
+    const crashSeries = join(crashRun, 'tdms', 'stream-0-5x3');
+    assert.deepEqual([crashSummary.stoppedCode, crashSummary.framesWritten, crashSummary.streams.map((s) => [s.frames, s.firstCaptureMs, s.lastCaptureMs])],
+      ['TDMS_WORKER', 2, [[2, T(1), T(2)]]], `the crashed worker's series is recovered (got ${JSON.stringify(crashSummary)})`);
+    assert.deepEqual(JSON.parse(readFileSync(join(crashSeries, 'index.json'), 'utf8')).Frames.map((f) => f.PixelSha256Hex), [GOLDEN.pixelSha[0], sha(tdmsMod.decodePngToXrgb(goldenPng(2)).xrgb)]);
+    assert.ok(!existsSync(join(crashSeries, tdmsMod.TDMS_JOURNAL_FILE)), 'its journal is gone');
     const errors = [];
     const backend = sinkMod.workerTdmsBackend({ dir: freshDir() }, () => {}, (error) => errors.push(error.message));
     backend.post(null);
@@ -987,15 +1289,21 @@ try {
     const capacity = 4 * (a + b);
     const gates = [];
     const during = [];
+    const changes = [];
     let now = 0;
     const ring = new ringMod.CaptureRing(freshDir(), capacity, {
       clock: { now: () => { now += 1; return { ticks: BigInt(now), epochMs: 1_700_000_000_000 + now * 1000 }; } },
       writer: { write: () => new Promise((resolve) => gates.push(resolve)) },
       onFrameWritten: () => during.push(ring.backlogFraction()),
+      onBacklogChange: () => {
+        changes.push(ring.backlogFraction());
+        if (changes.length === 1) throw new Error('a listener bug');
+      },
     });
     mkdirSync(ring.dir, { recursive: true });
     assert.equal(ring.backlogFraction(), 0, 'an empty ring has no backlog');
     ring.write(Buffer.concat(frames));
+    assert.deepEqual(changes, [(a + b) / capacity], 'the backlog is reported as frames arrive, before any is written');
     for (let waited = 0; gates.length === 0 && waited < 100; waited += 1) await tick();
     assert.equal(ring.backlogFraction(), (a + b) / capacity, 'frames not yet on the drive are backlog');
     const finished = ring.finish();
@@ -1003,8 +1311,10 @@ try {
       for (let waited = 0; gates.length === 0 && waited < 100; waited += 1) await tick();
       gates.shift()();
     }
-    await finished;
+    const drained = await finished;
     assert.deepEqual(during, [b / capacity, 0], 'during onFrameWritten the frame just written is no longer backlog');
+    assert.deepEqual(changes, [(a + b) / capacity, b / capacity, 0], 'and again as each frame leaves the ring for the drive');
+    assert.equal(drained.framesWritten, 2, 'a listener that throws stops neither intake nor the drain');
     assert.equal(ring.backlogFraction(), 0, 'a drained ring has no backlog');
   }
 

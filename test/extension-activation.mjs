@@ -258,13 +258,18 @@ const childProcessMock = {
     };
     spawnCalls.push({ file: _file, args: _args, opts, proc });
     // A piped recorder announces that it started; with `errorPiped` it fails the way Node reports a binary that cannot
-    // start: an 'error' event, then a close, never a throw.
-    if (piped) setImmediate(() => {
+    // start: an 'error' event, then a close, never a throw. With `holdPiped` (a function) it announces only when the
+    // test calls the function it is given.
+    const announce = () => {
       if (spawnMode.errorPiped) {
         handlers.error?.(Object.assign(new Error('spawn ffmpeg ENOENT'), { code: 'ENOENT' }));
         handlers.close?.(-4058, null);
       } else handlers.spawn?.();
-    });
+    };
+    if (piped) {
+      if (typeof spawnMode.holdPiped === 'function') spawnMode.holdPiped(announce);
+      else setImmediate(announce);
+    }
     if (_file === 'node') setImmediate(() => {
       if (spawnMode.error) { if (handlers.error) { handlers.error(new Error('spawn node ENOENT')); } return; }
       const outTrend = opts && opts.env && opts.env.LBA_OUT;
@@ -1782,8 +1787,47 @@ try {
       assert(errorMessages.slice(errorsBeforeEvent).some((message) => /^Capture LabVIEW Launch \(screen recorder\) failed: ffmpeg failed to start \(spawn ffmpeg ENOENT\)\. Install ffmpeg or set labviewBenchmarkActor\.ffmpegPath\.$/.test(message)),
         `an ffmpeg that emits 'error' instead of starting is reported (got ${JSON.stringify(errorMessages.slice(errorsBeforeEvent))})`);
       assert(JSON.parse(readFileSync(join(evented, 'tdms.json'), 'utf8')).framesOffered === 0, 'the TDMS worker is finished when ffmpeg emits error');
+      // LBA-REQ-110: a capture that never started does not leave its capturing beacon behind for the agent's poll to wait on.
+      for (const [failedRun, cause] of [[unstarted, /spawn EPERM/], [evented, /^ffmpeg failed to start \(spawn ffmpeg ENOENT\)/]]) {
+        const status = JSON.parse(readFileSync(join(failedRun, 'capture-status.json'), 'utf8'));
+        assert(status.state === 'failed' && cause.test(status.error) && status.runDir === failedRun && typeof status.stoppedAt === 'string',
+          `a capture that failed to start publishes a failed beacon (got ${JSON.stringify(status)})`);
+      }
       const afterEvent = await capture([png(9, 16)]);
       assert(existsSync(join(afterEvent, 'frame-00001.png')), 'the failed start left no capture active, so the next capture starts');
+
+      // LBA-REQ-110: a second Capture while the first is still starting (ffmpeg not yet spawned) is refused, not started twice.
+      let announce;
+      spawnMode.holdPiped = (release) => { announce = release; };
+      const runsBeforeHeld = runs();
+      const spawnsBeforeHeld = spawnCalls.length;
+      const warningsBeforeHeld = warnMessages.length;
+      let first;
+      try {
+        pipeChunks = [png(9, 16)];
+        first = desktopCommand.handler();
+        for (let waited = 0; announce === undefined && waited < 5000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
+        assert(typeof announce === 'function', 'the first capture reaches its recorder spawn');
+        await desktopCommand.handler();
+        await registered.find((command) => command.id === 'labviewBenchmarkActor.captureLaunch').handler();
+        assert(warnMessages.slice(warningsBeforeHeld).filter((message) => message === 'A LabVIEW capture is already running. Stop it first.').length === 2,
+          `both captures started while the first is starting are refused (got ${JSON.stringify(warnMessages.slice(warningsBeforeHeld))})`);
+      } finally {
+        delete spawnMode.holdPiped;
+        announce?.();
+        await first;
+        pipeChunks = [];
+      }
+      const heldRuns = [...runs()].filter((name) => !runsBeforeHeld.has(name));
+      assert(heldRuns.length === 1 && spawnCalls.slice(spawnsBeforeHeld).filter((call) => call.args?.includes('image2pipe')).length === 1,
+        `only the first capture made a run folder and a recorder (got ${JSON.stringify(heldRuns)})`);
+      const heldDir = join(root, 'captures', heldRuns[0]);
+      writeFileSync(join(heldDir, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      assert(existsSync(join(heldDir, 'frame-00001.png')) && JSON.parse(readFileSync(join(heldDir, 'capture.json'), 'utf8')).frameCount === 1,
+        'the first capture runs and stops as usual');
+      const afterHeld = await capture([png(9, 16)]);
+      assert(existsSync(join(afterHeld, 'frame-00001.png')), 'once it has started, the guard no longer refuses captures');
 
       // A TDMS worker that cannot start leaves the PNG capture as it is.
       workerThrows = true;
@@ -1798,14 +1842,20 @@ try {
 
       // LBA-SYS-REQ-005: TDMS asks the capture's own ring how far the PNG frames are behind, and gives way to them.
       const realBacklog = ringMod.CaptureRing.prototype.backlogFraction;
+      const sinkProto = require(join(repoRoot, 'out', 'captureTdms.js')).CaptureTdmsSink.prototype;
+      const realUpdate = sinkProto.updateBacklog;
+      let updates = 0;
       ringMod.CaptureRing.prototype.backlogFraction = () => 0.5;
+      sinkProto.updateBacklog = function counted() { updates += 1; return realUpdate.call(this); };
       let behind;
       try {
         behind = await capture([png(9, 16), png(10, 16)]);
       } finally {
         ringMod.CaptureRing.prototype.backlogFraction = realBacklog;
+        sinkProto.updateBacklog = realUpdate;
       }
       const behindJson = JSON.parse(readFileSync(join(behind, 'tdms.json'), 'utf8'));
+      assert(updates > behindJson.framesOffered, `the ring tells TDMS its backlog as frames arrive and leave it, not only when one is offered (got ${updates} updates for ${behindJson.framesOffered} frames)`);
       assert(behindJson.framesOffered === 2 && behindJson.framesSkippedBacklog === 2 && behindJson.framesWritten === 0
         && JSON.parse(readFileSync(join(behind, 'capture.json'), 'utf8')).frameCount === 2,
       `TDMS skips the frames offered while the PNG frames wait for the drive (got ${JSON.stringify(behindJson)})`);

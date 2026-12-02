@@ -159,7 +159,8 @@ multi-VM / Codespace topology.
   when its output ended inside a frame (LBA-REQ-109).
 - The ring hands each frame it has written to a TDMS sink (on by default, `captureTdms`). The sink keeps the
   first frame of each second, copies it once and posts it to a worker thread, which decodes the PNG to XRGB
-  and appends it to `images-00001.tdms` and its `.tdms_index` in the wei05 layout, with `index.json`.
+  and appends it to `images-00001.tdms` and its `.tdms_index` in the wei05 layout, journaling each frame it
+  has read back so that Stop can rebuild `index.json` if the worker dies before it writes it.
   At most two frames wait; a busy worker skips frames instead of holding ring space, and RAM admission keeps
   256 MiB for the worker. The TDMS series is what a human reviews in Measurement Data Viewer
   (`wovalab.tdms-viewer`); `tdms.json` records what was written and why TDMS stopped, if it did (LBA-REQ-110).
