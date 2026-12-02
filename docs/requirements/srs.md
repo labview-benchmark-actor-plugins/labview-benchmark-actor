@@ -3294,8 +3294,12 @@ progressively.
   - `assembleCaptureFromDir` and the Wayland finalize step (which re-times frames by position) both use it.
   - A capture folder holding `frame-99998.png` to `frame-100001.png` assembles in that order with `index`
     0 to 3 and `tMs` 0, 1000, 2000, 3000.
+  - A Wayland finalize whose recording decodes to `frame-99998.png` to `frame-100001.png` gives them
+    modification times 1/12 s apart in that order.
 - Verification: `node test/extension-activation.mjs` (T-107). With the text sort restored, the same test
-  fails with `frame-100000.png@0, frame-100001.png@1000, frame-99998.png@-2000, frame-99999.png@-1000`.
+  fails with `frame-100000.png@0, frame-100001.png@1000, frame-99998.png@-2000, frame-99999.png@-1000`,
+  and with the text sort restored in the Wayland finalize step the frame times come out
+  `0.0, 83.3, -166.7, -83.3` ms.
 
 ## Traceability (requirement → architecture view / test)
 

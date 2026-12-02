@@ -1099,9 +1099,15 @@ try {
         process.env.XDG_SESSION_TYPE = 'wayland';
         configStore.labviewPath = process.execPath;
         configStore.ffmpegPath = process.execPath;
-        execFileHandler = (file) => file === 'xdpyinfo'
-          ? { stdout: '  dimensions:    1280x800 pixels (338x211 millimeters)\n' }
-          : { stdout: '' };
+        // LBA-REQ-107: the GNOME recording's frames cross 99,999 -> 100,000, so the re-time must follow the number.
+        const waylandBoundary = ['frame-99998.png', 'frame-99999.png', 'frame-100000.png', 'frame-100001.png'];
+        execFileHandler = (file, args) => {
+          if (file === 'xdpyinfo') return { stdout: '  dimensions:    1280x800 pixels (338x211 millimeters)\n' };
+          if (Array.isArray(args) && args.includes('fps=12')) {
+            for (const name of waylandBoundary) writeFileSync(join(dirname(args.at(-1)), name), 'x');
+          }
+          return { stdout: '' };
+        };
         const captureRoot = join(gsRoot, 'captures');
         const dirsBefore = existsSync(captureRoot) ? readdirSync(captureRoot).length : 0;
         const spawnsBefore = spawnCalls.length;
@@ -1122,8 +1128,15 @@ try {
         assert(!xvfbSpawn, 'Wayland capture never starts a hidden Xvfb display');
         assert(!ffmpegSpawn, 'Wayland capture does not x11grab the incomplete rootless Xwayland display');
         assert(labviewSpawn?.opts?.env === undefined, 'LabVIEW inherits the operator-visible Wayland session');
+        const waylandVideo = `${gnomeRecorderSpawn.args.at(-1)}.mp4`;
+        writeFileSync(waylandVideo, 'mp4');
         await registered.find((r) => r.id === 'labviewBenchmarkActor.stopCapture').handler();
         assert(gnomeRecorderSpawn.proc.killed === true && gnomeRecorderSpawn.proc.signal === 'SIGINT', 'stopping capture asks GNOME Shell to finalize the visible recording');
+        const waylandTimes = waylandBoundary.map((name) => statSync(join(dirname(waylandVideo), name)).mtimeMs);
+        assert(
+          waylandTimes.every((t, i) => Math.abs(t - waylandTimes[0] - (i * 1000) / 12) < 1),
+          `Wayland re-time spaces frames 99,998 to 100,001 1/12 s apart in numeric order, got ${waylandTimes.map((t) => (t - waylandTimes[0]).toFixed(1)).join(',')}`,
+        );
 
         delete process.env.DISPLAY;
         process.env.XDG_SESSION_TYPE = 'x11';
