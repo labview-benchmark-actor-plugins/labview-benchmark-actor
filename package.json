@@ -266,6 +266,13 @@
           "maximum": 120,
           "description": "Frame interval for standalone Windows desktop capture."
         },
+        "labviewBenchmarkActor.captureMaxFps": {
+          "type": "number",
+          "default": 12,
+          "minimum": 1,
+          "maximum": 30,
+          "markdownDescription": "The most frames per second that Capture LabVIEW Launch takes, from 1 through 30; fractions such as `12.5` or `1.3` are allowed. The capture takes as many frames as this computer can grab and encode, up to this rate, and never adds copies of a frame to make up the rate. Lower it so the capture leaves more CPU, RAM and drive to the workload it measures. The Output channel reports the rate each capture achieved. On Ubuntu Wayland, GNOME records at this rate rounded up, and the frames are taken from its video at this rate."
+        },
         "labviewBenchmarkActor.captureStorageRoot": {
           "type": "string",
           "default": "",

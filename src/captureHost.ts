@@ -20,6 +20,16 @@ export function ffmpegRunnable(cmd: string): boolean {
   }
 }
 
+/** LBA-REQ-112: what `<ffmpeg> -version` prints, or '' when it cannot say; ffmpegPassthroughArgs picks the option from it. */
+export function ffmpegVersionText(cmd: string): string {
+  try {
+    const result = spawnSync(cmd, ['-version'], { windowsHide: true, timeout: 5000, encoding: 'utf8' });
+    return typeof result.stdout === 'string' ? result.stdout : '';
+  } catch {
+    return '';
+  }
+}
+
 function findWingetPackageFfmpeg(localAppData: string): string | null {
   const packagesRoot = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
   let packages;

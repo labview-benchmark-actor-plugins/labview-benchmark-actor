@@ -18,8 +18,13 @@ try {
   capturePlatform = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 }
 const {
+  achievedFramesPerSecond,
+  captureFpsOf,
+  captureMaxFps,
   captureMetadataForPlatform,
   ffmpegCaptureArgsForPlatform,
+  ffmpegPassthroughArgs,
+  ffmpegPipeCaptureArgsForPlatform,
   gnomeScreencastScript,
   labviewCandidatesForPlatform,
   linuxSamplerScript,
@@ -83,5 +88,54 @@ assert.match(sampler, /writeMBs/);
 assert.match(sampler, /\/1000000/);
 assert.doesNotMatch(sampler, /\/1048576/);
 assert.doesNotMatch(sampler, /"diskPct":0/);
+
+// LBA-REQ-112 (#8): a maximum frame rate from 1 through 30, fractions allowed; passthrough so no copies are added.
+for (const fps of [1, 1.3, 12, 12.5, 30]) assert.equal(captureMaxFps(fps), fps);
+for (const bad of [0.99, 0, -1, 30.01, Number.NaN, Number.POSITIVE_INFINITY, '12', null, undefined]) {
+  assert.throws(() => captureMaxFps(bad), /^Error: labviewBenchmarkActor\.captureMaxFps must be a number of frames per second from 1 through 30, such as 12, 12\.5 or 1\.3$/);
+}
+for (const [version, mode] of [
+  ['ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg developers', '-vsync'],
+  ['ffmpeg version 5.0.3 Copyright (c) 2000-2022', '-vsync'],
+  ['ffmpeg version 5.1 Copyright (c) 2000-2022', '-fps_mode'],
+  ['ffmpeg version n7.1.1 Copyright (c) 2000-2025', '-fps_mode'],
+  ['ffmpeg version 8.1.2-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers', '-fps_mode'],
+  ['ffmpeg version 10.0 Copyright', '-fps_mode'],
+  ['ffmpeg version N-112345-gabcdef Copyright (c) 2000-2025', '-vsync'],
+  ['some banner\nffmpeg version 6.0 Copyright', '-fps_mode'],
+  ['', '-vsync'],
+]) {
+  assert.deepEqual(ffmpegPassthroughArgs(version), [mode, 'passthrough'], version);
+}
+assert.deepEqual(
+  ffmpegPipeCaptureArgsForPlatform('win32', {}, undefined, undefined, 12.5, ['-fps_mode', 'passthrough']),
+  ['-y', '-f', 'gdigrab', '-framerate', '12.5', '-i', 'desktop', '-fps_mode', 'passthrough', '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'],
+);
+assert.deepEqual(ffmpegCaptureArgsForPlatform('win32', 'f-%05d.png', {}, undefined, undefined, 1.3).slice(0, 5), ['-y', '-f', 'gdigrab', '-framerate', '1.3']);
+assert.throws(() => ffmpegCaptureArgsForPlatform('win32', 'f-%05d.png', {}, undefined, undefined, 31), /captureMaxFps/);
+assert.match(gnomeScreencastScript(12.5), /framerate: new GLib\.Variant\("i", 13\)/);
+assert.match(gnomeScreencastScript(1.3), /framerate: new GLib\.Variant\("i", 2\)/);
+assert.match(gnomeScreencastScript(), /framerate: new GLib\.Variant\("i", 12\)/);
+assert.throws(() => gnomeScreencastScript(0.5), /captureMaxFps/);
+assert.equal(captureFpsOf({ workload: 'labview-launch', framesPerSecond: 12.5 }), 12.5);
+assert.equal(captureFpsOf({ workload: 'labview-launch' }), 12);
+assert.equal(achievedFramesPerSecond([]), null);
+assert.equal(achievedFramesPerSecond([5]), null);
+assert.equal(achievedFramesPerSecond([5, 5]), null);
+assert.equal(achievedFramesPerSecond([0, 80, 160]), 12.5);
+
+// The real Windows Sandbox measurement: each case's achieved rate comes back from its arrivals, and only the
+// constant-rate default at a maximum the host cannot reach writes copies (300 frames from 147 grabbed).
+const probe = JSON.parse(readFileSync(new URL('./fixtures/capture-fps/sandbox-fps-probe.json', import.meta.url), 'utf8'));
+assert.equal(probe.schema, 'lba-sandbox-fps-probe@1');
+assert.equal(probe.cases.length, 7);
+for (const sample of probe.cases) {
+  const achieved = achievedFramesPerSecond(sample.arrivalsS.map((seconds) => seconds * 1000));
+  assert.ok(Math.abs(achieved - sample.achievedFps) < 0.001, `${sample.case}: ${achieved} vs ${sample.achievedFps}`);
+  const maximum = Number(/^r([\d.]+)-/.exec(sample.case)[1]);
+  assert.ok(achieved <= maximum + 0.01, `${sample.case}: never faster than its maximum`);
+  const passthrough = sample.args.includes('passthrough');
+  assert.equal(sample.written > sample.captured, !passthrough && achieved < maximum - 1, `${sample.case}: only CFR below the maximum pads with copies`);
+}
 
 console.log('capture-platform: PASS');

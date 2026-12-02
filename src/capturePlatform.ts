@@ -14,6 +14,35 @@ export interface CaptureMetadata {
 export const CAPTURE_SOURCES = ['ffmpeg-gdigrab', 'ffmpeg-x11grab', 'gnome-shell-screencast', 'ffmpeg-lavfi-testsrc'] as const;
 export type CaptureSource = (typeof CAPTURE_SOURCES)[number];
 export const MAX_CAPTURE_FPS = 30;
+/** LBA-REQ-112: `labviewBenchmarkActor.captureMaxFps` caps a LabVIEW-launch capture; the host's ingest rate sets the rest. */
+export const DEFAULT_CAPTURE_MAX_FPS = 12;
+export const MIN_CAPTURE_MAX_FPS = 1;
+
+/** LBA-REQ-112: the most frames per second a LabVIEW-launch capture may take, a number from 1 through 30 (12.5 and 1.3 are allowed). */
+export function captureMaxFps(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < MIN_CAPTURE_MAX_FPS || value > MAX_CAPTURE_FPS) {
+    throw new Error(`labviewBenchmarkActor.captureMaxFps must be a number of frames per second from ${MIN_CAPTURE_MAX_FPS} through ${MAX_CAPTURE_FPS}, such as 12, 12.5 or 1.3`);
+  }
+  return value;
+}
+
+/**
+ * LBA-REQ-112: the ffmpeg output option that writes only the frames the grabber delivered, with no copies added to
+ * hold a constant rate the host cannot reach. `-fps_mode` exists from ffmpeg 5.1; older builds (Ubuntu 22.04 ships
+ * 4.4) and builds whose `-version` line has no release number take `-vsync`, which every ffmpeg through 8.1 accepts.
+ */
+export function ffmpegPassthroughArgs(versionText: string): string[] {
+  const match = /^ffmpeg version n?(\d+)\.(\d+)/m.exec(versionText);
+  const fpsMode = match !== null && (Number(match[1]) > 5 || (Number(match[1]) === 5 && Number(match[2]) >= 1));
+  return fpsMode ? ['-fps_mode', 'passthrough'] : ['-vsync', 'passthrough'];
+}
+
+/** LBA-REQ-112: the rate a capture achieved, from its frames' arrival times: intervals over elapsed seconds, or null below two frames. */
+export function achievedFramesPerSecond(arrivalMs: readonly number[]): number | null {
+  if (arrivalMs.length < 2) return null;
+  const elapsedMs = arrivalMs[arrivalMs.length - 1] - arrivalMs[0];
+  return elapsedMs > 0 ? ((arrivalMs.length - 1) * 1000) / elapsedMs : null;
+}
 
 export function desktopCaptureInterval(value: unknown): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 120) {
@@ -30,7 +59,7 @@ export function captureFramesPerSecond(value: unknown): number {
   return value;
 }
 
-/** The frame rate a capture was recorded at, from its capture-meta.json: framesPerSecond, else 1/interval, else 12. */
+/** The frame rate a capture was recorded at, from its capture-meta.json: framesPerSecond (the maximum of a LabVIEW-launch capture, LBA-REQ-112), else 1/interval, else 12. */
 export function captureFpsOf(meta: Pick<CaptureMetadata, 'workload' | 'frameIntervalSeconds' | 'framesPerSecond'>): number {
   if (meta.framesPerSecond !== undefined) return captureFramesPerSecond(meta.framesPerSecond);
   return meta.workload === 'desktop-capture' ? 1 / desktopCaptureInterval(meta.frameIntervalSeconds) : 12;
@@ -62,11 +91,13 @@ export function captureMetadataForPlatform(platform: NodeJS.Platform, sessionTyp
   return { workload: 'labview-launch', plane: 'WIN', source: 'ffmpeg-gdigrab' };
 }
 
-export function gnomeScreencastScript(): string {
+/** The GNOME Shell recorder client; the recorder takes a whole frame rate, so a fractional maximum rounds up (LBA-REQ-112). */
+export function gnomeScreencastScript(maxFps: number = DEFAULT_CAPTURE_MAX_FPS): string {
+  const framerate = Math.ceil(captureMaxFps(maxFps));
   return [
     'const { Gio, GLib, GLibUnix } = imports.gi;',
     'const proxy = Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, null, "org.gnome.Shell.Screencast", "/org/gnome/Shell/Screencast", "org.gnome.Shell.Screencast", null);',
-    'const options = { framerate: new GLib.Variant("i", 12), "draw-cursor": new GLib.Variant("b", true) };',
+    `const options = { framerate: new GLib.Variant("i", ${framerate}), "draw-cursor": new GLib.Variant("b", true) };`,
     'const [started, output] = proxy.call_sync("Screencast", new GLib.Variant("(sa{sv})", [ARGV[0], options]), Gio.DBusCallFlags.NONE, -1, null).deep_unpack();',
     'if (!started) throw new Error("GNOME Shell rejected the screencast request");',
     'print(`READY:${output}`);',
@@ -94,20 +125,27 @@ export function ffmpegCaptureArgsForPlatform(
   env: NodeJS.ProcessEnv = process.env,
   x11VideoSize?: string,
   frameIntervalSeconds?: number,
+  maxFps: number = DEFAULT_CAPTURE_MAX_FPS,
 ): string[] {
-  const frameRate = frameIntervalSeconds === undefined ? '12' : `1/${desktopCaptureInterval(frameIntervalSeconds)}`;
+  const frameRate = frameIntervalSeconds === undefined ? String(captureMaxFps(maxFps)) : `1/${desktopCaptureInterval(frameIntervalSeconds)}`;
   return ffmpegFrameCaptureArgs(platform, framePattern, frameRate, env, x11VideoSize);
 }
 
-/** LBA-REQ-109: the same capture, streaming PNG frames to stdout so the extension's RAM ring writes the files. */
+/**
+ * LBA-REQ-109: the same capture, streaming PNG frames to stdout so the extension's RAM ring writes the files.
+ * LBA-REQ-112: `passthrough` (from ffmpegPassthroughArgs) makes ffmpeg write only the frames it grabbed, so a host
+ * that cannot reach the maximum gives fewer frames instead of copies.
+ */
 export function ffmpegPipeCaptureArgsForPlatform(
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv = process.env,
   x11VideoSize?: string,
   frameIntervalSeconds?: number,
+  maxFps: number = DEFAULT_CAPTURE_MAX_FPS,
+  passthrough: readonly string[] = [],
 ): string[] {
-  const args = ffmpegCaptureArgsForPlatform(platform, 'pipe:1', env, x11VideoSize, frameIntervalSeconds);
-  return [...args.slice(0, -1), '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'];
+  const args = ffmpegCaptureArgsForPlatform(platform, 'pipe:1', env, x11VideoSize, frameIntervalSeconds, maxFps);
+  return [...args.slice(0, -1), ...passthrough, '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'];
 }
 
 /** The desktop frame-sequence capture argv (gdigrab on Windows, x11grab on Xorg) at an ffmpeg `-framerate` value. */
