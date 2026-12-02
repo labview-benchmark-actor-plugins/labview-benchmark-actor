@@ -155,8 +155,8 @@ multi-VM / Codespace topology.
   in `capture.json` counts it as a missing long payload; `frames.jsonl` receives
   each packet in frame order as soon as its frame is written or deferred (a bounded number wait in RAM);
   `ring.json` records the ring's peak use and drain rate. Stop waits for the recorder to close before it
-  finishes the ring, and fails when ffmpeg ended with an error, or had to be killed, instead of quitting
-  (LBA-REQ-109).
+  finishes the ring, and fails when ffmpeg ended with an error, or had to be killed, instead of quitting, or
+  when its output ended inside a frame (LBA-REQ-109).
 
 ### 3.4 Viewer view — addresses LBA-REQ-004, LBA-REQ-005
 - A single **selected-time** value is the source of truth. The draggable

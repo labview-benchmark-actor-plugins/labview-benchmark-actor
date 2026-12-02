@@ -80,7 +80,9 @@ already in RAM are still written, and stopping reports how many frames were take
 has not closed after 4 s it is killed, and stopping fails after saving the frames already received, because
 the frames ffmpeg had not sent yet are missing; if it still has not closed after 12 s, stopping fails the
 same way. If ffmpeg ends with an error (a nonzero exit code or a crash) instead of quitting when asked,
-stopping also fails after saving its frames, and shows its exit code and the last lines it printed.
+stopping also fails after saving its frames, and shows its exit code and the last lines it printed. If its
+output ends partway through a frame, stopping fails after saving the frames before it and names the frame
+that was cut off.
 
 ## Handoff Beacon (agent&#8596;human)
 

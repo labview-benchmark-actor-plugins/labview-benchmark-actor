@@ -3394,14 +3394,17 @@ progressively.
     missing. A recorder that Stop had to kill fails stop the same way, saying the frames it had not sent yet
     are missing. An ffmpeg that ends any other way but by quitting with exit code 0 when asked (a nonzero exit
     code or a signal, before or after Stop) fails stop too, with its exit code or signal; for ffmpeg both
-    failures give the last lines of its stderr. When the ring fails too, stop names both causes.
+    failures give the last lines of its stderr. When the ring fails too, stop names both causes. Output that
+    ends inside a frame, with bytes after the last whole PNG when the recorder has closed, fails stop as well,
+    naming those bytes and that frame's number, so a cut-off last frame is never assembled as a whole capture;
+    a stream the ring has already refused names only that refusal.
   - Stop then waits until the drain has written every frame in the ring, finishes `frames.jsonl` (one short
     packet per frame) and writes `ring.json` (schema `labview-benchmark-actor/capture-ring@1`, ring size, peak
     use, frames received, written, deferred and lost, bytes written, truncated tail bytes, drain MB/s and the
     slowest frame write). A drive write that fails is shown once while capturing, and stop fails with the
     number of frames written and the number left in RAM.
 - Verification: `node test/extension-activation.mjs`, `node test/branch-coverage.mjs` and
-  `node experiments/mprr-capture-ring/verify-launch-capture.mjs` (T-109). Thirty-three mutants each fail a check: releasing
+  `node experiments/mprr-capture-ring/verify-launch-capture.mjs` (T-109). Thirty-six mutants each fail a check: releasing
   a frame's bytes before its write, not rolling back a deferred frame, not stamping the mtime, stopping
   without waiting for the drain, not copying the wrapped part of a frame, skipping the RAM admission, not
   finishing the ring at stop, leaving ffmpeg writing files, dropping the frames before a bad byte, letting a
@@ -3409,7 +3412,8 @@ progressively.
   after a kill, never sending `SIGKILL`, stopping without waiting for the recorder to close, not counting an
   append under way, ignoring ffmpeg's exit, dropping its stderr, letting a recorder that Stop killed pass,
   reporting that kill as an exit in `recorderExitFailure` or in Stop, dropping a killed ffmpeg's stderr,
-  checking the GNOME Shell recorder's exit code,
+  checking the GNOME Shell recorder's exit code, letting output that ends inside a frame pass, also reporting
+  a stream refused inside a frame as cut off, naming the frame before the cut one,
   assembling only the frames before a gap, timing a clip by the frame rate instead of the arrival times, and,
   in the dual-packet receipt, leaving out the frames without a PNG, reading none from `frames.jsonl`,
   counting written frames or frame 0 from it, numbering by frame number instead of position, not sorting,

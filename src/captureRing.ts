@@ -391,7 +391,7 @@ export class CaptureRing {
   /**
    * Call after ffmpeg has closed: waits until every frame in the ring is on the drive, finishes frames.jsonl (one
    * short packet per frame) and writes ring.json (this summary). Throws if a frame or frames.jsonl could not be
-   * written, the stream was not PNG, or the metadata budget was used up.
+   * written, the stream was not PNG or ended inside a frame, or the metadata budget was used up.
    */
   async finish(): Promise<CaptureRingSummary> {
     this.closed = true;
@@ -436,6 +436,8 @@ export class CaptureRing {
       );
     }
     if (this.intakeFailure) problems.push(`The capture stopped taking frames after ${this.nextIndex - 1} frame(s): ${this.intakeFailure.message}`);
+    // A stream refused mid-frame already explains its tail; otherwise a tail means the recorder's last frame is missing.
+    else if (truncatedTailBytes > 0) problems.push(`ffmpeg output ended ${truncatedTailBytes} byte(s) into frame ${this.nextIndex}, so that frame is missing`);
     if (problems.length > 0) throw new Error(problems.join('; '));
     return summary;
   }

@@ -1397,12 +1397,35 @@ try {
       broken.write(Buffer.concat([sized[0], sized[1].subarray(0, 20)]));
       let failed = '';
       try { await broken.finish(); } catch (error) { failed = error.message; }
-      assert(/failed after 0 frame\(s\): EIO: i\/o error, write; 1 frame\(s\) held in RAM were not written/.test(failed) && failures.length === 1,
-        `a drive that fails is reported once and at stop (got ${failed})`);
+      assert(/failed after 0 frame\(s\): EIO: i\/o error, write; 1 frame\(s\) held in RAM were not written; ffmpeg output ended 20 byte\(s\) into frame 2, so that frame is missing$/.test(failed) && failures.length === 1,
+        `a drive that fails is reported once and at stop, beside the frame the stream cut off (got ${failed})`);
       const lost = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
       const brokenJson = JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8'));
       assert(lost.length === 1 && lost[0].deferred === 'drain-failed' && brokenJson.framesLost === 1 && brokenJson.truncatedTailBytes === 20,
         'the unwritten frame and the partial frame at stop are both recorded');
+
+      // A stream that ends inside a frame fails the stop, because that frame is missing; the frames before it are kept.
+      const cutDrive = drive();
+      const cutErrors = [];
+      const cut = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: cutDrive.writer, onError: (error) => cutErrors.push(error) });
+      cut.write(Buffer.concat([sized[0], sized[1].subarray(0, 20)]));
+      let cutOff = '';
+      try { await cut.finish(); } catch (error) { cutOff = error.message; }
+      const cutPackets = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      const cutJson = JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8'));
+      assert(cutOff === 'ffmpeg output ended 20 byte(s) into frame 2, so that frame is missing' && cutErrors.length === 0,
+        `a stream that ends inside a frame fails the stop (got ${cutOff})`);
+      assert(cutPackets.length === 1 && cutPackets[0].written && cutDrive.files.get('frame-00001.png')?.data.equals(sized[0])
+        && cutJson.framesWritten === 1 && cutJson.truncatedTailBytes === 20, 'the frame before the cut is written and the cut bytes are counted');
+      // A stream refused inside a frame names that cause only.
+      const refused = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: drive().writer });
+      refused.write(sized[1].subarray(0, 33));
+      refused.write(Buffer.from([0xff, 0xff, 0xff, 0xff, 0x49, 0x44, 0x41, 0x54]));
+      let refusedMessage = '';
+      try { await refused.finish(); } catch (error) { refusedMessage = error.message; }
+      assert(/^The capture stopped taking frames after 0 frame\(s\): ffmpeg output is not a PNG stream \(chunk length 4294967295 at byte 33\)$/.test(refusedMessage)
+        && JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8')).truncatedTailBytes === 33,
+        `a stream refused inside a frame is not also reported as cut off (got ${refusedMessage})`);
 
       const garbage = [];
       const confused = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: drive().writer, onError: (error) => garbage.push(error) });
@@ -1611,6 +1634,22 @@ try {
         `an ffmpeg that Stop had to kill fails the stop (got ${JSON.stringify(killErrors)})`);
       assert(readFileSync(join(killedDir, 'frame-00002.png')).equals(piped[1]) && JSON.parse(readFileSync(join(killedDir, 'ring.json'), 'utf8')).framesWritten === 2
         && !existsSync(join(killedDir, 'capture.json')), 'the frames a killed ffmpeg sent reach the drive, and no capture is assembled from them');
+
+      // An ffmpeg that quits when asked but whose output ends inside a frame fails the stop too: that frame is missing.
+      const runsBeforeCut = readdirSync(join(root, 'captures'));
+      pipeChunks = reads(Buffer.concat([piped[0], piped[1].subarray(0, 20)]), 9);
+      await desktopCommand.handler();
+      pipeChunks = [];
+      const cutDir = join(root, 'captures', readdirSync(join(root, 'captures')).find((name) => !runsBeforeCut.includes(name)));
+      const errorsBeforeCut = errorMessages.length;
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      const cutStopErrors = errorMessages.slice(errorsBeforeCut);
+      const cutRing = JSON.parse(readFileSync(join(cutDir, 'ring.json'), 'utf8'));
+      assert(cutStopErrors.some((message) => /ffmpeg output ended 20 byte\(s\) into frame 2, so that frame is missing/.test(message)),
+        `an ffmpeg output that ends inside a frame fails the stop (got ${JSON.stringify(cutStopErrors)})`);
+      assert(readFileSync(join(cutDir, 'frame-00001.png')).equals(piped[0]) && !existsSync(join(cutDir, 'frame-00002.png'))
+        && cutRing.framesWritten === 1 && cutRing.truncatedTailBytes === 20 && !existsSync(join(cutDir, 'capture.json')),
+        'the frame before the cut reaches the drive, and no capture is assembled from them');
     } finally {
       os.freemem = realFreemem;
       pipeChunks = [];
