@@ -311,7 +311,7 @@
         "labviewBenchmarkActor.ffmpegPath": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Path to `ffmpeg` used to capture the LabVIEW launch at 12 fps (Windows `gdigrab`; Ubuntu graphical session `x11grab`). Leave empty to resolve the Windows installer/WinGet copy or `ffmpeg` from `PATH`."
+          "markdownDescription": "Path to `ffmpeg` used to capture the LabVIEW launch at up to `#labviewBenchmarkActor.captureMaxFps#` (Windows `gdigrab`; Ubuntu graphical session `x11grab`; GNOME Wayland frame selection). A path with a folder in it, such as `./tools/ffmpeg`, is taken from the extension host's working directory when the capture starts; a bare name such as `ffmpeg` is found on `PATH`. Leave empty to resolve the Windows installer/WinGet copy or `ffmpeg` from `PATH`."
         },
         "labviewBenchmarkActor.labviewPath": {
           "type": "string",

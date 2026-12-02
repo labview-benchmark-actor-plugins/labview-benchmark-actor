@@ -10,7 +10,7 @@
 import Module, { createRequire } from 'node:module';
 import { existsSync, readFileSync, readdirSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, statSync, copyFileSync, chmodSync, utimesSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { basename, dirname, join, posix, sep, win32 } from 'node:path';
+import { basename, dirname, join, posix, relative as relativePath, resolve as resolvePath, sep, win32 } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -2242,7 +2242,7 @@ try {
         // LBA-REQ-112: GNOME records only when the screen changes, so each frame keeps its own time in the recording.
         const waylandBoundary = ['frame-99998.png', 'frame-99999.png', 'frame-100000.png', 'frame-100001.png'];
         const waylandTimesFile = 'wayland-frame-times.txt';
-        const timesListing = (times) => times.map((t, i) => `frame:${i}    pts:${Math.round(t * 90000)}    pts_time:${t}\nlba_frame=1\n`).join('');
+        const timesListing = (times) => times.map((t, i) => `frame:${i}    pts:${Math.round(t * 1e6)}    pts_time:${t}\nlba_frame=1\n`).join('');
         // What ffmpeg does with the extraction arguments: writes the frames to the pattern and lists their times in the
         // times file, a name relative to the folder it runs in.
         const waylandExtractor = (frameNames, times, seen) => (file, args, options) => {
@@ -2393,9 +2393,24 @@ try {
     assert(ext.ffmpegRunnable(join(tmpdir(), 'no-such-ffmpeg-xyz')) === false, 'ffmpegRunnable is false for a missing binary');
     spawnSyncHandler = () => { throw new Error('probe failed'); };
     assert(ext.ffmpegRunnable('ffmpeg') === false, 'ffmpegRunnable contains a thrown probe failure');
+    spawnSyncHandler = () => ({ error: Object.assign(new Error('spawnSync ffmpeg ETIMEDOUT'), { code: 'ETIMEDOUT' }) });
+    assert(ext.ffmpegRunnable('ffmpeg') === true, 'ffmpegRunnable counts a probe that timed out as spawned (a first start slowed by a scan)');
+    spawnSyncHandler = () => ({ error: Object.assign(new Error('spawnSync ffmpeg EACCES'), { code: 'EACCES' }) });
+    assert(ext.ffmpegRunnable('ffmpeg') === false, 'ffmpegRunnable is false for a probe that could not start');
     spawnSyncHandler = (...args) => realChildProcess.spawnSync(...args);
     configStore.ffmpegPath = process.execPath;
     assert(ext.resolveFfmpegChecked() === process.execPath, 'resolveFfmpegChecked returns a configured runnable ffmpeg');
+    // A GNOME Stop runs ffmpeg in the run folder (LBA-REQ-112), so a configured relative path is made absolute first.
+    configStore.ffmpegPath = ` ${relativePath(process.cwd(), process.execPath)} `;
+    assert(ext.resolveFfmpegChecked() === resolvePath(process.execPath), `resolveFfmpegChecked makes a configured relative path absolute (got ${ext.resolveFfmpegChecked()})`);
+    const savedPathBare = process.env.PATH;
+    process.env.PATH = dirname(process.execPath);
+    configStore.ffmpegPath = basename(process.execPath);
+    try {
+      assert(ext.resolveFfmpegChecked() === basename(process.execPath), 'resolveFfmpegChecked leaves a configured bare command for PATH to find');
+    } finally {
+      process.env.PATH = savedPathBare;
+    }
     configStore.ffmpegPath = join(tmpdir(), 'no-such-ffmpeg-xyz');
     assert(ext.resolveFfmpegChecked() === null, 'resolveFfmpegChecked rejects a configured-but-unspawnable ffmpeg');
     delete configStore.ffmpegPath;

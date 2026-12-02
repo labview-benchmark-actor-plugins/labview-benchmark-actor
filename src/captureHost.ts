@@ -14,7 +14,9 @@ export function ffmpegRunnable(cmd: string): boolean {
   try {
     // `-version` is a fast, side-effect-free probe. We only care that the binary SPAWNS (no ENOENT): a present
     // ffmpeg exits 0, and even a mismatched build still spawns. spawnSync sets `.error` (does not throw) on ENOENT.
-    return !spawnSync(cmd, ['-version'], { windowsHide: true, timeout: 5000 }).error;
+    // A probe that times out did spawn: a freshly installed ffmpeg can take longer than that to start while it is scanned.
+    const { error } = spawnSync(cmd, ['-version'], { windowsHide: true, timeout: 5000 });
+    return !error || (error as NodeJS.ErrnoException).code === 'ETIMEDOUT';
   } catch {
     return false;
   }
@@ -67,7 +69,12 @@ function findWingetPackageFfmpeg(localAppData: string): string | null {
 
 export function resolveFfmpegCommand(configuredPath = '', env: NodeJS.ProcessEnv = process.env): string | null {
   const configured = configuredPath.trim();
-  if (configured) return ffmpegRunnable(configured) ? configured : null;
+  if (configured) {
+    // A path that names a folder is made absolute against the working directory now, so ffmpeg still starts when a
+    // GNOME Stop runs it in the run folder (LBA-REQ-112); a bare command is left for PATH to find.
+    const command = path.basename(configured) === configured ? configured : path.resolve(configured);
+    return ffmpegRunnable(command) ? command : null;
+  }
   const localAppData = env.LOCALAPPDATA;
   const staged = localAppData ? path.join(localAppData, 'lba', 'ffmpeg.exe') : '';
   if (staged && existsSync(staged)) return staged;

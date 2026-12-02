@@ -64,11 +64,18 @@ const report = [];
 for (const [sourceName, sourceSpec] of Object.entries(sources)) {
   const filters = [...(sourceSpec.select ? [`select='${sourceSpec.select}'`] : []), 'settb=1/90000', `setpts=${sourceSpec.setpts}`].join(',');
   const video = join(root, `${sourceName}.mp4`);
+  // The encoder's own time base would otherwise be 1/rate, which rounds the jitter back onto the regular grid.
   execFileSync(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc2=size=320x240:rate=${sourceSpec.rate}`, '-t', '4',
-    '-vf', filters, '-fps_mode', 'passthrough', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-video_track_timescale', '90000', video]);
+    '-vf', filters, '-fps_mode', 'passthrough', '-enc_time_base', '1:90000', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-video_track_timescale', '90000', video]);
   sourceSpec.video = video;
   sourceSpec.times = execFileSync(ffprobe, ['-v', 'error', '-select_streams', 'v', '-show_entries', 'frame=pts_time', '-of', 'csv=p=0', video], { encoding: 'utf8' })
     .split(/\r?\n/).filter(Boolean).map(Number);
+  // How far ffprobe finds the frames from the recording's regular 1/rate grid: above 1 ms only if the jitter survived.
+  const [t0] = sourceSpec.times;
+  sourceSpec.jitterMs = Number((Math.max(...sourceSpec.times.map((t) => Math.abs(t - t0 - Math.round((t - t0) * sourceSpec.rate) / sourceSpec.rate))) * 1000).toFixed(3));
+  const jittered = sourceSpec.setpts !== 'PTS';
+  if (jittered && !(sourceSpec.jitterMs > 1)) failures.push(`${sourceName}: ffprobe finds the frames at most ${sourceSpec.jitterMs} ms from the 1/${sourceSpec.rate} s grid, so the jitter did not survive encoding`);
+  if (!jittered && !(sourceSpec.jitterMs < 0.02)) failures.push(`${sourceName}: a steady recording is ${sourceSpec.jitterMs} ms off its grid`);
 }
 for (const [sourceName, maxFps] of cases) {
   const source = sources[sourceName];
@@ -90,7 +97,7 @@ for (const [sourceName, maxFps] of cases) {
   const span = listed.at(-1) - listed[0];
   const achieved = span > 0 ? (listed.length - 1) / span : null;
   const row = {
-    source: sourceName, maxFps, sourceFrames: source.times.length, kept: frames.length, timed: listed.length, uniqueImages: hashes.size,
+    source: sourceName, maxFps, sourceFrames: source.times.length, sourceJitterMs: source.jitterMs, kept: frames.length, timed: listed.length, uniqueImages: hashes.size,
     expected: expected.length, floorRuleKept: floorKept.length, achievedFps: achieved === null ? null : Number(achieved.toFixed(2)),
     largestGapS: Number(Math.max(...listed.slice(1).map((t, i) => t - listed[i])).toFixed(3)),
   };

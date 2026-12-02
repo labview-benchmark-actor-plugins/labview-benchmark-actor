@@ -124,14 +124,18 @@ assert.throws(() => gnomeScreencastScript(0.5), /captureMaxFps/);
 // The GNOME recording's frames are selected, never resampled: the first in each 1/maximum slot, written with passthrough.
 assert.deepEqual(waylandFrameExtractionArgs('/run/visible-desktop.mp4', '/run/frame-%05d.png', 12.5, ['-fps_mode', 'passthrough']), [
   '-nostdin', '-hide_banner', '-loglevel', 'error', '-i', '/run/visible-desktop.mp4',
-  '-vf', "select='isnan(prev_selected_t)+gt(round(t*12.5),round(prev_selected_t*12.5))',metadata=mode=add:key=lba_frame:value=1,metadata=mode=print:key=lba_frame:file=wayland-frame-times.txt",
+  '-vf', "select='isnan(prev_selected_t)+gt(round(t*12.5),round(prev_selected_t*12.5))',settb=1/1000000,metadata=mode=add:key=lba_frame:value=1,metadata=mode=print:key=lba_frame:file=wayland-frame-times.txt",
   '-fps_mode', 'passthrough', '/run/frame-%05d.png',
 ]);
 assert.deepEqual(waylandFrameExtractionArgs('v.mp4', 'f-%05d.png', 60, ['-vsync', 'passthrough']).slice(-3), ['-vsync', 'passthrough', 'f-%05d.png']);
 assert.throws(() => waylandFrameExtractionArgs('v.mp4', 'f-%05d.png', 0.5, ['-vsync', 'passthrough']), /captureMaxFps/);
-assert.deepEqual(waylandFrameTimes('frame:0    pts:0       pts_time:0\nlba_frame=1\nframe:1    pts:2560    pts_time:0.2\r\nlba_frame=1\r\nframe:12   pts:131072  pts_time:10.24\nlba_frame=1\n'), [0, 0.2, 10.24]);
+// Each time comes from the integer pts in microseconds: ffmpeg 4.4 prints pts_time to six significant digits, 10000.2 for
+// both of the frames 83 ms apart at 10,000.17 and 10,000.25 s.
+assert.deepEqual(waylandFrameTimes('frame:0    pts:0       pts_time:0\nlba_frame=1\nframe:1    pts:200000  pts_time:0.2\r\nlba_frame=1\r\nframe:12   pts:10240000 pts_time:10.24\nlba_frame=1\n'), [0, 0.2, 10.24]);
+assert.deepEqual(waylandFrameTimes('frame:120001 pts:10000083333 pts_time:10000.1\nlba_frame=1\nframe:120002 pts:10000166667 pts_time:10000.2\nlba_frame=1\nframe:120003 pts:10000250000 pts_time:10000.2\nlba_frame=1\n'), [10000.083333, 10000.166667, 10000.25]);
 assert.deepEqual(waylandFrameTimes(''), []);
 assert.throws(() => waylandFrameTimes('frame:0    pts:NOPTS   pts_time:NOPTS\nlba_frame=1\n'), /^Error: ffmpeg listed a frame of the GNOME recording with no time \(NOPTS\)$/);
+assert.throws(() => waylandFrameTimes('frame:0    pts:0.5     pts_time:0.5\nlba_frame=1\n'), /no time \(0\.5\)$/);
 assert.equal(captureFpsOf({ workload: 'labview-launch', framesPerSecond: 12.5 }), 12.5);
 assert.equal(captureFpsOf({ workload: 'labview-launch', framesPerSecond: 240 }), 240);
 assert.throws(() => captureFpsOf({ workload: 'labview-launch', framesPerSecond: 0.5 }), /captureMaxFps/);

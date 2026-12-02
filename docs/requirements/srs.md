@@ -3730,10 +3730,16 @@ progressively.
     frame in each 1/maximum slot of the recording's own timestamps, with the slots centred on multiples of
     1/maximum (`select` on `round(t*<maximum>)`, so a recording at the maximum keeps every frame even when
     its timestamps jitter), and writes them with the passthrough option, so no frame is a copy and a gap
-    stays a gap. ffmpeg runs in the run folder and lists the time of each frame it keeps in
-    `wayland-frame-times.txt`; Stop reads that list, removes it, and gives each frame, in number order, its
-    listed time after the start. A frame with no time (`NOPTS`), or a number of frames other than the
-    number of times, fails the capture. Taking the frames with `fps=<maximum>` instead, as before PR #11,
+    stays a gap. ffmpeg runs in the run folder and lists each frame it keeps in `wayland-frame-times.txt`,
+    with its timestamp as an integer `pts` in microseconds (`settb=1/1000000`); Stop reads that list,
+    removes it, and gives each frame, in number order, its listed time after the start. The time comes from
+    `pts`, not the printed `pts_time`: ffmpeg 4.4 prints `pts_time` to six significant digits, so past 1,000
+    seconds the times lose their milliseconds and past 10,000 seconds frames 83 ms apart can share one. A
+    configured `labviewBenchmarkActor.ffmpegPath` with a folder in it (`./tools/ffmpeg`) is made absolute
+    against the extension host's working directory when the capture starts, so it still names ffmpeg in the
+    run folder; a bare name (`ffmpeg`) is left for `PATH`. A frame with no time (`NOPTS`), or a number of
+    frames other than the number of times, fails the capture. Taking the frames with `fps=<maximum>`
+    instead, as before PR #11,
     added copies whenever the recording was slower than the maximum, and timing them by position reported
     the maximum as the rate achieved.
     Centred slots keep at most one frame per slot, so a recording of T seconds gives at most T x maximum + 1
@@ -3745,7 +3751,9 @@ progressively.
     kept all 120 frames at a maximum of 60 or 30, 51 at 12.5 and 49 at 12. Of a 30 fps recording with no
     frame between 1 and 2 seconds, it kept all 89 at 60 and 39 at 12.5, with the gap kept (1.1 seconds).
     Of recordings at 12 and 13 fps whose timestamps are jittered by up to 6 ms, at a maximum equal to
-    their rate, it kept every frame (48 of 48 and 52 of 52), where `floor` slots keep 32 and 48. Every
+    their rate, it kept every frame (48 of 48 and 52 of 52), where `floor` slots keep 43 and 41. ffprobe
+    found those recordings 5.989 and 5.01 ms off their regular grid, so the jitter survived encoding
+    (`-enc_time_base 1:90000`). Every
     kept frame was a distinct image with its own listed time, and the times matched the slot rule.
   - `capture-meta.json` records the maximum as `framesPerSecond`, which `capture.json` keeps as `fps`. The
     Output channel names the maximum and the passthrough option when the capture starts, and when it stops
@@ -3753,7 +3761,7 @@ progressively.
     below two frames or with no time between them), beside the maximum. The start message tells the
     operator the capture takes up to the maximum, as many frames as the computer takes in.
 - Verification: `node test/capture-platform.mjs` and `node test/extension-activation.mjs` (T-112).
-  Forty-seven mutants each fail a check: refusing a maximum of exactly 1, dropping the minimum, putting
+  Fifty-three mutants each fail a check: refusing a maximum of exactly 1, dropping the minimum, putting
   back a ceiling of 30, reading a recorded launch maximum through the local-model loop's 30 fps limit or
   the loop's rate without it, accepting only whole numbers, accepting infinity or NaN, a default other than
   12, picking `-fps_mode` for 5.0 or `-vsync` for 6.x, ignoring an `n` prefix or a banner before the
@@ -3766,8 +3774,10 @@ progressively.
   fixed `-vsync` or no passthrough option in the Wayland step, resampling with `fps=<maximum>`, keeping
   frames 1/maximum apart instead of one per slot, slots that are not centred, dropping the passthrough
   option or the list of times from the extraction arguments, not validating its maximum, accepting a frame
-  with no time or reading only the first time, and leaving the maximum, the option or the achieved rate
-  out of the Output or the start message.
+  with no time or reading only the first time, listing the times without `settb` or reading them as 90 kHz
+  ticks, counting a `-version` probe that timed out as not started or any failed probe as started, leaving
+  a configured relative `ffmpegPath` relative or making a bare one absolute, and leaving the maximum, the
+  option or the achieved rate out of the Output or the start message.
 
 ## Traceability (requirement → architecture view / test)
 

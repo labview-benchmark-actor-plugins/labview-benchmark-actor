@@ -94,7 +94,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   `-fps_mode passthrough` (`-vsync passthrough` before ffmpeg 5.1), for Capture Desktop as well. Before, ffmpeg
   padded a slow host's capture to 12 fps with copies. On GNOME Wayland, Stop keeps at most one frame of the
   recording in each slot of 1/maximum seconds, with no copy, and times each frame by its own timestamp in the recording, so a
-  recording slower than the maximum, or with gaps, reports the rate it really achieved. `capture.json` records
+  recording slower than the maximum, or with gaps, reports the rate it really achieved. That time is read from
+  the frame's integer timestamp in microseconds, so frames hours into a capture keep distinct times where
+  ffmpeg 4.4 prints seconds to six significant digits. A configured `labviewBenchmarkActor.ffmpegPath` with a
+  folder in it (`./tools/ffmpeg`) is made absolute when the capture starts, so the GNOME Stop, which runs ffmpeg
+  in the run folder, still finds it. `capture.json` records
   the maximum and the Output channel reports the rate each capture achieved beside it (LBA-REQ-112,
   LBA-SYS-REQ-009, #8).
 - A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
@@ -118,6 +122,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   and `capture.json` never stores an exact twin (same kind, instant and frame). The default clip of
   **Export Clip Between Markers**, `export_capture_clip` and `node out/captureClip.js` counts existing twins
   once, so captures recorded with 1.6.7 still give the right clip (#138).
+- An ffmpeg that takes more than 5 seconds to answer `-version`, as a freshly installed one can the first time
+  it starts while it is scanned, is no longer reported missing: the check that ffmpeg can start now counts a
+  probe that timed out as started.
 
 ## [1.6.7] - 2026-11-23
 

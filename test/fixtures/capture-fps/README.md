@@ -36,15 +36,19 @@ arrivals.
 
 `wayland-probe.json` comes from `wayland-probe.mjs`. That script ran the extension's exact GNOME-recording
 extraction arguments (`waylandFrameExtractionArgs`) through a real ffmpeg 9.1 (the gyan.dev essentials build,
-so `-fps_mode passthrough`) in Windows Sandbox on 2026-12-02. The inputs are 4-second synthetic recordings
+so `-fps_mode passthrough`) in Windows Sandbox on 2026-12-03. The inputs are 4-second synthetic recordings
 (`testsrc2`, no desktop) shaped like GNOME's: a steady 30 fps, 30 fps with no frame between 1 and 2 s, and 12
-and 13 fps with timestamps jittered by up to 6 ms. Run it again with
+and 13 fps with timestamps jittered by up to 6 ms. The recordings are encoded with `-enc_time_base 1:90000`.
+With the encoder's default time base of 1/rate, the jitter is rounded back onto the regular grid and the
+jittered recordings test nothing, so the script fails unless ffprobe finds each jittered recording more than
+1 ms off its regular grid and each steady one within 0.02 ms. Run it again with
 `npm run compile && node test/fixtures/capture-fps/wayland-probe.mjs`. Set `FFMPEG_BIN` to use another ffmpeg.
 
 Each entry of `report` records:
 
 - `source` and `maxFps`: the recording and the requested maximum.
 - `sourceFrames`: frames in the recording, read with ffprobe.
+- `sourceJitterMs`: how far ffprobe finds the recording's frames from its regular 1/rate grid, in ms.
 - `kept`: PNGs ffmpeg wrote.
 - `timed`: times ffmpeg listed in `wayland-frame-times.txt`.
 - `uniqueImages`: distinct PNGs by SHA-256, so a copy would show as `uniqueImages` < `kept`.
@@ -54,26 +58,26 @@ Each entry of `report` records:
 - `achievedFps`: (kept − 1) / (last time − first time).
 - `largestGapS`: the longest time between kept frames.
 
-| Recording | Maximum | Frames | Kept | `floor` keeps | Achieved fps | Largest gap (s) |
-|---|---|---|---|---|---|---|
-| steady 30 fps | 60 | 120 | 120 | 120 | 30 | 0.033 |
-| steady 30 fps | 30 | 120 | 120 | 80 | 30 | 0.033 |
-| steady 30 fps | 12.5 | 120 | 51 | 50 | 12.61 | 0.1 |
-| steady 30 fps | 12 | 120 | 49 | 48 | 12.1 | 0.1 |
-| 30 fps, no frame 1–2 s | 60 | 89 | 89 | 89 | 22.18 | 1.067 |
-| 30 fps, no frame 1–2 s | 12.5 | 89 | 39 | 38 | 9.58 | 1.1 |
-| 12 fps, jittered | 12 | 48 | 48 | 32 | 12 | 0.083 |
-| 13 fps, jittered | 12.5 | 52 | 50 | 50 | 12.49 | 0.154 |
-| 13 fps, jittered | 13 | 52 | 52 | 48 | 13 | 0.077 |
+| Recording | Maximum | Frames | Jitter (ms) | Kept | `floor` keeps | Achieved fps | Largest gap (s) |
+|---|---|---|---|---|---|---|---|
+| steady 30 fps | 60 | 120 | 0 | 120 | 120 | 30 | 0.033 |
+| steady 30 fps | 30 | 120 | 0 | 120 | 80 | 30 | 0.033 |
+| steady 30 fps | 12.5 | 120 | 0 | 51 | 50 | 12.61 | 0.1 |
+| steady 30 fps | 12 | 120 | 0 | 49 | 48 | 12.1 | 0.1 |
+| 30 fps, no frame 1–2 s | 60 | 89 | 0 | 89 | 89 | 22.18 | 1.067 |
+| 30 fps, no frame 1–2 s | 12.5 | 89 | 0 | 39 | 38 | 9.58 | 1.1 |
+| 12 fps, jittered | 12 | 48 | 5.989 | 48 | 43 | 11.99 | 0.088 |
+| 13 fps, jittered | 12.5 | 52 | 5.01 | 50 | 50 | 12.5 | 0.149 |
+| 13 fps, jittered | 13 | 52 | 5.01 | 52 | 41 | 13.01 | 0.083 |
 
 What it shows:
 
 - In every case, `kept`, `timed`, `uniqueImages` and `expected` are equal. ffmpeg wrote no copy, listed a time
   for every frame it kept, and kept exactly what the slot rule says.
 - A recording at or below the maximum keeps every frame, and a gap stays a gap.
-- `floor` slots lose frames when the recording runs at the maximum: a third of the jittered 12 fps
-  recording, and 40 of 120 steady frames at 30, whose six-decimal times (0.033333 s) land just below a slot
-  edge. GNOME records at
+- `floor` slots lose frames when the recording runs at the maximum: 5 of the 48 jittered 12 fps frames, 11 of
+  the 52 jittered 13 fps frames, and 40 of 120 steady frames at 30, whose six-decimal times (0.033333 s) land
+  just below a slot edge. GNOME records at
   the maximum rounded up (12 by default), so this is the common case. It is why the slots are centred
   (`round(t*<maximum>)`).
 - Centred slots keep at most one frame per slot, like `floor`. The last frame can come up to half a slot
