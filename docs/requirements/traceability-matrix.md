@@ -114,5 +114,6 @@
 | LBA-REQ-105 | Correlated capture of GPU samples, agent cues and clips | Planned | §3.7 Agentic-infrastructure | ADR-0095 | T-105 | 15 |
 | LBA-REQ-106 | Local-model loop in one command | Planned | §3.7 Agentic-infrastructure | ADR-0095 | T-106 | 14 |
 | LBA-REQ-107 | Frames keep their numeric order past frame 99,999 | Proven | §3.3 Actor / run-result | — | T-107 | 3 |
+| LBA-REQ-108 | Captures go to a configured drive that is checked first | Proven | §3.3 Actor / run-result | — | T-108 | 6 |
 
-_Generated for 107 requirements._
+_Generated for 108 requirements._

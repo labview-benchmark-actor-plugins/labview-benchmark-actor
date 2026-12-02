@@ -133,7 +133,7 @@ multi-VM / Codespace topology.
   bridge is secret-safe (ADR-0032); proven live — the agent detected a real
   `password:` prompt (exit 42) and handed off without answering.
 
-### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107
+### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107, LBA-REQ-108
 - The agentic actor drives a run and emits a **schema-versioned run result**:
   an ordered metric time-series and an ordered set of captured pictures, all on
   one run clock. This schema is the contract between actor and viewer.
@@ -143,6 +143,10 @@ multi-VM / Codespace topology.
 - A desktop capture's frames are ordered by the number in `frame-<n>.png`, never by the file
   name, so the order holds after `frame-99999.png` (8,333.25 s at 12 fps), where ffmpeg goes on
   to `frame-100000.png` (LBA-REQ-107).
+- Run folders live under `labviewBenchmarkActor.captureStorageRoot` (empty: the extension's global
+  storage) in `captures/run-<uuid>/`. A capture checks that the root exists, is writable and has
+  `captureMinFreeGiB` free before anything starts, and the correlator, clip export and MCP capture tools
+  read the same folder (LBA-REQ-108).
 
 ### 3.4 Viewer view — addresses LBA-REQ-004, LBA-REQ-005
 - A single **selected-time** value is the source of truth. The draggable

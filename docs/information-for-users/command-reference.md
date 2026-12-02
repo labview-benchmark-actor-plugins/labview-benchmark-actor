@@ -28,6 +28,28 @@
 | **Open Benchmark Run** | `openBenchmarkRun` | Render one captured LabVIEW-launch run. |
 | **Open Benchmark Trend** | `openBenchmarkTrend` | Render the multi-run launch trend. |
 
+### Where captures are stored
+
+Every capture writes `captures\run-<uuid>\` under `labviewBenchmarkActor.captureStorageRoot`. Leave it
+empty to keep captures in the extension's global storage (the folders listed under the local-model loop
+below); set an absolute path such as `D:\lba-captures`, or `D:` for the root of drive D:, to record on
+another drive. On Windows the path must name its drive or a share (`\\server\share\lba-captures`);
+`\lba-captures` is refused because it would follow the current drive. The correlator, Export Clip Between
+Markers and the MCP capture tools read the same folder; reload the window after changing it so the MCP
+tools follow.
+
+Before LabVIEW is located or any process starts (the mprr VM capture included), a capture checks the root
+and refuses with the path and the numbers when:
+
+- the configured folder does not exist (it is never created, so an unplugged drive is reported);
+- it cannot be read, for example without permission (the message gives the error code, such as `EACCES`);
+- it is a file, or a new file cannot be created in it;
+- it has less free space than `labviewBenchmarkActor.captureMinFreeGiB` (default 50 GiB; `0` turns the
+  space check off, including on a drive that cannot report its free space);
+- the setting is not a path in quotes (for example `null`).
+
+The Output channel logs the folder and its free space when a capture starts.
+
 ## Handoff Beacon (agent&#8596;human)
 
 > When the agent asks you to perform a manual step in the reviewer VM (run a VI,
@@ -130,6 +152,9 @@ can open the run):
 - Windows: `%APPDATA%\Code\User\globalStorage\svelderrainruiz.labview-benchmark-actor\captures`
 - Linux: `${XDG_CONFIG_HOME:-~/.config}/Code/User/globalStorage/svelderrainruiz.labview-benchmark-actor/captures`
 - macOS (`--source test` only): `~/Library/Application Support/Code/User/globalStorage/svelderrainruiz.labview-benchmark-actor/captures`
+
+When `labviewBenchmarkActor.captureStorageRoot` is set, pass `--captures-dir <root>\captures` so the
+correlator finds the loop's run: the CLI does not read VS Code settings.
 
 **Open Benchmark Frame Correlator** opens the run whose folder name sorts last, which is not necessarily the
 newest. Extensions released before this loop (1.6.7 and older) show the frames and CPU/RAM curves but not
