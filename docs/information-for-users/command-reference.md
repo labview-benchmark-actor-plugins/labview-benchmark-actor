@@ -77,10 +77,10 @@ waiting for `frames.jsonl` reach their limit (one per 4 KiB of ring, at least 16
 already in RAM are still written, and stopping reports how many frames were taken.
 
 **Stop Capture** asks ffmpeg to quit and waits for it to close, so the last frames it sent are kept. If it
-has not closed after 4 s it is killed (the Output channel says so); if it still has not closed after 12 s,
-stopping fails after saving the frames already received. If ffmpeg ends with an error (a nonzero exit code or
-a crash) instead of quitting when asked, stopping also fails after saving its frames, and shows its exit code
-and the last lines it printed.
+has not closed after 4 s it is killed, and stopping fails after saving the frames already received, because
+the frames ffmpeg had not sent yet are missing; if it still has not closed after 12 s, stopping fails the
+same way. If ffmpeg ends with an error (a nonzero exit code or a crash) instead of quitting when asked,
+stopping also fails after saving its frames, and shows its exit code and the last lines it printed.
 
 ## Handoff Beacon (agent&#8596;human)
 

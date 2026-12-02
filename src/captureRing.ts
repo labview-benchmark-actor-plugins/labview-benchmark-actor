@@ -266,15 +266,20 @@ export interface RecorderExit {
 }
 
 /**
- * The failure of a recorder that ended any way but by quitting with exit code 0, as Stop asks it to: a nonzero
- * code or a signal, whether before Stop or after the ask. A recorder that Stop had to kill (`outcome` 'killed') is
- * not reported again here.
+ * Why a recorder's end fails Stop, or undefined when it quit as Stop asked. A recorder that Stop had to kill fails
+ * it, because the frames it had not sent yet are missing. With `checkExit` (ffmpeg), so does any other end than
+ * exit code 0: a nonzero code or a signal, whether before Stop or after the ask. The GNOME Shell recorder's exit
+ * code says nothing about its video, so it passes `checkExit` false.
  */
-export function recorderExitFailure(name: string, exit: RecorderExit, outcome: 'quit' | 'killed'): Error | undefined {
-  if (outcome === 'killed' || (exit.code === 0 && !exit.signal)) return undefined;
-  const how = exit.code !== null ? `exit code ${exit.code}` : `signal ${exit.signal}`;
+export function recorderExitFailure(name: string, exit: RecorderExit, outcome: 'quit' | 'killed', checkExit = true): Error | undefined {
   const said = (exit.stderrTail ?? '').trim().split(/\r?\n/).slice(-3).join(' | ');
-  return new Error(`${name} ended with ${how} instead of quitting when Stop asked, so the recording is incomplete${said ? ` (${name} said: ${said})` : ''}`);
+  const saidNote = said ? ` (${name} said: ${said})` : '';
+  if (outcome === 'killed') {
+    return new Error(`${name} did not quit within ${RECORDER_STOP_GRACE_MS / 1000} s of Stop and was killed, so the frames it had not sent yet are missing${saidNote}`);
+  }
+  if (!checkExit || (exit.code === 0 && !exit.signal)) return undefined;
+  const how = exit.code !== null ? `exit code ${exit.code}` : `signal ${exit.signal}`;
+  return new Error(`${name} ended with ${how} instead of quitting when Stop asked, so the recording is incomplete${saidNote}`);
 }
 interface PendingFrame {
   packet: CaptureShortPacket;

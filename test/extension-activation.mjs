@@ -206,7 +206,8 @@ let spawnMode = { code: 0 };
 const spawnCalls = [];
 // LBA-REQ-109: what a recorder started with `-f image2pipe` writes to its stdout (PNG bytes, in these reads).
 let pipeChunks = [];
-// How a piped recorder ends (its exit code) and what it writes to stderr.
+// How a piped recorder ends (its exit code) and what it writes to stderr; with `ignoresQuit` it sends its frames and
+// closes only when killed.
 let pipeExit = { code: 0, stderr: [] };
 let execFileHandler = () => {
   throw Object.assign(new Error('spawn lbabus ENOENT'), { code: 'ENOENT' });
@@ -233,18 +234,23 @@ const childProcessMock = {
     const piped = Array.isArray(_args) && _args.includes('image2pipe');
     const mkStream = (chunks) => ({ on(event, cb) { if (event === 'data') { for (const chunk of chunks) cb(chunk); } return this; } });
     const handlers = {};
-    const emitClose = () => { if (handlers.close) handlers.close(piped ? pipeExit.code : spawnMode.code, null); };
+    const emitClose = (signal = null) => { if (handlers.close) handlers.close(signal ? null : piped ? pipeExit.code : spawnMode.code, signal); };
     // LBA-REQ-109: a piped recorder writes its frames only when asked to quit, just before it closes, so a Stop
     // that finished the ring without waiting for the close would lose them.
     let flushPiped = () => {};
     const pipedStream = (chunks) => ({ on(event, cb) { if (event === 'data') flushPiped = () => { for (const chunk of chunks) cb(chunk); }; return this; } });
+    const ignoresQuit = piped && pipeExit.ignoresQuit === true;
     const proc = {
       stdout: piped ? pipedStream(pipeChunks) : mkStream([Buffer.from(streamOutput)]), stderr: mkStream(piped ? pipeExit.stderr : [Buffer.from(streamOutput)]),
-      stdin: { write() { setImmediate(() => { flushPiped(); emitClose(); }); } }, killed: false,
+      stdin: { write() { if (!ignoresQuit) setImmediate(() => { flushPiped(); emitClose(); }); } }, killed: false,
       on(event, cb) { handlers[event] = cb; return this; },
       once(event, cb) { handlers[event] = cb; return this; },
       off(event, cb) { if (handlers[event] === cb) delete handlers[event]; return this; },
-      kill(signal) { this.killed = true; this.signal = signal; setImmediate(emitClose); return true; },
+      kill(signal) {
+        this.killed = true; this.signal = signal;
+        setImmediate(() => { if (ignoresQuit) { flushPiped(); emitClose(signal ?? 'SIGTERM'); } else emitClose(); });
+        return true;
+      },
       unref() { return this; },
     };
     spawnCalls.push({ file: _file, args: _args, opts, proc });
@@ -1496,9 +1502,14 @@ try {
       assert(/did not close within 0\.015 s of Stop, even when killed/.test(neverClosed) && stuck.kills.join() === 'TERM,SIGKILL',
         `a recorder that never closes fails the stop (got ${neverClosed})`);
       assert(ringMod.recorderExitFailure('ffmpeg', { code: 0, signal: null }, 'quit') === undefined
-        && ringMod.recorderExitFailure('ffmpeg', { code: null, signal: 'SIGTERM' }, 'killed') === undefined
+        && ringMod.recorderExitFailure('the GNOME Shell recorder', { code: 1, signal: null }, 'quit', false) === undefined
         && /^ffmpeg ended with signal SIGSEGV instead of quitting when Stop asked, so the recording is incomplete$/.test(ringMod.recorderExitFailure('ffmpeg', { code: null, signal: 'SIGSEGV', stderrTail: ' \n' }, 'quit')?.message ?? ''),
-        'only a recorder that quits with exit code 0 when asked, or that Stop killed, ended as asked');
+        'only a recorder that quits with exit code 0 when asked ended as asked; the GNOME recorder\'s exit code is not checked');
+      for (const [name, checkExit] of [['ffmpeg', true], ['the GNOME Shell recorder', false]]) {
+        const killedFailure = ringMod.recorderExitFailure(name, { code: null, signal: 'SIGTERM' }, 'killed', checkExit)?.message ?? '';
+        assert(killedFailure === `${name} did not quit within 4 s of Stop and was killed, so the frames it had not sent yet are missing`,
+          `a recorder that Stop had to kill fails the stop once, as a kill (got ${killedFailure})`);
+      }
 
       const frameFile = join(ringDir, 'frame-00001.png');
       await ringMod.nodeFrameFileWriter.write(frameFile, sized[0], 1_700_000_123_456.5);
@@ -1580,6 +1591,26 @@ try {
         `a failed ffmpeg fails the stop with its exit code and stderr (got ${JSON.stringify(stopErrors)})`);
       assert(readFileSync(join(failedDir, 'frame-00002.png')).equals(piped[1]) && JSON.parse(readFileSync(join(failedDir, 'ring.json'), 'utf8')).framesWritten === 2
         && !existsSync(join(failedDir, 'capture.json')), 'the frames a failed ffmpeg sent reach the drive, and no capture is assembled from them');
+
+      // An ffmpeg that ignores the ask is killed after 4 s, and that fails the stop too, because the frames it had not
+      // sent yet are missing; the frames it did send still reach the drive.
+      const runsBeforeKill = readdirSync(join(root, 'captures'));
+      pipeChunks = reads(Buffer.concat(piped), 9);
+      pipeExit = { code: 0, stderr: [Buffer.from('[gdigrab @ 0x2] still grabbing\n')], ignoresQuit: true };
+      const spawnsBeforeKill = spawnCalls.length;
+      await desktopCommand.handler();
+      pipeChunks = [];
+      const killedRecorder = spawnCalls.slice(spawnsBeforeKill).find((call) => call.args?.includes('gdigrab'));
+      const killedDir = join(root, 'captures', readdirSync(join(root, 'captures')).find((name) => !runsBeforeKill.includes(name)));
+      const errorsBeforeKill = errorMessages.length;
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      pipeExit = { code: 0, stderr: [] };
+      const killErrors = errorMessages.slice(errorsBeforeKill);
+      assert(killedRecorder?.proc.killed === true
+        && killErrors.some((message) => /ffmpeg did not quit within 4 s of Stop and was killed, so the frames it had not sent yet are missing \(ffmpeg said: \[gdigrab @ 0x2\] still grabbing\)/.test(message)),
+        `an ffmpeg that Stop had to kill fails the stop (got ${JSON.stringify(killErrors)})`);
+      assert(readFileSync(join(killedDir, 'frame-00002.png')).equals(piped[1]) && JSON.parse(readFileSync(join(killedDir, 'ring.json'), 'utf8')).framesWritten === 2
+        && !existsSync(join(killedDir, 'capture.json')), 'the frames a killed ffmpeg sent reach the drive, and no capture is assembled from them');
     } finally {
       os.freemem = realFreemem;
       pipeChunks = [];

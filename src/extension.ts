@@ -1487,10 +1487,8 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
   let recorderStopFailure: unknown;
   try {
     const outcome = await stopRecorder(cap.recorder, cap.recorderClosed);
-    if (outcome === 'killed') {
-      output.appendLine('The screen recorder did not quit when asked and was killed; frames it had not written yet are missing.');
-    }
-    if (cap.recorderKind === 'frame-sequence') recorderStopFailure = recorderExitFailure('ffmpeg', await cap.recorderClosed, outcome);
+    const ffmpegRecorder = cap.recorderKind === 'frame-sequence';
+    recorderStopFailure = recorderExitFailure(ffmpegRecorder ? 'ffmpeg' : 'the GNOME Shell recorder', await cap.recorderClosed, outcome, ffmpegRecorder);
   } catch (error) {
     recorderStopFailure = error;
   }
