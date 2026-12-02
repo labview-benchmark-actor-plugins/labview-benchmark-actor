@@ -465,6 +465,16 @@ export class CaptureRing {
   }
 
   /**
+   * The share of the ring holding bytes that still wait for the drive; during onFrameWritten the frame just written
+   * does not count. LBA-SYS-REQ-005: TDMS backs off while it is high.
+   */
+  backlogFraction(): number {
+    const first = this.pending[0];
+    const waitingFrom = first?.packet.written ? first.end : this.tail;
+    return (this.head - waitingFrom) / this.capacity;
+  }
+
+  /**
    * Call after ffmpeg has closed: waits until every frame in the ring is on the drive, finishes frames.jsonl (one
    * short packet per frame, each stream's header just before its first packet) and writes ring.json (this
    * summary). Throws if a frame or frames.jsonl could not be written, the stream was not PNG or ended inside a frame,

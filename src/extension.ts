@@ -1380,13 +1380,21 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
       output.appendLine(`Wayland session detected; recording the operator-visible desktop through GNOME Shell -> ${videoFile}`);
     } else {
       if (tdmsOn) {
-        tdms = new CaptureTdmsSink(dir, {
-          minFreeBytes: captureMinFreeBytes(captureCfg<unknown>('captureMinFreeGiB', DEFAULT_CAPTURE_MIN_FREE_GIB)),
-          onStop: (error) => {
-            output.appendLine(`TDMS: stopped: ${error.message}`);
-            void vscode.window.showWarningMessage(`TDMS stopped: ${error.message}. The PNG capture goes on.`);
-          },
-        });
+        try {
+          tdms = new CaptureTdmsSink(dir, {
+            minFreeBytes: captureMinFreeBytes(captureCfg<unknown>('captureMinFreeGiB', DEFAULT_CAPTURE_MIN_FREE_GIB)),
+            onStop: (error) => {
+              output.appendLine(`TDMS: stopped: ${error.message}`);
+              void vscode.window.showWarningMessage(`TDMS stopped: ${error.message}. The PNG capture goes on.`);
+            },
+            backlog: () => ring?.backlogFraction() ?? 0,
+          });
+        } catch (error) {
+          // TDMS is a copy for review: a worker that cannot start leaves the PNG capture as it is.
+          const message = error instanceof Error ? error.message : String(error);
+          output.appendLine(`TDMS: could not start: ${message}`);
+          void vscode.window.showWarningMessage(`TDMS could not start: ${message}. The PNG capture goes on.`);
+        }
       }
       const tdmsSink = tdms;
       const frameRing = new CaptureRing(dir, ringBytes, {
@@ -1408,6 +1416,19 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
           if (code !== 0 && activeCapture?.recorder === ffmpegProcess) output.appendLine(`ffmpeg exited (code ${code}) during the capture:\n${stderrTail}`);
           resolve({ code, signal, stderrTail });
         });
+      });
+      // An ffmpeg that cannot start emits 'error' instead of throwing: wait for 'spawn', so that failure ends here too.
+      await new Promise<void>((resolve, reject) => {
+        const started = (): void => {
+          ffmpegProcess.off('error', failed);
+          resolve();
+        };
+        const failed = (error: Error): void => {
+          ffmpegProcess.off('spawn', started);
+          reject(new Error(`ffmpeg failed to start (${error.message}). Install ffmpeg or set labviewBenchmarkActor.ffmpegPath.`));
+        };
+        ffmpegProcess.once('spawn', started);
+        ffmpegProcess.once('error', failed);
       });
     }
   } catch (err) {
@@ -1577,7 +1598,8 @@ async function finishCaptureTdms(sink: CaptureTdmsSink, output: vscode.OutputCha
   const mib = (tdms.bytesWritten / 1024 ** 2).toFixed(1);
   output.appendLine(
     `TDMS: ${tdms.framesWritten} frame(s) (one per second per stream), ${tdms.streams.length} stream(s), ${tdms.splits} split(s), ${mib} MiB in ${tdms.dir}; `
-    + `${tdms.framesSkippedBusy} skipped while the writer was busy`
+    + `${tdms.framesSkippedBusy} skipped while the writer was busy, ${tdms.framesSkippedBacklog} while PNG frames waited for the drive, `
+    + `${tdms.framesSkippedRam} to stay within its RAM`
     + (tdms.stopped === null ? '' : `; stopped early: ${tdms.stopped}`),
   );
   for (const stream of tdms.streams.filter((s) => s.frames > 0)) {

@@ -257,6 +257,14 @@ const childProcessMock = {
       unref() { return this; },
     };
     spawnCalls.push({ file: _file, args: _args, opts, proc });
+    // A piped recorder announces that it started; with `errorPiped` it fails the way Node reports a binary that cannot
+    // start: an 'error' event, then a close, never a throw.
+    if (piped) setImmediate(() => {
+      if (spawnMode.errorPiped) {
+        handlers.error?.(Object.assign(new Error('spawn ffmpeg ENOENT'), { code: 'ENOENT' }));
+        handlers.close?.(-4058, null);
+      } else handlers.spawn?.();
+    });
     if (_file === 'node') setImmediate(() => {
       if (spawnMode.error) { if (handlers.error) { handlers.error(new Error('spawn node ENOENT')); } return; }
       const outTrend = opts && opts.env && opts.env.LBA_OUT;
@@ -271,6 +279,18 @@ const childProcessMock = {
   },
 };
 
+// LBA-REQ-110: with `workerThrows`, starting the TDMS worker throws, as `new Worker()` can (ERR_WORKER_INIT_FAILED).
+let workerThrows = false;
+const realWorkerThreads = require('node:worker_threads');
+const workerThreadsMock = new Proxy(realWorkerThreads, {
+  get(target, key) {
+    if (key === 'Worker' && workerThrows) {
+      return class { constructor() { throw Object.assign(new Error('Worker initialization failure'), { code: 'ERR_WORKER_INIT_FAILED' }); } };
+    }
+    return Reflect.get(target, key);
+  },
+});
+
 const originalLoad = Module._load;
 Module._load = function patchedLoad(request, parent, isMain) {
   if (request === 'vscode') {
@@ -278,6 +298,9 @@ Module._load = function patchedLoad(request, parent, isMain) {
   }
   if (request === 'node:child_process' || request === 'child_process') {
     return childProcessMock;
+  }
+  if (request === 'node:worker_threads') {
+    return workerThreadsMock;
   }
   return originalLoad.call(this, request, parent, isMain);
 };
@@ -1750,6 +1773,44 @@ try {
       spawnMode.throwPiped = false;
       assert(errorMessages.slice(errorsBeforeSpawn).some((message) => /spawn EPERM/.test(message)), 'a recorder that cannot start is reported');
       assert(JSON.parse(readFileSync(join(unstarted, 'tdms.json'), 'utf8')).framesOffered === 0, 'the TDMS worker is finished when the recorder cannot start');
+
+      // Node reports most start failures (a missing ffmpeg) as an 'error' event, not a throw: the capture ends the same way.
+      spawnMode.errorPiped = true;
+      const errorsBeforeEvent = errorMessages.length;
+      const evented = await capture([], { stop: false });
+      spawnMode.errorPiped = false;
+      assert(errorMessages.slice(errorsBeforeEvent).some((message) => /^Capture LabVIEW Launch \(screen recorder\) failed: ffmpeg failed to start \(spawn ffmpeg ENOENT\)\. Install ffmpeg or set labviewBenchmarkActor\.ffmpegPath\.$/.test(message)),
+        `an ffmpeg that emits 'error' instead of starting is reported (got ${JSON.stringify(errorMessages.slice(errorsBeforeEvent))})`);
+      assert(JSON.parse(readFileSync(join(evented, 'tdms.json'), 'utf8')).framesOffered === 0, 'the TDMS worker is finished when ffmpeg emits error');
+      const afterEvent = await capture([png(9, 16)]);
+      assert(existsSync(join(afterEvent, 'frame-00001.png')), 'the failed start left no capture active, so the next capture starts');
+
+      // A TDMS worker that cannot start leaves the PNG capture as it is.
+      workerThrows = true;
+      const warningsBeforeWorker = warnMessages.length;
+      const noWorker = await capture([png(9, 16), png(10, 16)]);
+      workerThrows = false;
+      assert(warnMessages.slice(warningsBeforeWorker).includes('TDMS could not start: Worker initialization failure. The PNG capture goes on.'),
+        `a worker that cannot start warns (got ${JSON.stringify(warnMessages.slice(warningsBeforeWorker))})`);
+      assert(outputLines.includes('TDMS: could not start: Worker initialization failure') && existsSync(join(noWorker, 'frame-00002.png'))
+        && !existsSync(join(noWorker, 'tdms.json')) && JSON.parse(readFileSync(join(noWorker, 'capture.json'), 'utf8')).frameCount === 2,
+      'the PNG capture keeps both frames without TDMS');
+
+      // LBA-SYS-REQ-005: TDMS asks the capture's own ring how far the PNG frames are behind, and gives way to them.
+      const realBacklog = ringMod.CaptureRing.prototype.backlogFraction;
+      ringMod.CaptureRing.prototype.backlogFraction = () => 0.5;
+      let behind;
+      try {
+        behind = await capture([png(9, 16), png(10, 16)]);
+      } finally {
+        ringMod.CaptureRing.prototype.backlogFraction = realBacklog;
+      }
+      const behindJson = JSON.parse(readFileSync(join(behind, 'tdms.json'), 'utf8'));
+      assert(behindJson.framesOffered === 2 && behindJson.framesSkippedBacklog === 2 && behindJson.framesWritten === 0
+        && JSON.parse(readFileSync(join(behind, 'capture.json'), 'utf8')).frameCount === 2,
+      `TDMS skips the frames offered while the PNG frames wait for the drive (got ${JSON.stringify(behindJson)})`);
+      assert(outputLines.some((line) => line.startsWith('TDMS: 0 frame(s)') && line.endsWith('0 skipped while the writer was busy, 2 while PNG frames waited for the drive, 0 to stay within its RAM')),
+        `the Output channel counts the frames TDMS gave way on (got ${JSON.stringify(outputLines.filter((l) => l.startsWith('TDMS: 0')))})`);
     } finally {
       os.freemem = realFreemem;
       pipeChunks = [];

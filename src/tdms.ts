@@ -7,7 +7,8 @@
  * pixel, each 0x00RRGGBB stored little-endian ([B, G, R, 0] on disk, alpha dropped). A split rolls over before a
  * segment would cross the cap (4 GiB - 1 byte, the FAT32 limit), so an image never spans two files, and every split
  * has a `.tdms_index` companion holding the same lead-in tagged `TDSh` and the metadata. `index.json` is the wei05
- * SeriesManifest that `wei05 pull` reads.
+ * SeriesManifest that `wei05 pull` reads. A frame enters it only after both files are fsynced and the segment's pixels
+ * read back from the drive with the SHA-256 that was written (#3).
  *
  * LBA-REQ-111: a capture writes one series per stream (PNG format), in `tdms/stream-<n>-<width>x<height>`. Every split
  * of a stream's series starts with a metadata-only stream header segment that sets Stream, Width, Height,
@@ -15,7 +16,7 @@
  * segments after it are byte for byte the ones wei05 `build` writes.
  */
 import { createHash, type Hash } from 'node:crypto';
-import { closeSync, ftruncateSync, mkdirSync, openSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import * as path from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { nodeCaptureStorageProbe } from './captureStorage';
@@ -25,6 +26,8 @@ export const TDMS_GROUP = 'Images';
 export const TDMS_MANIFEST_FILE = 'index.json';
 export const TDMS_LEAD_IN_BYTES = 28;
 export const TDMS_PIXEL_FORMAT = 'XRGB U32 LE (0x00RRGGBB)';
+/** The writer writes and reads back at most this many bytes at a time, so it can give the drive to PNG frames in between. */
+export const TDMS_IO_CHUNK_BYTES = 4 * 1024 * 1024;
 const TDMS_TOC = (1 << 1) | (1 << 2) | (1 << 3);
 const TDMS_TOC_METADATA_ONLY = (1 << 1) | (1 << 2);
 const TDMS_VERSION = 4712;
@@ -82,13 +85,27 @@ export function decodePngToXrgb(png: Uint8Array): XrgbImage {
   const expected = height * (stride + 1);
   let raw: Buffer;
   try {
-    raw = inflateSync(Buffer.concat(idat), { maxOutputLength: expected });
+    // One output chunk larger than the rows: zlib then returns that chunk instead of copying many into a new buffer,
+    // so the rows are held once (tdmsFrameRamBytes).
+    raw = inflateSync(Buffer.concat(idat), { maxOutputLength: expected, chunkSize: Math.max(64, expected + 1) });
   } catch (error) {
     throw new Error(`PNG image data does not inflate to ${expected} bytes for ${width}x${height}: ${(error as Error).message}`);
   }
   if (raw.length !== expected) throw new Error(`PNG image data is ${raw.length} bytes, expected ${expected} for ${width}x${height}`);
   unfilter(raw, stride, channels, height);
   return { width, height, xrgb: packXrgb(raw, width, height, channels) };
+}
+
+/**
+ * The most RAM one frame takes from the moment its PNG is copied for TDMS until its segment is read back
+ * (LBA-SYS-REQ-004): the PNG copy, its image data joined for zlib, the inflated rows, the XRGB words when they cannot
+ * be packed into the rows (gray and RGB), and one read-back chunk.
+ */
+export function tdmsFrameRamBytes(width: number, height: number, colourType: number, pngBytes: number): number {
+  const channels = PNG_CHANNELS[colourType] ?? 4;
+  const pixels = width * height;
+  const rows = height * (width * channels + 1) + 1;
+  return 2 * pngBytes + rows + (channels === 4 ? 0 : pixels * 4) + Math.min(pixels * 4, TDMS_IO_CHUNK_BYTES);
 }
 
 /** Reverses the PNG row filters in place (filter byte at the start of each row). */
@@ -250,17 +267,26 @@ export class TdmsSpaceError extends Error {
   readonly code = 'TDMS_LOW_SPACE';
 }
 
+/** A segment whose pixels did not read back from the drive as they were written (#3: a frame counts once read back). */
+export class TdmsVerifyError extends Error {
+  readonly code = 'TDMS_VERIFY';
+}
+
 /** The file calls the writer makes; tests replace them to simulate short writes and failing drives. */
 export interface TdmsFileIo {
   open(file: string): number;
   write(fd: number, data: Uint8Array, offset: number, length: number, position: number): number;
+  read(fd: number, data: Uint8Array, offset: number, length: number, position: number): number;
+  sync(fd: number): void;
   truncate(fd: number, length: number): void;
   close(fd: number): void;
 }
 
 export const nodeTdmsFileIo: TdmsFileIo = {
-  open: (file) => openSync(file, 'w'),
+  open: (file) => openSync(file, 'w+'),
   write: (fd, data, offset, length, position) => writeSync(fd, data, offset, length, position),
+  read: (fd, data, offset, length, position) => readSync(fd, data, offset, length, position),
+  sync: (fd) => fsyncSync(fd),
   truncate: (fd, length) => ftruncateSync(fd, length),
   close: (fd) => closeSync(fd),
 };
@@ -273,6 +299,10 @@ export interface TdmsSeriesOptions {
   io?: TdmsFileIo;
   /** LBA-REQ-111: start every split with this stream's header segment, and take only images of its size. */
   stream?: TdmsStreamInfo;
+  /** LBA-SYS-REQ-005: called before each write chunk and each fsync, so the worker can wait while PNG frames wait. */
+  pace?: () => void;
+  /** Bytes per write and read-back chunk (TDMS_IO_CHUNK_BYTES); tests make it small. */
+  ioChunkBytes?: number;
 }
 
 interface OpenSplit {
@@ -285,6 +315,8 @@ interface OpenSplit {
   hash: Hash;
   startMs: number;
   endMs: number;
+  /** A failed write could not be cut back off one of the files: the split and its frames stay out of index.json. */
+  torn: boolean;
 }
 
 const sha256Hex = (data: Uint8Array): string => createHash('sha256').update(data).digest('hex').toUpperCase();
@@ -296,6 +328,9 @@ export class TdmsSeriesWriter {
   readonly stream: TdmsStreamInfo | undefined;
   private readonly freeBytes: (dir: string) => number;
   private readonly io: TdmsFileIo;
+  private readonly pace: (() => void) | undefined;
+  private readonly ioChunkBytes: number;
+  private readBack: Buffer | undefined;
   private readonly header: { segment: Buffer; index: Buffer } | undefined;
   private split: OpenSplit | undefined;
   private splitCount = 0;
@@ -308,6 +343,8 @@ export class TdmsSeriesWriter {
     this.minFreeBytes = options.minFreeBytes ?? 0;
     this.freeBytes = options.freeBytes ?? ((target) => nodeCaptureStorageProbe.freeBytes(target));
     this.io = options.io ?? nodeTdmsFileIo;
+    this.pace = options.pace;
+    this.ioChunkBytes = options.ioChunkBytes ?? TDMS_IO_CHUNK_BYTES;
     this.stream = options.stream;
     if (this.stream) {
       const metadata = tdmsStreamHeaderMetadata(this.stream);
@@ -333,10 +370,14 @@ export class TdmsSeriesWriter {
     const metadata = tdmsImageMetadata(channel, image.width * image.height);
     const rawLength = image.xrgb.length;
     const segmentLength = TDMS_LEAD_IN_BYTES + metadata.length + rawLength;
+    const indexEntryLength = TDMS_LEAD_IN_BYTES + metadata.length;
+    if (this.split?.torn) this.closeSplit();
     if (this.split && this.split.frames > 0 && this.split.length + segmentLength > this.capBytes) this.closeSplit();
     if (this.minFreeBytes > 0) {
       const free = this.freeBytes(this.dir);
-      const needed = segmentLength + (this.split ? 0 : (this.header?.segment.length ?? 0));
+      // Both files grow: the segment and its index entry, and on a new split the stream header in each.
+      const opening = this.split || !this.header ? 0 : this.header.segment.length + this.header.index.length;
+      const needed = segmentLength + indexEntryLength + opening;
       if (free - needed < this.minFreeBytes) {
         throw new TdmsSpaceError(
           `${this.dir} has ${(free / 1024 ** 3).toFixed(1)} GiB free; another ${(needed / 1024 ** 2).toFixed(1)} MiB frame would go below the ${(this.minFreeBytes / 1024 ** 3).toFixed(1)} GiB minimum`,
@@ -347,18 +388,17 @@ export class TdmsSeriesWriter {
     const header = Buffer.concat([tdmsLeadIn('TDSm', metadata.length, rawLength), metadata]);
     const indexEntry = Buffer.concat([tdmsLeadIn('TDSh', metadata.length, rawLength), metadata]);
     const segmentStart = split.length;
+    const pixelSha = sha256Hex(image.xrgb);
     try {
       this.writeAll(split.fd, header, segmentStart);
       this.writeAll(split.fd, image.xrgb, segmentStart + header.length);
       this.writeAll(split.indexFd, indexEntry, split.indexLength);
+      this.pace?.();
+      this.io.sync(split.fd);
+      this.io.sync(split.indexFd);
+      this.verify(split.fd, segmentStart + header.length, rawLength, pixelSha);
     } catch (error) {
-      // Keep both files ending on a whole segment, so a reader never meets a torn one.
-      try {
-        this.io.truncate(split.fd, segmentStart);
-        this.io.truncate(split.indexFd, split.indexLength);
-      } catch {
-        /* the write error is the one to report */
-      }
+      this.rollBack(split, segmentStart, error);
       throw error;
     }
     split.hash.update(header);
@@ -377,7 +417,7 @@ export class TdmsSeriesWriter {
       Width: image.width,
       Height: image.height,
       PngSha256Hex: sha256Hex(png),
-      PixelSha256Hex: sha256Hex(image.xrgb),
+      PixelSha256Hex: pixelSha,
     };
     this.frames.push(entry);
     return entry;
@@ -396,9 +436,43 @@ export class TdmsSeriesWriter {
 
   private writeAll(fd: number, data: Uint8Array, position: number): void {
     for (let done = 0; done < data.length;) {
-      const wrote = this.io.write(fd, data, done, data.length - done, position + done);
+      this.pace?.();
+      const wrote = this.io.write(fd, data, done, Math.min(data.length - done, this.ioChunkBytes), position + done);
       if (!(wrote > 0)) throw new Error(`TDMS write made no progress at byte ${position + done}`);
       done += wrote;
+    }
+  }
+
+  /** Reads the segment's pixels back from the drive, a chunk at a time, and checks them against the pixels written. */
+  private verify(fd: number, position: number, length: number, pixelSha: string): void {
+    const size = Math.min(length, this.ioChunkBytes);
+    if (!this.readBack || this.readBack.length < size) this.readBack = Buffer.allocUnsafe(size);
+    const chunk = this.readBack;
+    const hash = createHash('sha256');
+    for (let done = 0; done < length;) {
+      const read = this.io.read(fd, chunk, 0, Math.min(chunk.length, length - done), position + done);
+      if (!(read > 0)) throw new TdmsVerifyError(`TDMS read-back ended at byte ${position + done} of a ${length}-byte image`);
+      hash.update(chunk.subarray(0, read));
+      done += read;
+    }
+    const readSha = hash.digest('hex').toUpperCase();
+    if (readSha !== pixelSha) throw new TdmsVerifyError(`the pixels read back at byte ${position} have SHA-256 ${readSha}, not the ${pixelSha} written`);
+  }
+
+  /**
+   * Cuts both files back to their last whole segment, so a reader never meets a torn one. If either cut fails, the
+   * split is torn: it takes no more frames, and it and its frames stay out of index.json.
+   */
+  private rollBack(split: OpenSplit, segmentStart: number, error: unknown): void {
+    for (const [fd, length] of [[split.fd, segmentStart], [split.indexFd, split.indexLength]]) {
+      try {
+        this.io.truncate(fd, length);
+      } catch {
+        split.torn = true;
+      }
+    }
+    if (split.torn && error instanceof Error) {
+      error.message += `; ${path.basename(split.path)} could not be cut back to its last whole segment, so it and its frames are left out of ${TDMS_MANIFEST_FILE}`;
     }
   }
 
@@ -433,6 +507,7 @@ export class TdmsSeriesWriter {
       hash,
       startMs: -1,
       endMs: -1,
+      torn: false,
     };
     return this.split;
   }
@@ -442,10 +517,16 @@ export class TdmsSeriesWriter {
     this.split = undefined;
     this.io.close(split.fd);
     this.io.close(split.indexFd);
-    if (split.frames === 0) {
-      // Every write to this split failed and was truncated away: leave no split without an image behind.
-      rmSync(split.path, { force: true });
-      rmSync(`${split.path}_index`, { force: true });
+    if (split.frames === 0 || split.torn) {
+      // A split without an image, or a torn one, is not left behind for a reader; the next split takes its number.
+      for (let i = this.frames.length - 1; i >= 0 && this.frames[i].SplitPath === split.path; i -= 1) this.frames.pop();
+      this.splitCount -= 1;
+      try {
+        rmSync(split.path, { force: true });
+        rmSync(`${split.path}_index`, { force: true });
+      } catch {
+        /* it is out of index.json either way, and the next split with its number starts it afresh */
+      }
       return;
     }
     this.splits.push({ SplitPath: split.path, StartMs: split.startMs, EndMs: split.endMs, ByteSize: split.length, Sha256Hex: split.hash.digest('hex').toUpperCase() });

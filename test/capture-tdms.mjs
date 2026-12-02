@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
+import { Worker } from 'node:worker_threads';
 
 const require = createRequire(import.meta.url);
 const out = join(dirname(fileURLToPath(import.meta.url)), '..', 'out');
@@ -142,6 +143,8 @@ const firstDifference = (actual, expected) => {
 };
 const assertSameBytes = (actual, expected, message) => assert.ok(actual.equals(expected), `${message} (${firstDifference(actual, expected)})`);
 const SEGMENT_5x3 = 28 + 142 + 60;
+// The frame's .tdms_index entry: the same lead-in and metadata, without the pixels.
+const INDEX_5x3 = 28 + 142;
 // LBA-REQ-111: a stream header segment for an 8-bit RGBA stream (a lead-in and 176 bytes of metadata, no raw data).
 const STREAM_HEADER_RGBA = 28 + 176;
 const RGBA_5x3 = { stream: 2, width: 5, height: 3, bitDepth: 8, colourType: 6 };
@@ -371,19 +374,21 @@ try {
       'the cap counts the header, and every split starts with it');
     assert.ok(rolled.Splits.every((s) => readTdms(s.SplitPath)[0].toc === 0x06), 'every split is self-describing');
 
-    let free = 1000 + STREAM_HEADER_RGBA + SEGMENT_5x3 - 1;
+    // The stream header goes into both the split and its index, so a new split needs room for it twice.
+    let free = 1000 + 2 * STREAM_HEADER_RGBA + SEGMENT_5x3 + INDEX_5x3 - 1;
     const spacious = new tdmsMod.TdmsSeriesWriter(freshDir(), { stream: RGBA_5x3, minFreeBytes: 1000, freeBytes: () => free });
-    assert.throws(() => spacious.append(T(1), goldenPng(1)), /TDMS_LOW_SPACE|would go below/, 'the first image of a split must leave room for the header too');
+    assert.throws(() => spacious.append(T(1), goldenPng(1)), /TDMS_LOW_SPACE|would go below/, 'the first image of a split must leave room for the header in both files too');
     free += 1;
     spacious.append(T(1), goldenPng(1));
+    free = 1000 + SEGMENT_5x3 + INDEX_5x3;
     spacious.append(T(2), goldenPng(2));
-    assert.equal(spacious.finish().Frames.length, 2, 'later images in the same split need room for themselves only');
+    assert.equal(spacious.finish().Frames.length, 2, 'later images in the same split need room for their segment and index entry only');
   }
 
-  // Free space: refuse the segment that would cross the minimum, before any file is opened.
+  // Free space: refuse the segment that would cross the minimum, before any file is opened. The index entry counts.
   {
     const dir = freshDir();
-    let free = 1000 + SEGMENT_5x3 - 1;
+    let free = 1000 + SEGMENT_5x3 + INDEX_5x3 - 1;
     const asked = [];
     const writer = new tdmsMod.TdmsSeriesWriter(dir, { minFreeBytes: 1000, freeBytes: (target) => { asked.push(target); return free; } });
     assert.throws(() => writer.append(T(1), goldenPng(1)), (error) => error instanceof tdmsMod.TdmsSpaceError && error.code === 'TDMS_LOW_SPACE'
@@ -401,16 +406,31 @@ try {
   // Failing and short writes keep both files on whole segments.
   {
     const scripted = (plan) => {
-      const calls = { writes: 0, truncates: [], opens: 0 };
+      const calls = { writes: 0, truncates: [], opens: 0, syncs: 0, reads: 0, paces: 0, writeLengths: [] };
       const io = {
         open: (file) => { calls.opens += 1; plan.open?.(file, calls.opens); return tdmsMod.nodeTdmsFileIo.open(file); },
         write: (fd, data, offset, length, position) => {
           calls.writes += 1;
+          calls.writeLengths.push(length);
           const outcome = plan.write?.(calls.writes, length);
           if (outcome instanceof Error) throw outcome;
           return tdmsMod.nodeTdmsFileIo.write(fd, data, offset, outcome ?? length, position);
         },
-        truncate: (fd, length) => { calls.truncates.push(length); if (plan.truncate) throw plan.truncate; tdmsMod.nodeTdmsFileIo.truncate(fd, length); },
+        read: (fd, data, offset, length, position) => {
+          calls.reads += 1;
+          const outcome = plan.read?.(calls.reads, length);
+          if (outcome instanceof Error) throw outcome;
+          const read = tdmsMod.nodeTdmsFileIo.read(fd, data, offset, outcome ?? length, position);
+          plan.corrupt?.(data, offset, read);
+          return read;
+        },
+        sync: (fd) => { calls.syncs += 1; if (plan.sync) throw plan.sync; tdmsMod.nodeTdmsFileIo.sync(fd); },
+        truncate: (fd, length) => {
+          calls.truncates.push(length);
+          const outcome = typeof plan.truncate === 'function' ? plan.truncate(calls.truncates.length) : plan.truncate;
+          if (outcome) throw outcome;
+          tdmsMod.nodeTdmsFileIo.truncate(fd, length);
+        },
         close: (fd) => tdmsMod.nodeTdmsFileIo.close(fd),
       };
       return { io, calls };
@@ -435,7 +455,64 @@ try {
 
     ({ io, calls } = scripted({ write: (n) => (n === 3 ? eio() : undefined), truncate: new Error('EBADF: bad file descriptor') }));
     writer = new tdmsMod.TdmsSeriesWriter(freshDir(), { io });
-    assert.throws(() => writer.append(T(1), goldenPng(1)), /EIO/, 'when truncating also fails, the write error is the one reported');
+    assert.throws(() => writer.append(T(1), goldenPng(1)), /^Error: EIO: i\/o error, write; /, 'when truncating also fails, the write error is the one reported');
+
+    // A split that cannot be cut back is torn: it and the frames it held leave index.json, its files go, and the next
+    // split takes its number.
+    dir = freshDir();
+    ({ io, calls } = scripted({ write: (n) => (n === 6 ? eio() : undefined), truncate: (n) => (n === 1 ? new Error('EBADF: bad file descriptor') : undefined) }));
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
+    writer.append(T(1), goldenPng(1));
+    assert.throws(() => writer.append(T(2), goldenPng(2)), (error) => error.code === 'EIO'
+      && error.message === 'EIO: i/o error, write; images-00001.tdms could not be cut back to its last whole segment, so it and its frames are left out of index.json');
+    assert.deepEqual(calls.truncates, [SEGMENT_5x3, INDEX_5x3], 'the index is cut back even when cutting the split fails');
+    writer.append(T(3), goldenPng(3));
+    manifest = writer.finish();
+    assert.deepEqual([manifest.Frames.map((f) => [f.CaptureMs, basename(f.SplitPath)]), manifest.Splits.map((s) => [basename(s.SplitPath), s.ByteSize])],
+      [[[T(3), 'images-00001.tdms']], [['images-00001.tdms', SEGMENT_5x3]]], 'the torn split and its frame are gone; the next frame starts a split of that number');
+    assert.equal(sha(readFileSync(join(dir, 'images-00001.tdms'))), manifest.Splits[0].Sha256Hex);
+    assert.deepEqual(readTdms(join(dir, 'images-00001.tdms')).map((s) => s.objects[2].props.NI_ChannelName), [`Frame_${T(3)}`]);
+
+    dir = freshDir();
+    ({ io } = scripted({ write: (n) => (n === 2 ? eio() : undefined), truncate: (n) => (n === 2 ? new Error('EBADF: bad file descriptor') : undefined) }));
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
+    assert.throws(() => writer.append(T(1), goldenPng(1)), /could not be cut back/);
+    manifest = writer.finish();
+    assert.deepEqual([manifest.Frames, manifest.Splits, readdirSync(dir)], [[], [], ['index.json']], 'a torn split open at finish is removed too');
+
+    // #3: a frame counts once both files are fsynced and its pixels read back from the drive as they were written.
+    dir = freshDir();
+    ({ io, calls } = scripted({ corrupt: (data, offset) => { if (calls.reads === 2) data[offset] ^= 1; } }));
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
+    writer.append(T(1), goldenPng(1));
+    assert.equal(calls.syncs, 2, 'the split and its index are fsynced');
+    assert.throws(() => writer.append(T(2), goldenPng(2)), (error) => error instanceof tdmsMod.TdmsVerifyError && error.code === 'TDMS_VERIFY'
+      && new RegExp(`^the pixels read back at byte ${SEGMENT_5x3 + 170} have SHA-256 [0-9A-F]{64}, not the ${sha(tdmsMod.decodePngToXrgb(goldenPng(2)).xrgb)} written$`).test(error.message));
+    assert.deepEqual(calls.truncates, [SEGMENT_5x3, INDEX_5x3], 'a frame that reads back wrong is cut off both files');
+    writer.append(T(3), goldenPng(3));
+    assert.deepEqual(writer.finish().Frames.map((f) => f.CaptureMs), [T(1), T(3)]);
+
+    ({ io, calls } = scripted({ read: () => 0 }));
+    writer = new tdmsMod.TdmsSeriesWriter(freshDir(), { io });
+    assert.throws(() => writer.append(T(1), goldenPng(1)), /^Error: TDMS read-back ended at byte 170 of a 60-byte image$/);
+    ({ io, calls } = scripted({ sync: Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' }) }));
+    writer = new tdmsMod.TdmsSeriesWriter(freshDir(), { io });
+    assert.throws(() => writer.append(T(1), goldenPng(1)), /fsync/);
+    assert.deepEqual([calls.reads, calls.truncates], [0, [0, 0]], 'a frame whose fsync fails is cut off before any read-back');
+
+    // LBA-SYS-REQ-005: writes and read-backs go in chunks, and the writer paces itself before each write and the fsync.
+    dir = freshDir();
+    ({ io, calls } = scripted({}));
+    const events = [];
+    const tracing = { ...io };
+    for (const name of ['write', 'read', 'sync']) tracing[name] = (...args) => { events.push(name[0]); return io[name](...args); };
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io: tracing, ioChunkBytes: 16, pace: () => events.push('p') });
+    for (const [seed, ms] of GOLDEN.frames) writer.append(ms, goldenPng(seed));
+    writer.finish();
+    assert.equal(sha(readFileSync(join(dir, 'images-00001.tdms'))), GOLDEN.splitSha, 'chunked writes give the same bytes');
+    assert.ok(calls.writeLengths.every((length) => length <= 16), 'no write is longer than a chunk');
+    const perFrame = `(?:pw){${Math.ceil(170 / 16) + Math.ceil(60 / 16) + Math.ceil(170 / 16)}}pssr{${Math.ceil(60 / 16)}}`;
+    assert.match(events.join(''), new RegExp(`^(?:${perFrame}){${GOLDEN.frames.length}}$`), 'each frame: paced chunked writes, a pace, two fsyncs, chunked read-back');
 
     dir = freshDir();
     ({ io } = scripted({ write: (_n, length) => Math.min(length, 7) }));
@@ -559,18 +636,60 @@ try {
     handle = workerMod.createTdmsWorkerHandler({ dir: freshDir() }, (message) => posts.push(message));
     handle({ type: 'finish' });
     assert.deepEqual(posts[0], { type: 'finished', frames: 0, splits: 0, bytes: 0, streams: [] }, 'a clean finish carries no error');
+
+    // A stream whose series opens later (its first frames were deferred) is still reported in stream order.
+    posts.length = 0;
+    handle = workerMod.createTdmsWorkerHandler({ dir: freshDir() }, (message) => posts.push(message));
+    handle({ type: 'frame', captureMs: 1000, png: grayPng, stream: GRAY_4x4 });
+    handle({ type: 'frame', captureMs: 1500, png: goldenPng(1), stream: rgba });
+    handle({ type: 'finish' });
+    assert.deepEqual(posts[2].streams.map((s) => s.stream), [0, 1], 'streams are reported by number, not by the order their series opened');
+
+    // LBA-SYS-REQ-005: while the sink says PNG frames wait, the worker waits before each chunk; another thread clears it.
+    posts.length = 0;
+    const backlog = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.store(backlog, 0, 1);
+    const clearer = new Worker(
+      `const { workerData } = require('node:worker_threads');
+       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+       Atomics.store(workerData, 0, 0);
+       Atomics.notify(workerData, 0);`,
+      { eval: true, workerData: backlog },
+    );
+    handle = workerMod.createTdmsWorkerHandler({ dir: freshDir(), backlog }, (message) => posts.push(message));
+    handle({ type: 'frame', captureMs: 1000, png: goldenPng(1), stream: rgba });
+    await clearer.terminate();
+    assert.ok(posts[0].ok && posts[0].writeMs >= 150, `the write waited for the PNG backlog to clear (got ${JSON.stringify(posts[0])})`);
+    let started = performance.now();
+    workerMod.waitWhilePngBacklog(backlog, 5000);
+    assert.ok(performance.now() - started < 100, 'without a backlog the worker does not wait');
+    Atomics.store(backlog, 0, 1);
+    started = performance.now();
+    workerMod.waitWhilePngBacklog(backlog, 50);
+    assert.ok(performance.now() - started >= 40, 'a backlog that does not clear holds each chunk for the wait limit only');
+    assert.equal(workerMod.TDMS_BACKLOG_WAIT_MS, 1000);
   }
   // ---- Main-thread sink, with a fake worker ----
   const fakeBackend = () => {
-    const state = { posts: [], closed: 0, closeError: null };
+    const state = { posts: [], closed: 0, closeError: null, closeHangs: false };
     const factory = (data, onMessage, onError) => {
       Object.assign(state, { data, reply: onMessage, crash: onError });
       return {
         post: (message, transfer) => state.posts.push({ message, transfer }),
-        close: async () => { state.closed += 1; if (state.closeError) throw state.closeError; },
+        close: async () => {
+          state.closed += 1;
+          if (state.closeHangs) await new Promise(() => {});
+          if (state.closeError) throw state.closeError;
+        },
       };
     };
     return { state, factory };
+  };
+  // The sink shares a backlog word with the worker (LBA-SYS-REQ-005); the rest of its data is plain.
+  const plainData = (state) => {
+    const { backlog, ...rest } = state.data;
+    assert.ok(backlog instanceof Int32Array && backlog.buffer instanceof SharedArrayBuffer && backlog.length === 1, 'the worker gets a shared backlog word');
+    return rest;
   };
   const packet = (epochMs, stream = 0) => ({ frameIndex: 1, stream, file: 'frame-00001.png', timingTicks64: '0', epochMs, bytes: 3, written: true });
   const streamHeader = (stream, width, height, colourType = 6) => ({ record: 'stream', stream, width, height, bitDepth: 8, colourType, interlace: 0, firstFrameIndex: 1, firstEpochMs: 0 });
@@ -583,7 +702,7 @@ try {
     const { state, factory } = fakeBackend();
     const stops = [];
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, capBytes: 1000, onStop: (error) => stops.push(error.message) });
-    assert.deepEqual(state.data, { dir: join(runDir, 'tdms'), minFreeBytes: 0, capBytes: 1000 });
+    assert.deepEqual(plainData(state), { dir: join(runDir, 'tdms'), minFreeBytes: 0, capBytes: 1000 });
     const source = Buffer.from([1, 2, 3]);
     sink.offer(packet(1000.7), source, H0);
     source[0] = 9;
@@ -611,7 +730,7 @@ try {
     const summary = await finishing;
     assert.deepEqual(summary, {
       schema: 'labview-benchmark-actor/capture-tdms@1', dir: join(runDir, 'tdms'),
-      framesOffered: 5, framesSelected: 3, framesWritten: 2, framesSkippedBusy: 1, framesNotWritten: 1, splits: 1, bytesWritten: 120,
+      framesOffered: 5, framesSelected: 3, framesWritten: 2, framesSkippedBusy: 1, framesSkippedBacklog: 0, framesSkippedRam: 0, framesNotWritten: 1, splits: 1, bytesWritten: 120,
       firstCaptureMs: 1000, lastCaptureMs: 2000, maxDecodeMs: 1.235, maxWriteMs: 2.718, streams, stopped: 'EIO: i/o error, write', stoppedCode: 'EIO',
     }, 'the summary counts what happened, lists the series of each stream and keeps the first reason TDMS stopped');
     assert.deepEqual(JSON.parse(readFileSync(join(runDir, 'tdms.json'), 'utf8')), summary, 'tdms.json is written next to ring.json');
@@ -636,7 +755,7 @@ try {
     mkdirSync(runDir);
     const { state, factory } = fakeBackend();
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
-    assert.deepEqual(state.data, { dir: join(runDir, 'tdms'), minFreeBytes: 0 });
+    assert.deepEqual(plainData(state), { dir: join(runDir, 'tdms'), minFreeBytes: 0 });
     sink.offer(packet(1000), Buffer.alloc(1), H0);
     sink.offer(packet(2000), Buffer.alloc(1), H0);
     state.reply({ type: 'frame', captureMs: 1000, ok: false, error: 'PNG is 4x4, 8-bit colour type 3' });
@@ -689,12 +808,106 @@ try {
   {
     const runDir = freshDir();
     mkdirSync(runDir);
-    const { factory } = fakeBackend();
+    const { state, factory } = fakeBackend();
+    state.closeHangs = true;
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 20 });
     sink.offer(packet(1000), Buffer.alloc(1), H0);
     const summary = await sink.finish();
     assert.deepEqual([summary.stopped, summary.stoppedCode, summary.framesNotWritten], ['the TDMS worker did not finish within 0.02 s', 'TDMS_FINISH', 1],
-      'a worker that never finishes is given up on');
+      'a worker that never finishes is given up on, and Stop does not wait for a close that never ends');
+    await tick();
+    assert.equal(state.closed, 1, 'the late worker is still told to close');
+    const written = readFileSync(join(runDir, 'tdms.json'), 'utf8');
+    state.reply({ type: 'frame', captureMs: 1000, ok: true, bytes: 60, decodeMs: 0, writeMs: 0 });
+    state.reply({ type: 'finished', splits: 1, streams: [] });
+    state.crash(new Error('the TDMS worker exited (code 1)'));
+    assert.deepEqual([summary.framesWritten, summary.framesNotWritten, summary.stoppedCode, summary.splits], [0, 1, 'TDMS_FINISH', 0],
+      'replies after the deadline change nothing');
+    assert.equal(readFileSync(join(runDir, 'tdms.json'), 'utf8'), written);
+  }
+  {
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const { state, factory } = fakeBackend();
+    const stops = [];
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, onStop: (error) => stops.push(error.message) });
+    const finishing = sink.finish();
+    state.reply({ type: 'finished', splits: 0, streams: [] });
+    const summary = await finishing;
+    state.crash(new Error('the TDMS worker exited (code 1)'));
+    assert.deepEqual([summary.stopped, summary.stoppedCode, stops], [null, null, []], 'a worker exit reported after a clean finish is not a TDMS failure');
+  }
+  {
+    // LBA-SYS-REQ-004: the frames in flight never need more RAM than TDMS keeps.
+    const { state, factory } = fakeBackend();
+    const stops = [];
+    const sink = new sinkMod.CaptureTdmsSink(freshDir(), { backend: factory, onStop: (error) => stops.push(error.message) });
+    const H8K = streamHeader(2, 7680, 4320, 2);
+    const ram8K = tdmsMod.tdmsFrameRamBytes(7680, 4320, 2, 1);
+    assert.ok(ram8K <= sinkMod.TDMS_RAM_RESERVE_BYTES && 2 * ram8K > sinkMod.TDMS_RAM_RESERVE_BYTES, 'one 8K RGB frame fits, two do not');
+    sink.offer(packet(1000, 2), Buffer.alloc(1), H8K);
+    sink.offer(packet(2000, 2), Buffer.alloc(1), H8K);
+    sink.offer(packet(2500, 2), Buffer.alloc(1), H8K);
+    sink.offer(packet(1100), Buffer.alloc(1), H0);
+    assert.deepEqual(framePosts(state), [1000, 1100], 'a second 8K frame waits for RAM; a small frame still goes');
+    state.reply({ type: 'frame', captureMs: 1000, ok: true, bytes: 132710400, decodeMs: 0, writeMs: 0 });
+    sink.offer(packet(2600, 2), Buffer.alloc(1), H8K);
+    assert.deepEqual(framePosts(state), [1000, 1100, 2600], 'the RAM of an answered frame is free again, and its second is still open');
+    state.reply({ type: 'frame', captureMs: 1100, ok: true, bytes: 60, decodeMs: 0, writeMs: 0 });
+    assert.deepEqual(stops, []);
+    const huge = streamHeader(3, 8192, 8192);
+    sink.offer(packet(3000, 3), Buffer.alloc(1), huge);
+    const mib = (tdmsMod.tdmsFrameRamBytes(8192, 8192, 6, 1) / 1024 ** 2).toFixed(1);
+    assert.deepEqual(stops, [`a 8192x8192 frame needs ${mib} MiB of RAM to go to TDMS, more than the 256 MiB kept for it`], 'a frame that can never fit stops TDMS');
+    const finishing = sink.finish();
+    state.reply({ type: 'finished', splits: 0 });
+    const summary = await finishing;
+    assert.deepEqual([summary.framesSkippedRam, summary.framesSelected, summary.stoppedCode], [2, 3, 'TDMS_RAM']);
+  }
+  {
+    // LBA-SYS-REQ-005: TDMS backs off while PNG frames fill a quarter of the ring, and tells the worker to wait.
+    const { state, factory } = fakeBackend();
+    let fraction = sinkMod.TDMS_BACKLOG_LIMIT;
+    const sink = new sinkMod.CaptureTdmsSink(freshDir(), { backend: factory, backlog: () => fraction });
+    const flag = state.data.backlog;
+    sink.offer(packet(1000), Buffer.alloc(1), H0);
+    assert.deepEqual([framePosts(state), Atomics.load(flag, 0)], [[], 1], 'a frame offered while PNG frames wait is skipped, and the worker is told to wait');
+    fraction = 0.2;
+    const waiter = new Worker(
+      `const { workerData, parentPort } = require('node:worker_threads');
+       parentPort.postMessage(Atomics.wait(workerData, 0, 1, 5000));`,
+      { eval: true, workerData: flag },
+    );
+    const woke = new Promise((resolve) => waiter.once('message', resolve));
+    await tick(100);
+    sink.offer(packet(1500), Buffer.alloc(1), H0);
+    assert.deepEqual([framePosts(state), Atomics.load(flag, 0)], [[1500], 0], 'once the PNG frames catch up, the same second is taken');
+    assert.notEqual(await woke, 'timed-out', 'a waiting worker is woken as soon as the backlog clears');
+    await waiter.terminate();
+    fraction = 0.9;
+    sink.offer(packet(2000), Buffer.alloc(1), H0);
+    assert.equal(Atomics.load(flag, 0), 1);
+    const finishing = sink.finish();
+    assert.equal(Atomics.load(flag, 0), 0, 'finishing clears the wait, so the worker drains what it has');
+    state.reply({ type: 'frame', captureMs: 1500, ok: true, bytes: 60, decodeMs: 0, writeMs: 0 });
+    state.reply({ type: 'finished', splits: 1, streams: [{ stream: 0, width: 5, height: 3, dir: 'd', frames: 1, splits: 1, bytes: 60 }] });
+    const summary = await finishing;
+    assert.deepEqual([summary.framesSkippedBacklog, summary.framesSelected, summary.framesWritten], [2, 1, 1]);
+  }
+  {
+    // A torn split's frames were written, then left out of index.json: the summary counts what the series hold.
+    const { state, factory } = fakeBackend();
+    const sink = new sinkMod.CaptureTdmsSink(freshDir(), { backend: factory });
+    sink.offer(packet(1000), Buffer.alloc(1), H0);
+    sink.offer(packet(2000), Buffer.alloc(1), H0);
+    state.reply({ type: 'frame', captureMs: 1000, ok: true, bytes: 60, decodeMs: 0, writeMs: 0 });
+    state.reply({ type: 'frame', captureMs: 2000, ok: true, bytes: 60, decodeMs: 0, writeMs: 0 });
+    sink.offer(packet(3000), Buffer.alloc(1), H0);
+    state.reply({ type: 'frame', captureMs: 3000, ok: false, error: 'EIO; images-00001.tdms could not be cut back', code: 'EIO' });
+    const finishing = sink.finish();
+    state.reply({ type: 'finished', splits: 0, streams: [{ stream: 0, width: 5, height: 3, dir: 'd', frames: 0, splits: 0, bytes: 0 }] });
+    const summary = await finishing;
+    assert.deepEqual([summary.framesWritten, summary.framesNotWritten, summary.bytesWritten], [0, 3, 0]);
   }
   {
     const { state, factory } = fakeBackend();
@@ -765,6 +978,34 @@ try {
     assert.deepEqual(seen.map((s) => [s.index, s.written, s.onDisk]), [[1, true, true], [2, true, true], [3, true, true]],
       'each frame is handed over after its file is written');
     assert.ok(seen.every((s, i) => s.data.equals(frames[i])), 'the bytes handed over are the frame, including one that wraps the end of the ring');
+  }
+
+  // ---- LBA-SYS-REQ-005: the ring reports the share of its bytes still waiting for the drive ----
+  {
+    const frames = [4, 5].map((seed) => encodePng(6, 6, 0, (x, y) => [(seed * 37 + x * 7 + y * 3) & 0xff]));
+    const [a, b] = frames.map((frame) => frame.length);
+    const capacity = 4 * (a + b);
+    const gates = [];
+    const during = [];
+    let now = 0;
+    const ring = new ringMod.CaptureRing(freshDir(), capacity, {
+      clock: { now: () => { now += 1; return { ticks: BigInt(now), epochMs: 1_700_000_000_000 + now * 1000 }; } },
+      writer: { write: () => new Promise((resolve) => gates.push(resolve)) },
+      onFrameWritten: () => during.push(ring.backlogFraction()),
+    });
+    mkdirSync(ring.dir, { recursive: true });
+    assert.equal(ring.backlogFraction(), 0, 'an empty ring has no backlog');
+    ring.write(Buffer.concat(frames));
+    for (let waited = 0; gates.length === 0 && waited < 100; waited += 1) await tick();
+    assert.equal(ring.backlogFraction(), (a + b) / capacity, 'frames not yet on the drive are backlog');
+    const finished = ring.finish();
+    for (let released = 0; released < 2; released += 1) {
+      for (let waited = 0; gates.length === 0 && waited < 100; waited += 1) await tick();
+      gates.shift()();
+    }
+    await finished;
+    assert.deepEqual(during, [b / capacity, 0], 'during onFrameWritten the frame just written is no longer backlog');
+    assert.equal(ring.backlogFraction(), 0, 'a drained ring has no backlog');
   }
 
   // ---- LBA-REQ-111: the ring separates frames into streams by PNG format and announces each stream once ----

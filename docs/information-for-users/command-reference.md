@@ -105,8 +105,10 @@ a new stream; a size seen before goes back to its stream. Each stream has its ow
 
 Next to the stream folders:
 
-- `tdms.json`: frames offered, selected, written and skipped, the bytes written, the slowest decode and write,
-  each stream's folder, size, frames, splits and bytes, and why TDMS stopped, if it did.
+- `tdms.json`: frames offered, selected, written and skipped (`framesSkippedBusy` while the background thread
+  was busy, `framesSkippedBacklog` while PNG frames waited for the drive, `framesSkippedRam` to stay within
+  TDMS's RAM), the bytes written, the slowest decode and write, each stream's folder, size, frames, splits and
+  bytes, and why TDMS stopped, if it did.
 - `frames.jsonl` (in the run folder) holds a stream header (`"record": "stream"` with the stream number,
   width, height, bit depth, colour type, interlace and first frame) just before the first frame of each
   stream, and `ring.json` counts each stream's frames.
@@ -120,7 +122,9 @@ second of that stream.
 TDMS frames are not compressed: a 5760x2160 frame takes about 50 MB, so an hour of capture can take about
 180 GB on top of the PNG frames. TDMS needs 256 MiB of free RAM on top of the ring, and the capture refuses
 to start without it. If the background thread falls behind, it skips frames, and `framesSkippedBusy` in
-`tdms.json` counts them; the PNG capture never waits for it. If the drive would go below
+`tdms.json` counts them; the PNG capture never waits for it. While PNG frames wait for the drive, TDMS skips
+frames and holds back its own writes until they catch up. Each TDMS frame is read back from the drive before
+it counts. If the drive would go below
 `labviewBenchmarkActor.captureMinFreeGiB`, or a frame cannot be converted, TDMS stops with a warning and the
 PNG capture goes on. Turn `captureTdms` off to record PNG frames only.
 

@@ -3449,12 +3449,19 @@ progressively.
   - `labviewBenchmarkActor.captureTdms` (boolean, default true) turns TDMS on for Capture Desktop and Capture
     LabVIEW Launch on Windows and X11; GNOME Wayland recordings have no ring and no TDMS. When it is on, the
     RAM admission of LBA-REQ-109 also keeps 256 MiB (`TDMS_RAM_RESERVE_BYTES`) for the worker's decoded frame
-    and its queued PNG copies, and the refusal names that reserve and the setting that turns it off.
+    and its queued PNG copies, and the refusal names that reserve and the setting that turns it off. The
+    frames on their way to the worker never need more than that reserve (`tdmsFrameRamBytes`: two PNG copies,
+    the inflated rows, the XRGB words unless the frame is RGBA, and one read-back chunk): a frame that would
+    pass it is skipped and counted, and a frame that alone needs more stops TDMS (`TDMS_RAM`).
   - After the ring has written a frame's PNG, `CaptureTdmsSink` keeps it when it is the first frame of a new
     second of `epochMs` (wei05 FrameSelector) and copies its bytes for the worker (`src/tdmsWorker.ts`). At
     most `TDMS_MAX_IN_FLIGHT` (2) frames wait for the worker; a frame chosen while it is busy is counted as
     skipped and the next frame of the same second is tried. The ring releases its bytes as before, so TDMS
-    never defers a PNG frame.
+    never holds a ring slot. While the bytes that wait for the drive fill at least `TDMS_BACKLOG_LIMIT` (25%)
+    of the ring, not counting the frame just written, the sink skips the frames offered and sets a flag it
+    shares with the worker; the worker then waits, up to 1 s at a time and woken as soon as the flag clears,
+    before each write of at most 4 MiB (`TDMS_IO_CHUNK_BYTES`) and before each fsync, so its drive traffic
+    gives way to the PNG frames.
   - The worker decodes 8-bit gray, gray with alpha, RGB and RGBA PNGs with standard compression and filters
     and no interlace into XRGB words, and `TdmsSeriesWriter` appends each as one segment holding channel
     `/'Images'/'Frame_<CaptureMs>'` (u32 values, property `NI_ChannelName`) to `images-00001.tdms` and its
@@ -3464,21 +3471,39 @@ progressively.
     `index.json` lists each frame's capture time, split, byte offset,
     length, width, height, PNG and pixel SHA-256 and each split's size and SHA-256, as wei05 `pull` reads it.
   - Before each frame, the writer refuses one that would leave less free space than
-    `labviewBenchmarkActor.captureMinFreeGiB`; a write that fails or makes no progress truncates both files
-    back to the last whole segment; a split with no frames is removed.
+    `labviewBenchmarkActor.captureMinFreeGiB`, counting the segment, its index entry and, for a split about to
+    open, the stream header in both files. A frame counts only after the segment and its index entry are
+    fsynced and its pixels are read back and match their SHA-256 (a mismatch is `TDMS_VERIFY`). A write, fsync
+    or read-back that fails truncates both files back to the last whole segment, trying each file on its own.
+    A split that cannot be cut back is torn: it takes no more frames, it and its frames stay out of
+    `index.json`, it is removed at finish, and the next split takes its number. A split with no frames is
+    removed.
   - The first frame TDMS cannot take, a full drive or a worker that dies stops TDMS once, with a warning that
-    the PNG capture goes on; the capture itself is unaffected. A recorder that cannot start still finishes
-    the worker.
+    the PNG capture goes on; the capture itself is unaffected. A recorder that cannot start, whether `spawn`
+    throws or ffmpeg emits `error` (a missing ffmpeg), still finishes the worker, and a worker that cannot
+    start warns and leaves the PNG capture as it is.
   - Stop finishes TDMS after the ring (also when the ring fails) and writes `tdms.json` (schema
-    `labview-benchmark-actor/capture-tdms@1`: frames offered, selected, written, skipped while busy and not
-    written, splits, bytes, first and last capture time, slowest decode and write, and why and with which code
-    TDMS stopped, or null). The Output channel gives the counts and, for each stream with a frame, the path of
-    its `images-00001.tdms` to open in Measurement Data Viewer.
-- Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). Thirteen mutants
-  each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+    `labview-benchmark-actor/capture-tdms@1`: frames offered, selected, written, skipped while busy, skipped
+    while PNG frames waited for the drive, skipped to stay within its RAM and not written, splits, bytes,
+    first and last capture time, slowest decode and write, each stream in stream order with the frames and
+    bytes its `index.json` holds, and why and with which code TDMS stopped, or null). A worker that has not
+    finished within 120 s is given up on: Stop does not wait for it to close, and its later replies change
+    nothing. The Output channel gives the counts and, for each stream with a frame, the path of its
+    `images-00001.tdms` to open in Measurement Data Viewer.
+- Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). Forty-seven
+  mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
-  tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start.
+  tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start; and, from the PR #7
+  review, leaving the index entry or the header's index copy out of the free-space check, giving up on the
+  index truncation after the split's fails, keeping a torn split's frames, not renumbering after a removed
+  split, writing on into a torn split, dropping the torn-split message, skipping the read-back, either fsync,
+  the pace before the fsyncs or between chunks, the write chunks, the worker's pace or its wait, sorting the
+  streams, counting split bytes instead of frame bytes, waiting for a close after the deadline, taking replies
+  or a crash after close, the RAM stop, the RAM skip, never freeing a frame's RAM, the backlog skip, its 25%
+  limit taken as exclusive, the flag, its wake-up, clearing it at finish, the reconciliation with what
+  `index.json` holds, counting the frame just written as backlog, the wait for ffmpeg to spawn, the guard
+  around starting TDMS, the backlog wiring and its Output count.
 
 ### LBA-REQ-111: Capture frames are separated into streams, each announced by a short header
 
