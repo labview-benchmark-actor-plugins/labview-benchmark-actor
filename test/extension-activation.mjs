@@ -1826,17 +1826,17 @@ try {
         'with labviewBenchmarkActor.captureTdms off, the capture writes PNG frames only');
 
       // LBA-REQ-112 (#8): Capture LabVIEW Launch takes as many frames as the host ingests, up to captureMaxFps
-      // (default 12, 1 through 30, fractions allowed), and ffmpeg writes only the frames it grabbed.
+      // (default 12, at least 1 with no upper limit, fractions allowed), and ffmpeg writes only the frames it grabbed.
       {
         const launchCommand = registered.find((command) => command.id === 'labviewBenchmarkActor.captureLaunch');
         configStore.labviewPath = process.execPath;
-        for (const bad of [0.99, 30.5, '12', true]) {
+        for (const bad of [0.99, 0, '12', true]) {
           configStore.captureMaxFps = bad;
           const errorsBefore = errorMessages.length;
           const spawnsBefore = spawnCalls.length;
           const runsBefore = runs().size;
           await launchCommand.handler();
-          assert(errorMessages.slice(errorsBefore).some((message) => /^Capture LabVIEW Launch failed: labviewBenchmarkActor\.captureMaxFps must be a number of frames per second from 1 through 30, such as 12, 12\.5 or 1\.3$/.test(message)),
+          assert(errorMessages.slice(errorsBefore).some((message) => /^Capture LabVIEW Launch failed: labviewBenchmarkActor\.captureMaxFps must be a number of frames per second of at least 1, such as 12, 12\.5 or 1\.3$/.test(message)),
             `captureMaxFps ${JSON.stringify(bad)} is refused (got ${JSON.stringify(errorMessages.slice(errorsBefore))})`);
           assert(spawnCalls.length === spawnsBefore && runs().size === runsBefore, `captureMaxFps ${JSON.stringify(bad)} starts nothing and makes no run folder`);
         }
@@ -1871,13 +1871,18 @@ try {
         assert(modern.meta.framesPerSecond === 12.5 && modern.record.fps === 12.5 && modern.record.frameCount === 2, 'capture-meta.json and capture.json record the maximum');
         assert(modern.lines.some((line) => /^capture started: .+ \(ffmpeg-gdigrab up to 12\.5 fps, -fps_mode passthrough \+ CPU\/RAM\/disk; LabVIEW launching\)/.test(line)),
           `the Output names the maximum and the passthrough option (got ${JSON.stringify(modern.lines.filter((line) => line.startsWith('capture started')))})`);
-        assert(modern.lines.some((line) => /^capture stopped: 2 frames, (rate unknown|\d+\.\d\d fps achieved) \(maximum 12\.5 fps\) -> correlator @ frame \d+/.test(line)),
-          `the Output reports the achieved rate beside the maximum (got ${JSON.stringify(modern.lines.filter((line) => line.startsWith('capture stopped')))})`);
+        const [firstMs, secondMs] = modern.record.frames.map((frame) => Number(frame.tMs));
+        const achievedText = secondMs > firstMs ? `${(1000 / (secondMs - firstMs)).toFixed(2)} fps achieved` : 'rate unknown';
+        assert(modern.lines.some((line) => line.startsWith(`capture stopped: 2 frames, ${achievedText} (maximum 12.5 fps) -> correlator @ frame `)),
+          `the Output reports the rate achieved by capture.json's frame times (${achievedText}) beside the maximum (got ${JSON.stringify(modern.lines.filter((line) => line.startsWith('capture stopped')))})`);
         assert(modern.info.some((message) => message.startsWith('Capturing the visible LabVIEW launch at up to 12.5 fps, as many frames as this computer takes in.')),
           `the operator is told the capture takes up to the maximum (got ${JSON.stringify(modern.info)})`);
         const ubuntu2204 = await launch(1.3, 'ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg developers\n');
         assert(ubuntu2204.args === '-y -f gdigrab -framerate 1.3 -i desktop -vsync passthrough -f image2pipe -c:v png pipe:1' && ubuntu2204.meta.framesPerSecond === 1.3,
           `ffmpeg 4.4, which has no -fps_mode, takes -vsync passthrough (got ${ubuntu2204.args})`);
+        const high = await launch(240, 'ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers\n');
+        assert(high.args === '-y -f gdigrab -framerate 240 -i desktop -fps_mode passthrough -f image2pipe -c:v png pipe:1' && high.meta.framesPerSecond === 240 && high.record.fps === 240,
+          `a maximum above 30 is accepted and recorded, since the maximum has no upper limit (got ${high.args})`);
         const unset = await launch(undefined, '');
         assert(unset.args === '-y -f gdigrab -framerate 12 -i desktop -vsync passthrough -f image2pipe -c:v png pipe:1' && unset.meta.framesPerSecond === 12 && unset.record.fps === 12,
           `with captureMaxFps unset the maximum is 12, and an ffmpeg that names no version takes -vsync (got ${unset.args})`);
@@ -2296,6 +2301,11 @@ try {
         assert(fractionalTimes.every((t, i) => Math.abs(t - fractionalTimes[0] - i * 80) < 1),
           `frames resampled to 12.5 fps are re-timed 80 ms apart (got ${fractionalTimes.map((t) => (t - fractionalTimes[0]).toFixed(1)).join(',')})`);
         assert(JSON.parse(readFileSync(join(fractionalDir, 'capture-meta.json'), 'utf8')).framesPerSecond === 12.5, 'the Wayland capture records its 12.5 fps maximum');
+        const fractionalMs = JSON.parse(readFileSync(join(fractionalDir, 'capture.json'), 'utf8')).frames.map((frame) => Number(frame.tMs));
+        const fractionalAchieved = ((fractionalMs.length - 1) * 1000) / (fractionalMs.at(-1) - fractionalMs[0]);
+        assert(fractionalMs.length === 3 && Math.abs(fractionalAchieved - 12.5) < 0.1
+          && outputLines.some((line) => line.startsWith(`capture stopped: 3 frames, ${fractionalAchieved.toFixed(2)} fps achieved (maximum 12.5 fps) -> correlator @ frame `)),
+        `the Output reports the 12.5 fps the re-timed frames achieved (${fractionalAchieved}) beside the maximum (got ${JSON.stringify(outputLines.filter((line) => line.startsWith('capture stopped')).slice(-1))})`);
         dirsAfter = readdirSync(captureRoot).length;
 
         delete process.env.DISPLAY;

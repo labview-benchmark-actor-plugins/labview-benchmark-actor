@@ -89,10 +89,10 @@ assert.match(sampler, /\/1000000/);
 assert.doesNotMatch(sampler, /\/1048576/);
 assert.doesNotMatch(sampler, /"diskPct":0/);
 
-// LBA-REQ-112 (#8): a maximum frame rate from 1 through 30, fractions allowed; passthrough so no copies are added.
-for (const fps of [1, 1.3, 12, 12.5, 30]) assert.equal(captureMaxFps(fps), fps);
-for (const bad of [0.99, 0, -1, 30.01, Number.NaN, Number.POSITIVE_INFINITY, '12', null, undefined]) {
-  assert.throws(() => captureMaxFps(bad), /^Error: labviewBenchmarkActor\.captureMaxFps must be a number of frames per second from 1 through 30, such as 12, 12\.5 or 1\.3$/);
+// LBA-REQ-112 (#8): a maximum frame rate of at least 1 with no upper limit, fractions allowed; passthrough so no copies are added.
+for (const fps of [1, 1.3, 12, 12.5, 30, 30.01, 60, 240]) assert.equal(captureMaxFps(fps), fps);
+for (const bad of [0.99, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, '12', null, undefined]) {
+  assert.throws(() => captureMaxFps(bad), /^Error: labviewBenchmarkActor\.captureMaxFps must be a number of frames per second of at least 1, such as 12, 12\.5 or 1\.3$/);
 }
 for (const [version, mode] of [
   ['ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg developers', '-vsync'],
@@ -112,12 +112,18 @@ assert.deepEqual(
   ['-y', '-f', 'gdigrab', '-framerate', '12.5', '-i', 'desktop', '-fps_mode', 'passthrough', '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'],
 );
 assert.deepEqual(ffmpegCaptureArgsForPlatform('win32', 'f-%05d.png', {}, undefined, undefined, 1.3).slice(0, 5), ['-y', '-f', 'gdigrab', '-framerate', '1.3']);
-assert.throws(() => ffmpegCaptureArgsForPlatform('win32', 'f-%05d.png', {}, undefined, undefined, 31), /captureMaxFps/);
+assert.deepEqual(ffmpegCaptureArgsForPlatform('win32', 'f-%05d.png', {}, undefined, undefined, 240).slice(0, 5), ['-y', '-f', 'gdigrab', '-framerate', '240']);
+assert.throws(() => ffmpegCaptureArgsForPlatform('win32', 'f-%05d.png', {}, undefined, undefined, 0.5), /captureMaxFps/);
 assert.match(gnomeScreencastScript(12.5), /framerate: new GLib\.Variant\("i", 13\)/);
 assert.match(gnomeScreencastScript(1.3), /framerate: new GLib\.Variant\("i", 2\)/);
+assert.match(gnomeScreencastScript(60.5), /framerate: new GLib\.Variant\("i", 61\)/);
 assert.match(gnomeScreencastScript(), /framerate: new GLib\.Variant\("i", 12\)/);
 assert.throws(() => gnomeScreencastScript(0.5), /captureMaxFps/);
 assert.equal(captureFpsOf({ workload: 'labview-launch', framesPerSecond: 12.5 }), 12.5);
+assert.equal(captureFpsOf({ workload: 'labview-launch', framesPerSecond: 240 }), 240);
+assert.throws(() => captureFpsOf({ workload: 'labview-launch', framesPerSecond: 0.5 }), /captureMaxFps/);
+// #134: the local-model loop's desktop rate keeps its own ceiling of 30.
+assert.throws(() => captureFpsOf({ workload: 'desktop-capture', framesPerSecond: 31 }), /at most 30 frames per second/);
 assert.equal(captureFpsOf({ workload: 'labview-launch' }), 12);
 assert.equal(achievedFramesPerSecond([]), null);
 assert.equal(achievedFramesPerSecond([5]), null);

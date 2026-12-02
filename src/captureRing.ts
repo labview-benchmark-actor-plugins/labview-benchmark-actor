@@ -251,7 +251,7 @@ export interface CaptureRingSummary extends Omit<CaptureRingStats, 'usedBytes' |
   streams: CaptureStreamSummary[];
 }
 
-/** The fewest short packets that may wait in RAM for frames.jsonl: about 23 minutes of a stalled drive at 12 fps, 9 at 30 (LBA-REQ-112). */
+/** The fewest short packets that may wait in RAM for frames.jsonl: about 23 minutes of a stalled drive at 12 fps, proportionally less at a higher maximum (LBA-REQ-112). */
 export const MIN_CAPTURE_METADATA_BUDGET = 16384;
 
 /**

@@ -118,5 +118,6 @@
 | LBA-REQ-109 | Captures stream through a RAM ring before the drive | Proven | §3.3 Actor / run-result | — | T-109 | 5 |
 | LBA-REQ-110 | Captures write one frame per second as TDMS for Measurement Data Viewer | Proven | §3.3 Actor / run-result | — | T-110 | 8 |
 | LBA-REQ-111 | Capture frames are separated into streams, each announced by a short header | Proven | §3.3 Actor / run-result | — | T-111 | 7 |
+| LBA-REQ-112 | Captures take as many frames as the host ingests, up to a maximum frame rate | Proven | §3.3 Actor / run-result | — | T-112 | 6 |
 
-_Generated for 111 requirements._
+_Generated for 112 requirements._

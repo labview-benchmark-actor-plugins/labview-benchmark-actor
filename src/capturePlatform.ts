@@ -13,15 +13,19 @@ export interface CaptureMetadata {
 
 export const CAPTURE_SOURCES = ['ffmpeg-gdigrab', 'ffmpeg-x11grab', 'gnome-shell-screencast', 'ffmpeg-lavfi-testsrc'] as const;
 export type CaptureSource = (typeof CAPTURE_SOURCES)[number];
+/** #134: the local-model loop's desktop frame rate ceiling. A LabVIEW-launch maximum has no upper limit (LBA-REQ-112). */
 export const MAX_CAPTURE_FPS = 30;
 /** LBA-REQ-112: `labviewBenchmarkActor.captureMaxFps` caps a LabVIEW-launch capture; the host's ingest rate sets the rest. */
 export const DEFAULT_CAPTURE_MAX_FPS = 12;
 export const MIN_CAPTURE_MAX_FPS = 1;
 
-/** LBA-REQ-112: the most frames per second a LabVIEW-launch capture may take, a number from 1 through 30 (12.5 and 1.3 are allowed). */
+/**
+ * LBA-REQ-112: the most frames per second a LabVIEW-launch capture may take: any number of at least 1, with no upper
+ * limit (12.5 and 1.3 are allowed). A maximum above what the host ingests lets the host set the rate.
+ */
 export function captureMaxFps(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < MIN_CAPTURE_MAX_FPS || value > MAX_CAPTURE_FPS) {
-    throw new Error(`labviewBenchmarkActor.captureMaxFps must be a number of frames per second from ${MIN_CAPTURE_MAX_FPS} through ${MAX_CAPTURE_FPS}, such as 12, 12.5 or 1.3`);
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < MIN_CAPTURE_MAX_FPS) {
+    throw new Error(`labviewBenchmarkActor.captureMaxFps must be a number of frames per second of at least ${MIN_CAPTURE_MAX_FPS}, such as 12, 12.5 or 1.3`);
   }
   return value;
 }
@@ -61,7 +65,9 @@ export function captureFramesPerSecond(value: unknown): number {
 
 /** The frame rate a capture was recorded at, from its capture-meta.json: framesPerSecond (the maximum of a LabVIEW-launch capture, LBA-REQ-112), else 1/interval, else 12. */
 export function captureFpsOf(meta: Pick<CaptureMetadata, 'workload' | 'frameIntervalSeconds' | 'framesPerSecond'>): number {
-  if (meta.framesPerSecond !== undefined) return captureFramesPerSecond(meta.framesPerSecond);
+  if (meta.framesPerSecond !== undefined) {
+    return meta.workload === 'labview-launch' ? captureMaxFps(meta.framesPerSecond) : captureFramesPerSecond(meta.framesPerSecond);
+  }
   return meta.workload === 'desktop-capture' ? 1 / desktopCaptureInterval(meta.frameIntervalSeconds) : 12;
 }
 
