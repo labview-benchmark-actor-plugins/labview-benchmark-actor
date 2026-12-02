@@ -206,6 +206,8 @@ const mockVscode = {
 // success / non-zero-exit / spawn-error branches deterministically (the test sets `spawnMode`).
 let spawnMode = { code: 0 };
 const spawnCalls = [];
+// An 'error' a mocked child or its stdin emits with no listener: Node would crash the extension host with it.
+const unhandledErrors = [];
 // LBA-REQ-109: what a recorder started with `-f image2pipe` writes to its stdout (PNG bytes, in these reads).
 let pipeChunks = [];
 // How a piped recorder ends (its exit code) and what it writes to stderr; with `ignoresQuit` it sends its frames and
@@ -245,9 +247,19 @@ const childProcessMock = {
     let flushPiped = () => {};
     const pipedStream = (chunks) => ({ on(event, cb) { if (event === 'data') flushPiped = () => { for (const chunk of chunks) cb(chunk); }; return this; } });
     const ignoresQuit = piped && pipeExit.ignoresQuit === true;
+    const emitError = (on, error) => { if (on.error) on.error(error); else unhandledErrors.push(error); };
+    // With `epipeStdin`, the quit request fails the way a write to an ffmpeg that stopped reading does: an 'error' on stdin.
+    const stdinHandlers = {};
     const proc = {
       stdout: piped ? pipedStream(pipeChunks) : mkStream([Buffer.from(streamOutput)]), stderr: mkStream(piped ? pipeExit.stderr : [Buffer.from(streamOutput)]),
-      stdin: { write() { if (!ignoresQuit) setImmediate(() => { flushPiped(); emitClose(); }); } }, killed: false,
+      stdin: {
+        on(event, cb) { stdinHandlers[event] = cb; return this; },
+        write() {
+          if (spawnMode.epipeStdin) setImmediate(() => emitError(stdinHandlers, Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })));
+          if (!ignoresQuit) setImmediate(() => { flushPiped(); emitClose(); });
+        },
+      },
+      killed: false,
       on(event, cb) { handlers[event] = cb; return this; },
       once(event, cb) { handlers[event] = cb; return this; },
       off(event, cb) { if (handlers[event] === cb) delete handlers[event]; return this; },
@@ -272,6 +284,15 @@ const childProcessMock = {
       if (typeof spawnMode.holdPiped === 'function') spawnMode.holdPiped(announce);
       else setImmediate(announce);
     }
+    // The resource sampler announces that it started too; with `errorSampler` it fails as a missing shell does.
+    if (_file === 'bash' || _file === 'powershell') setImmediate(() => {
+      if (spawnMode.errorSampler) {
+        emitError(handlers, Object.assign(new Error(`spawn ${_file} ENOENT`), { code: 'ENOENT' }));
+        handlers.close?.(-4058, null);
+      } else handlers.spawn?.();
+    });
+    // With `errorLabview`, the detached LabVIEW fails as a file that cannot be run does: an 'error' after spawn returns.
+    if (opts?.detached && spawnMode.errorLabview) setImmediate(() => emitError(handlers, Object.assign(new Error('spawn EACCES'), { code: 'EACCES' })));
     if (_file === 'node') setImmediate(() => {
       if (spawnMode.error) { if (handlers.error) { handlers.error(new Error('spawn node ENOENT')); } return; }
       const outTrend = opts && opts.env && opts.env.LBA_OUT;
@@ -1854,6 +1875,47 @@ try {
       assert(infoMessages.slice(infosBeforeSampler).includes('No LabVIEW capture is running.'), 'no capture is left half-started');
       const afterSampler = await capture([png(9, 16)]);
       assert(existsSync(join(afterSampler, 'frame-00001.png')), 'and the next capture starts');
+
+      // A sampler that cannot start (no powershell) emits 'error' instead of throwing: the start fails the same way.
+      spawnMode.errorSampler = true;
+      const errorsBeforeSamplerEvent = errorMessages.length;
+      const samplerEvented = await capture([png(9, 16)], { stop: false });
+      spawnMode.errorSampler = false;
+      const samplerEventStatus = JSON.parse(readFileSync(join(samplerEvented, 'capture-status.json'), 'utf8'));
+      assert(errorMessages.slice(errorsBeforeSamplerEvent).includes('Capture LabVIEW Launch (capture start) failed: the CPU/RAM/disk sampler (powershell) failed to start (spawn powershell ENOENT)')
+        && samplerEventStatus.state === 'failed' && unhandledErrors.length === 0
+        && JSON.parse(readFileSync(join(samplerEvented, 'tdms.json'), 'utf8')).framesWritten === 1,
+      `a sampler that emits 'error' fails the start with a failed beacon (got ${JSON.stringify([errorMessages.slice(errorsBeforeSamplerEvent), samplerEventStatus, unhandledErrors.map((e) => e.message)])})`);
+
+      // A quit request to an ffmpeg that stopped reading fails with EPIPE on its stdin: logged, and Stop still waits for it.
+      spawnMode.epipeStdin = true;
+      const linesBeforeEpipe = outputLines.length;
+      const epiped = await capture([png(9, 16)]);
+      spawnMode.epipeStdin = false;
+      assert(outputLines.slice(linesBeforeEpipe).includes('ffmpeg could not be asked to quit (write EPIPE); Stop waits for it to close.')
+        && unhandledErrors.length === 0 && existsSync(join(epiped, 'capture.json')),
+      `an EPIPE on ffmpeg's stdin is logged and the capture completes (got ${JSON.stringify([outputLines.slice(linesBeforeEpipe), unhandledErrors.map((e) => e.message)])})`);
+
+      // A LabVIEW file that cannot be run emits 'error' after spawn returns: it is logged like a throw, and the capture goes on.
+      configStore.labviewPath = process.execPath;
+      spawnMode.errorLabview = true;
+      const linesBeforeLabview = outputLines.length;
+      const launchRunsBefore = runs();
+      try {
+        pipeChunks = [png(9, 16)];
+        await registered.find((command) => command.id === 'labviewBenchmarkActor.captureLaunch').handler();
+        pipeChunks = [];
+        const launched = join(root, 'captures', [...runs()].find((name) => !launchRunsBefore.has(name)));
+        writeFileSync(join(launched, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+        await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+        assert(outputLines.slice(linesBeforeLabview).includes('LabVIEW launch error: spawn EACCES') && unhandledErrors.length === 0
+          && existsSync(join(launched, 'capture.json')),
+        `a LabVIEW that emits 'error' is logged and the capture completes (got ${JSON.stringify([outputLines.slice(linesBeforeLabview), unhandledErrors.map((e) => e.message)])})`);
+      } finally {
+        spawnMode.errorLabview = false;
+        pipeChunks = [];
+        delete configStore.labviewPath;
+      }
 
       // LBA-REQ-110: a second Capture while the first is still starting (ffmpeg not yet spawned) is refused, not started twice.
       let announce;

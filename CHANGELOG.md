@@ -55,8 +55,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   stderr or the frame that was cut off. `capture.json`'s
   dual-packet receipt (`dualPacket`) counts the frames the ring deferred or lost and then says
   `authoritative: false` instead of claiming every frame arrived (LBA-REQ-109, #3).
-- The same captures write the first frame of each second as TDMS (`images-00001.tdms`, its
-  `.tdms_index` and `index.json`, byte for byte in the wei05 layout) on a background thread, for review in
+- The same captures write the first frame of each second as TDMS (`images-00001.tdms` and its
+  `.tdms_index`, whose image segments are byte for byte what wei05 `build` writes, and `index.json` in the wei05
+  layout) on a background thread, for review in
   Measurement Data Viewer; the Output channel prints the first split of each series to open. TDMS needs 256 MiB more free RAM and
   keeps its frames in flight within it, skips frames rather than slowing the capture, and holds back its own
   drive writes while PNG frames wait for the drive. Each frame is fsynced and read back before it counts, and a
@@ -69,9 +70,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   and only its name in the series folder is removed. A GPU series that cannot be finished is a warning, and Stop still stops the capture.
   TDMS stops with a warning, keeping the PNG capture, before the drive goes below `captureMinFreeGiB`, and
   Stop waits at most 240 s for it (120 s for the thread, 120 s to read or rebuild its series and write
-  `tdms.json`). A Capture command while another capture is starting or still stopping is refused, and a
-  capture that fails to start, even after ffmpeg started, stops what it started and leaves a failed
-  `capture-status.json`. `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
+  `tdms.json`), even if the system clock is set back meanwhile. A Capture command while another capture is
+  starting or still stopping is refused, and a capture that fails to start, even after ffmpeg started or when
+  the resource sampler cannot start, stops what it started and leaves a failed `capture-status.json`. A LabVIEW
+  that cannot be run, or an ffmpeg that stopped reading when Stop asks it to quit, is logged in the Output
+  and no longer ends the extension host. `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's
   frames. Each stream gets its own TDMS series in `tdms/stream-<n>-<width>x<height>/`, one frame per second

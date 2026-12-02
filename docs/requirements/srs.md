@@ -146,7 +146,7 @@ progressively.
 | LBA-REQ-107 | The system shall order a capture's frames by the number in `frame-<n>.png`, never by the file name. | ffmpeg's `frame-%05d.png` is a minimum width, so frame 100,000 (8,333.25 s at 12 fps) is `frame-100000.png`; a text sort puts it before `frame-99998.png` and gives every later frame the wrong index and earlier frames negative `tMs` (#1). | A capture folder holding `frame-99998.png` to `frame-100001.png` assembles in that order with `index` 0 to 3 and rising `tMs`; other names are skipped and equal numbers fall back to the name. | Test (T-107) |
 | LBA-REQ-108 | The extension shall write every capture's run folder under the configured capture storage root and refuse to start a capture when that root is missing, not writable or short of free space. | The operator records to a drive he chooses (for example a USB drive at `D:`) instead of the extension's global storage on the system drive, and a long capture can fill a drive, so the check runs before LabVIEW, ffmpeg or the sampler start (#3). | `labviewBenchmarkActor.captureStorageRoot` (absolute; empty keeps the global storage) receives `captures/run-<uuid>/`, and the correlator, clip export and MCP capture tools read the same folder; a missing configured root (never created), a file, an unwritable folder or less free space than `labviewBenchmarkActor.captureMinFreeGiB` (default 50) refuses the capture with the path and both numbers, leaving no run folder and starting no process. | Test (T-108) |
 | LBA-REQ-109 | The extension shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind. | Frames are produced at 12 fps whatever the drive does; a USB drive that stalls for a moment must cost ring space, not frames or timing, and the mprr zero-copy ring (ADR-0005) is the store that absorbs it before the TDMS drain of #3. | ffmpeg pipes PNG frames into one preallocated `labviewBenchmarkActor.captureRingMiB` ring (default 256, admitted only when free RAM is at least twice the ring); each frame is stamped with its arrival time and written from the ring to its file, which keeps that time as its mtime; a frame that does not fit is kept as a short packet in `frames.jsonl` with no file; each packet reaches `frames.jsonl` as soon as its frame is written or deferred, with a bounded number waiting in RAM; stop waits for the recorder to close and for the drain, writes `ring.json`, and fails when the drive, the stream or the recorder did. | Test (T-109) |
-| LBA-REQ-110 | The extension shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture. | The operator reviews captures as TDMS in Measurement Data Viewer (`wovalab.tdms-viewer`), and converting after the capture with wei05 `build` doubles the work and the wait (#3 slice 3). | With `labviewBenchmarkActor.captureTdms` on (default), a worker thread writes each stream's `images-00001.tdms`, its `.tdms_index` and `index.json` byte for byte as wei05 does (LBA-REQ-111); admission keeps 256 MiB of RAM for it; a busy worker skips frames instead of holding the ring; low space, an unsupported PNG or a dead worker stops TDMS with a warning and the capture goes on, and a dead worker's series are recovered from their journals; stop writes `tdms.json` and names the split to open in Measurement Data Viewer. | Test (T-110) |
+| LBA-REQ-110 | The extension shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture. | The operator reviews captures as TDMS in Measurement Data Viewer (`wovalab.tdms-viewer`), and converting after the capture with wei05 `build` doubles the work and the wait (#3 slice 3). | With `labviewBenchmarkActor.captureTdms` on (default), a worker thread writes each stream's `images-00001.tdms` and `.tdms_index`, whose image segments and their index entries are byte for byte what wei05 `build` writes (LBA-REQ-111), and its `index.json` in the wei05 layout that `pull` reads; admission keeps 256 MiB of RAM for it; a busy worker skips frames instead of holding the ring; low space, an unsupported PNG or a dead worker stops TDMS with a warning and the capture goes on, and a dead worker's series are recovered from their journals; stop writes `tdms.json` and names the split to open in Measurement Data Viewer. | Test (T-110) |
 | LBA-REQ-111 | The extension shall separate the frames of every desktop and LabVIEW-launch capture into streams by PNG format and announce each stream with a short header before its first frame, in `frames.jsonl` and at the start of every TDMS split of that stream. | A capture can change resolution while it runs, and a viewer that depends on the resolution for display must know it before it reads an image (#3, operator steer). | Size, bit depth, colour type and interlace each start a new stream and a format seen before rejoins its stream; `frames.jsonl` holds each stream's header before its first packet and `ring.json` counts each stream; each stream has its own TDMS series in `tdms/stream-<n>-<W>x<H>/`, and every split starts with a metadata-only segment setting `Stream`, `Width`, `Height`, `PixelFormat` and `SourceFormat` on group `Images`, followed by image segments byte for byte as wei05 `build` writes them; the Output channel names each stream's split. | Test (T-111) |
 
 ---
@@ -3523,9 +3523,12 @@ progressively.
     the PNG capture goes on; the capture itself is unaffected. A recorder that cannot start, whether `spawn`
     throws or ffmpeg emits `error` (a missing ffmpeg), still finishes the worker and replaces the run's
     capturing beacon with a failed one (`capture-status.json`), and a worker that cannot start warns and leaves
-    the PNG capture as it is. A step that fails after the recorder started (the resource or GPU sampler, or the
-    status bar item) stops the recorder, finishes the ring and the worker with every frame it sent and fails
-    the start the same way, so no capture is left running that Stop cannot reach. A second Capture command while one is starting or running is refused with a
+    the PNG capture as it is. A step that fails after the recorder started (the resource sampler, whose `spawn`
+    throws or which emits `error` before it starts, the GPU sampler or the status bar item) stops the recorder, finishes the ring and the worker with every frame it sent and fails
+    the start the same way, so no capture is left running that Stop cannot reach. An `error` the resource
+    sampler emits later, one a LabVIEW that cannot be run emits after `spawn` returns, and an `EPIPE` on
+    ffmpeg's stdin when Stop asks an ffmpeg that stopped reading to quit are logged in the Output channel and
+    never end the extension host; Stop then waits for ffmpeg to close as before. A second Capture command while one is starting or running is refused with a
     warning, so two captures never share the ring's RAM or a TDMS worker; so is a Capture while the last one
     is still stopping, with a warning of its own, and a second Stop then says the capture is already stopping.
   - Stop finishes TDMS after the ring (also when the ring fails, and also when the GPU series cannot be
@@ -3545,10 +3548,11 @@ progressively.
     and their journals are left as they are. Reading or recovering the series also stops after 120 s: no
     other stream is started then, and a recovery under way stops before its next read or change. `tdms.json`
     is written without blocking the extension host within the same deadline (`TDMS_SUMMARY` when
-    it is not), so Stop waits at most 240 s for TDMS. The Output channel gives the counts and, for each stream
+    it is not), so Stop waits at most 240 s for TDMS. These deadlines run on a monotonic clock, so a wall clock set
+    back while Stop waits does not extend them. The Output channel gives the counts and, for each stream
     with a frame, the path of the first split its `index.json` lists, to open in Measurement Data Viewer.
 - Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). A hundred and
-  fifty-two mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+  fifty-seven mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
   tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start; and, from the PR #7
@@ -3600,7 +3604,9 @@ progressively.
   listing a series whose recovery failed or listing one with no folder or one
   only read, the sink dropping that list, a start that fails after the recorder started not being caught,
   not stopping the recorder, not finishing the ring or not failing the start then, and not finishing TDMS
-  when a start fails.
+  when a start fails; and, from its eighth round, Stop's deadlines on the wall clock, no listener for an
+  `EPIPE` on ffmpeg's stdin or for a LabVIEW launch `error`, not waiting for the resource sampler to start,
+  and letting its start `error` pass.
 
 ### LBA-REQ-111: Capture frames are separated into streams, each announced by a short header
 

@@ -1439,6 +1439,8 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
       ring = frameRing;
       const ffmpegProcess = spawn(ffmpeg, ffmpegArgs, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       recorder = ffmpegProcess;
+      // An ffmpeg that already stopped reading fails the quit request with EPIPE, an 'error' on the stream, not a throw.
+      ffmpegProcess.stdin?.on('error', (error) => output.appendLine(`ffmpeg could not be asked to quit (${error.message}); Stop waits for it to close.`));
       ffmpegProcess.stdout?.on('data', (chunk: Buffer) => frameRing.write(chunk));
       // Read stderr so ffmpeg never blocks on a full pipe; keep the end for an unexpected exit.
       let stderrTail = '';
@@ -1483,8 +1485,22 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   try {
     // 2) CPU/RAM/disk sampler.
     const samplerCommand = resourceSamplerCommand(process.platform, resourcesFile);
-    sampler = spawn(samplerCommand.command, samplerCommand.args,
+    const samplerProcess = spawn(samplerCommand.command, samplerCommand.args,
       samplerCommand.windowsHide ? { windowsHide: true, stdio: 'ignore' } : { stdio: 'ignore' });
+    sampler = samplerProcess;
+    // Like ffmpeg, a sampler that cannot start (no powershell or bash) emits 'error' instead of throwing: wait for
+    // 'spawn', so that failure fails the start; a later error is logged.
+    await new Promise<void>((resolve, reject) => {
+      let started = false;
+      samplerProcess.once('spawn', () => {
+        started = true;
+        resolve();
+      });
+      samplerProcess.on('error', (error) => {
+        if (started) output.appendLine(`resource sampler error: ${error.message}`);
+        else reject(new Error(`the CPU/RAM/disk sampler (${samplerCommand.command}) failed to start (${error.message})`));
+      });
+    });
 
     // 2b) GPU sampler: one-shot nvidia-smi per sample at the same cadence, stamped by nvidia-smi's own timestamp
     // on the same epoch-ms axis; no nvidia-smi => gpu.json says why (never zeros).
@@ -1493,7 +1509,10 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
     // 3) launch LabVIEW itself.
     if (labview) {
       try {
-        spawn(labview, [], { detached: true, stdio: 'ignore' }).unref();
+        // A file that cannot be run (EACCES) is reported as an 'error' after spawn returns, not as a throw.
+        const labviewProcess = spawn(labview, [], { detached: true, stdio: 'ignore' });
+        labviewProcess.on('error', (error) => output.appendLine(`LabVIEW launch error: ${error.message}`));
+        labviewProcess.unref();
       } catch (err) {
         output.appendLine(`LabVIEW launch error: ${err instanceof Error ? err.message : String(err)}`);
       }

@@ -1710,6 +1710,31 @@ try {
     assert.ok(summary !== 'hung' && took >= 90 && took < 1000, `Stop waits for a shutdown that never ends until the finish timeout, not for ever (took ${took.toFixed(0)} ms)`);
     assert.deepEqual([summary.stopped, summary.streams, state.closed], [null, [], 1]);
   }
+  for (const closeHangs of [true, false]) {
+    // LBA-REQ-110: Stop's deadlines run on a monotonic clock. A wall clock set back an hour while Stop waits holds it
+    // neither for a shutdown that never ends nor for a tdms.json write that never ends.
+    const { state, factory } = fakeBackend();
+    state.closeHangs = closeHangs;
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 50 });
+    const realWrite = fsp.writeFile;
+    const realNow = Date.now;
+    fsp.writeFile = (target, ...rest) => (String(target) === join(runDir, 'tdms.json') ? new Promise(() => {}) : realWrite.call(fsp, target, ...rest));
+    try {
+      const started = performance.now();
+      const finishing = sink.finish();
+      Date.now = () => realNow() - 3_600_000;
+      state.reply({ type: 'finished', splits: 0, streams: [] });
+      const summary = await Promise.race([finishing, new Promise((resolve) => setTimeout(() => resolve('hung'), 2000))]);
+      const took = performance.now() - started;
+      assert.ok(summary !== 'hung' && took < 1000, `a wall clock set back does not hold Stop (close ${closeHangs ? 'hangs' : 'ends'}, took ${took.toFixed(0)} ms)`);
+      assert.equal(summary.stoppedCode, 'TDMS_SUMMARY');
+    } finally {
+      fsp.writeFile = realWrite;
+      Date.now = realNow;
+    }
+  }
   for (const [why, spoil] of [['never ends', (state) => { state.closeHangs = true; }], ['fails', (state) => { state.closeError = new Error('terminate failed'); }]]) {
     // A worker that died, but whose shutdown never confirms that it exited, may still be writing: its journal stays.
     const runDir = freshDir();

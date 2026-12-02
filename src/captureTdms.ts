@@ -9,6 +9,7 @@
  */
 import { promises as fsp } from 'node:fs';
 import * as path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
 import type { CaptureShortPacket, CaptureStreamHeader } from './captureRing';
 import { readTdmsManifest, recoverTdmsSeries, tdmsFrameRamBytes, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo } from './tdms';
@@ -27,6 +28,8 @@ export const TDMS_RAM_RESERVE_BYTES = 256 * 1024 * 1024;
 /** The share of the ring holding PNG frames that wait for the drive at which TDMS backs off. */
 export const TDMS_BACKLOG_LIMIT = 0.25;
 const FINISH_TIMEOUT_MS = 120000;
+/** Stop's deadlines run on a monotonic clock: a wall clock set back while Stop waits does not extend them. */
+const monotonicMs = (): number => performance.now();
 
 export interface TdmsBackend {
   post(message: TdmsRequest, transfer?: ArrayBuffer[]): void;
@@ -220,7 +223,7 @@ export class CaptureTdmsSink {
   private async complete(): Promise<CaptureTdmsSummary> {
     // Stop waits for TDMS at most twice the finish timeout: once for the worker to finish and exit, and once to read or
     // recover its series; tdms.json is written within what is left of it.
-    const workerDeadline = Date.now() + this.finishTimeoutMs;
+    const workerDeadline = monotonicMs() + this.finishTimeoutMs;
     const deadline = workerDeadline + this.finishTimeoutMs;
     this.signalBacklog(false);
     const reply = await new Promise<FinishReply>((resolve) => {
@@ -276,7 +279,7 @@ export class CaptureTdmsSink {
     const written = fsp.writeFile(path.join(this.runDir, CAPTURE_TDMS_FILE), `${JSON.stringify(this.summary, null, 2)}\n`)
       .then(() => undefined, (error: Error) => error.message);
     const late = new Promise<string>((resolve) => {
-      timer = setTimeout(() => resolve(`the drive did not finish within the ${(2 * this.finishTimeoutMs) / 1000} s Stop waits for TDMS`), Math.max(0, deadline - Date.now()));
+      timer = setTimeout(() => resolve(`the drive did not finish within the ${(2 * this.finishTimeoutMs) / 1000} s Stop waits for TDMS`), Math.max(0, deadline - monotonicMs()));
     });
     const failure = await Promise.race([written, late]);
     clearTimeout(timer);
@@ -315,7 +318,7 @@ export class CaptureTdmsSink {
       .then(() => this.backend.close())
       .then(() => true, () => false);
     const late = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), Math.max(0, by - Date.now()));
+      timer = setTimeout(() => resolve(false), Math.max(0, by - monotonicMs()));
     });
     const exited = await Promise.race([closed, late]);
     clearTimeout(timer);
