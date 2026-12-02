@@ -10,7 +10,7 @@
 import Module, { createRequire } from 'node:module';
 import { existsSync, readFileSync, readdirSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, statSync, copyFileSync, chmodSync, utimesSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { dirname, join, posix, sep, win32 } from 'node:path';
+import { basename, dirname, join, posix, sep, win32 } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -53,7 +53,8 @@ const inputQueue = [];
 const errorResponseQueue = [];
 const openedExternal = [];
 // The host's free disk space must not decide unrelated capture tests; the LBA-REQ-108 tests set their own minimum.
-const configStore = { captureMinFreeGiB: 0 };
+// Captures use the smallest RAM ring (16 MiB) so each test capture does not commit the 256 MiB default.
+const configStore = { captureMinFreeGiB: 0, captureRingMiB: 16 };
 const taskProviders = [];
 let agentsContentProvider = null;
 const mockVscode = {
@@ -203,6 +204,11 @@ const mockVscode = {
 // success / non-zero-exit / spawn-error branches deterministically (the test sets `spawnMode`).
 let spawnMode = { code: 0 };
 const spawnCalls = [];
+// LBA-REQ-109: what a recorder started with `-f image2pipe` writes to its stdout (PNG bytes, in these reads).
+let pipeChunks = [];
+// How a piped recorder ends (its exit code) and what it writes to stderr; with `ignoresQuit` it sends its frames and
+// closes only when killed.
+let pipeExit = { code: 0, stderr: [] };
 let execFileHandler = () => {
   throw Object.assign(new Error('spawn lbabus ENOENT'), { code: 'ENOENT' });
 };
@@ -225,15 +231,26 @@ const childProcessMock = {
   execFile: execFileMock,
   spawn: (_file, _args, opts) => {
     const streamOutput = _file === 'gjs' ? `READY:${_args.at(-1)}.mp4\n` : '[mprr] run\n';
-    const mkStream = () => ({ on(event, cb) { if (event === 'data') { cb(Buffer.from(streamOutput)); } return this; } });
+    const piped = Array.isArray(_args) && _args.includes('image2pipe');
+    const mkStream = (chunks) => ({ on(event, cb) { if (event === 'data') { for (const chunk of chunks) cb(chunk); } return this; } });
     const handlers = {};
-    const emitClose = () => { if (handlers.close) handlers.close(spawnMode.code); };
+    const emitClose = (signal = null) => { if (handlers.close) handlers.close(signal ? null : piped ? pipeExit.code : spawnMode.code, signal); };
+    // LBA-REQ-109: a piped recorder writes its frames only when asked to quit, just before it closes, so a Stop
+    // that finished the ring without waiting for the close would lose them.
+    let flushPiped = () => {};
+    const pipedStream = (chunks) => ({ on(event, cb) { if (event === 'data') flushPiped = () => { for (const chunk of chunks) cb(chunk); }; return this; } });
+    const ignoresQuit = piped && pipeExit.ignoresQuit === true;
     const proc = {
-      stdout: mkStream(), stderr: mkStream(), stdin: { write() { setImmediate(emitClose); } }, killed: false,
+      stdout: piped ? pipedStream(pipeChunks) : mkStream([Buffer.from(streamOutput)]), stderr: mkStream(piped ? pipeExit.stderr : [Buffer.from(streamOutput)]),
+      stdin: { write() { if (!ignoresQuit) setImmediate(() => { flushPiped(); emitClose(); }); } }, killed: false,
       on(event, cb) { handlers[event] = cb; return this; },
       once(event, cb) { handlers[event] = cb; return this; },
       off(event, cb) { if (handlers[event] === cb) delete handlers[event]; return this; },
-      kill(signal) { this.killed = true; this.signal = signal; setImmediate(emitClose); return true; },
+      kill(signal) {
+        this.killed = true; this.signal = signal;
+        setImmediate(() => { if (ignoresQuit) { flushPiped(); emitClose(signal ?? 'SIGTERM'); } else emitClose(); });
+        return true;
+      },
       unref() { return this; },
     };
     spawnCalls.push({ file: _file, args: _args, opts, proc });
@@ -1201,6 +1218,448 @@ try {
       configStore.captureMinFreeGiB = 0;
       restorePlatform();
       rmSync(realRoot, { recursive: true, force: true });
+    }
+  }
+
+  // LBA-REQ-109 (#3 slice 2): ffmpeg streams PNG frames into a RAM ring; the extension writes each frame to the
+  // drive, stamped with its arrival time, and defers (never corrupts) frames when the ring is full.
+  {
+    const ringMod = require(join(repoRoot, 'out', 'captureRing.js'));
+    const platformMod = require(join(repoRoot, 'out', 'capturePlatform.js'));
+    const { crc32, deflateSync } = require('node:zlib');
+    const MiB = 1024 ** 2;
+    const pngChunk = (type, data) => {
+      const out = Buffer.alloc(12 + data.length);
+      out.writeUInt32BE(data.length, 0);
+      out.write(type, 4, 'latin1');
+      data.copy(out, 8);
+      out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+      return out;
+    };
+    // A valid grayscale PNG whose pixels depend on `seed`; `text` adds a tEXt chunk before the image data.
+    const png = (seed, size = 8, text) => {
+      const header = Buffer.alloc(13);
+      header.writeUInt32BE(size, 0);
+      header.writeUInt32BE(size, 4);
+      header[8] = 8;
+      const raw = Buffer.alloc(size * (size + 1));
+      for (let y = 0; y < size; y += 1) for (let x = 0; x < size; x += 1) raw[y * (size + 1) + 1 + x] = (seed * 31 + x * 7 + y * 13) & 0xff;
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        pngChunk('IHDR', header),
+        ...(text ? [pngChunk('tEXt', Buffer.from(text, 'latin1'))] : []),
+        pngChunk('IDAT', deflateSync(raw)),
+        pngChunk('IEND', Buffer.alloc(0)),
+      ]);
+    };
+    const reads = (buffer, size) => {
+      const out = [];
+      for (let offset = 0; offset < buffer.length; offset += size) out.push(buffer.subarray(offset, offset + size));
+      return out;
+    };
+
+    const frames = [png(1), png(2, 8, 'Comment\0IEND inside the text'), png(3, 32)];
+    const stream = Buffer.concat(frames);
+    for (const size of [1, 7, 13, 64, stream.length]) {
+      const splitter = new ringMod.PngStreamSplitter();
+      const out = [];
+      let current = [];
+      for (const read of reads(stream, size)) {
+        for (const piece of splitter.push(read)) {
+          current.push(piece.bytes);
+          if (piece.end) { out.push(Buffer.concat(current)); current = []; }
+        }
+      }
+      assert(out.length === 3 && out.every((frame, i) => frame.equals(frames[i])) && current.length === 0, `the PNG splitter recovers every frame, by chunk length, from ${size}-byte reads`);
+    }
+    let notPng = '';
+    try { new ringMod.PngStreamSplitter().push(Buffer.from('[mprr] run\n')); } catch (error) { notPng = error.message; }
+    assert(/not a PNG stream \(bad signature at byte 0\)/.test(notPng), `a non-PNG stream is refused (got ${notPng})`);
+    let suffixError;
+    try { new ringMod.PngStreamSplitter().push(Buffer.concat([frames[0], Buffer.from('[mprr] run\n')])); } catch (error) { suffixError = error; }
+    assert(suffixError instanceof ringMod.PngStreamError && suffixError.pieces.length === 1 && suffixError.pieces[0].end && suffixError.pieces[0].bytes.equals(frames[0])
+      && new RegExp(`bad signature at byte ${frames[0].length}\\)`).test(suffixError.message),
+      `a bad byte after a whole frame in the same read still returns that frame (got ${suffixError?.message})`);
+
+    const clock = () => {
+      let ticks = 0n;
+      return { now: () => { ticks += 833_333n; return { ticks, epochMs: 1_700_000_000_000 + Number(ticks) / 10_000 }; } };
+    };
+    // A drive whose writes can be held (a stall) or fail; it records what each frame file received.
+    const drive = () => {
+      const files = new Map();
+      let held = false;
+      let waiting = null;
+      let failure = null;
+      return {
+        files,
+        hold() { held = true; },
+        async release() {
+          held = false;
+          const resume = waiting;
+          waiting = null;
+          resume?.();
+          await new Promise((resolve) => setImmediate(resolve));
+        },
+        failWith(error) { failure = error; },
+        writer: {
+          async write(file, data, epochMs) {
+            if (held) await new Promise((resolve) => { waiting = resolve; });
+            if (failure) throw failure;
+            files.set(basename(file), { data: Buffer.from(data), epochMs });
+          },
+        },
+      };
+    };
+    const ringDir = mkdtempSync(join(tmpdir(), 'lba-ring-'));
+    try {
+      const sized = [1, 2, 3, 4, 5, 6].map((seed) => png(seed, 10));
+      const capacity = Math.ceil(sized[0].length + sized[1].length + sized[2].length / 2);
+      const disk = drive();
+      const errors = [];
+      const ring = new ringMod.CaptureRing(ringDir, capacity, { clock: clock(), writer: disk.writer, onError: (error) => errors.push(error) });
+      disk.hold();
+      for (const read of reads(Buffer.concat(sized.slice(0, 3)), 5)) ring.write(read);
+      const held = ring.stats();
+      assert(held.framesReceived === 3 && held.framesDeferred === 1 && held.usedBytes === sized[0].length + sized[1].length,
+        `while frame 1 is being written its bytes stay pinned, so frame 3 does not fit and is deferred (got ${JSON.stringify(held)})`);
+      await disk.release();
+      for (const frame of sized.slice(3)) {
+        for (const read of reads(frame, 11)) ring.write(read);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      const summary = await ring.finish();
+      const written = [1, 2, 4, 5, 6];
+      assert(written.every((n) => disk.files.get(`frame-0000${n}.png`)?.data.equals(sized[n - 1])) && !disk.files.has('frame-00003.png'),
+        'every frame that fit reaches its own file byte for byte, and the deferred frame has none');
+      assert(written.reduce((sum, n) => sum + sized[n - 1].length, 0) > capacity, 'the frames written wrap around the ring');
+      const packets = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert(packets.length === 6 && packets.map((p) => p.frameIndex).join() === '1,2,3,4,5,6', 'every frame has a short packet, deferred ones included');
+      assert(packets[2].file === null && packets[2].written === false && packets[2].deferred === 'ring-full' && packets[2].bytes === sized[2].length,
+        'the deferred frame keeps its time and size');
+      assert(packets.every((p, i) => p.timingTicks64 === String(833_333n * BigInt(i + 1))), 'each packet carries its arrival in 100 ns ticks');
+      assert(written.every((n) => disk.files.get(`frame-0000${n}.png`).epochMs === packets[n - 1].epochMs), 'each frame file is stamped with its arrival time');
+      const ringJson = JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8'));
+      assert(ringJson.schema === 'labview-benchmark-actor/capture-ring@1' && summary.framesReceived === 6 && summary.framesWritten === 5
+        && summary.framesDeferred === 1 && summary.framesLost === 0 && summary.truncatedTailBytes === 0 && summary.peakUsedBytes <= capacity
+        && ringJson.framesWritten === 5 && errors.length === 0, `ring.json reports what happened (got ${JSON.stringify(summary)})`);
+
+      // The deferred frame leaves a gap in the frame numbers. Assembly keeps every frame after it, at its arrival
+      // time, and a clip shows the frame before the gap until the next frame arrived.
+      const gapDir = mkdtempSync(join(tmpdir(), 'lba-ring-gap-'));
+      try {
+        for (const n of written) await ringMod.nodeFrameFileWriter.write(join(gapDir, packets[n - 1].file), sized[n - 1], packets[n - 1].epochMs);
+        const gapBuilder = await import(pathToFileURL(join(repoRoot, 'media', 'launch-capture.mjs')).href);
+        const gapRecord = ext.assembleCaptureFromDir(gapDir, gapBuilder);
+        assert(gapRecord.frames.map((f) => f.image).join() === written.map((n) => packets[n - 1].file).join()
+          && gapRecord.frames.map((f) => f.tMs).join() === '0,83,250,333,417',
+          `the frames after a deferred frame are assembled in order at their arrival times (got ${JSON.stringify(gapRecord.frames.map((f) => [f.image, f.tMs]))})`);
+        const gapClip = require(join(repoRoot, 'out', 'captureClip.js')).planClip(gapRecord, gapDir, { fromFrame: 0, toFrame: 4 });
+        assert(gapClip.images.length === 5 && gapClip.durationsMs.slice(0, 4).join() === '83,167,83,84',
+          `a clip across the gap holds frame 2 until frame 4 arrived (got ${gapClip.durationsMs.join()})`);
+        assert(gapRecord.dualPacket.authoritative === true && gapRecord.dualPacket.frameCount === 5,
+          'without frames.jsonl nothing says a frame is missing, so every frame on disk is authoritative');
+
+        // With the ring's frames.jsonl beside the frames, the dual-packet receipt counts the deferred frame's short
+        // packet as a missing long payload (mprr: short continuity before long completeness), while frames[] and its
+        // positional index stay as they were.
+        copyFileSync(join(ringDir, 'frames.jsonl'), join(gapDir, 'frames.jsonl'));
+        const { framesWithoutPayload } = require(join(repoRoot, 'out', 'captureAssemble.js'));
+        assert(framesWithoutPayload(gapDir).join() === '3', `frames.jsonl names frame 3 as the one without a PNG (got ${framesWithoutPayload(gapDir).join()})`);
+        const ringRecord = ext.assembleCaptureFromDir(gapDir, gapBuilder);
+        const receipt = ringRecord.dualPacket;
+        assert(ringRecord.frameCount === 5 && ringRecord.frames.map((f) => f.index).join() === '0,1,2,3,4'
+          && ringRecord.frames.map((f) => f.tMs).join() === '0,83,250,333,417',
+          `frames[] still holds the five frames with an image at their positions (got ${JSON.stringify(ringRecord.frames.map((f) => [f.index, f.tMs]))})`);
+        assert(receipt.authoritative === false && receipt.outcome === 'degraded-long-deferred' && receipt.frameCount === 6 && receipt.authoritativeFrames === 5
+          && receipt.frames.map((f) => f.frameIndex).join() === '0,1,2,3,4,5'
+          && receipt.frames[2].longBytes === 0 && receipt.frames[2].driftClass === 'missing-long-payload'
+          && receipt.frames[3].longBytes === sized[3].length && receipt.frames[3].outcome === 'authoritative',
+          `the receipt covers all six short packets and marks frame 3 missing (got ${JSON.stringify(receipt)})`);
+        writeFileSync(join(gapDir, 'frames.jsonl'), [
+          '{"record":"stream","stream":0}',
+          '{"frameIndex":1,"file":"frame-00001.png","written":true}',
+          '',
+          '{"frameIndex":2,"file":null,"written":false,"deferred":"drain-failed"}',
+          '{"frameIndex":0,"file":null}',
+          '{"frameIndex":7,"file":nu',
+        ].join('\n'));
+        assert(framesWithoutPayload(gapDir).join() === '2',
+          `only whole short packets of numbered frames without a PNG count; headers, written frames and a cut-off tail do not (got ${framesWithoutPayload(gapDir).join()})`);
+      } finally {
+        rmSync(gapDir, { recursive: true, force: true });
+      }
+
+      const failing = drive();
+      const failures = [];
+      const broken = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: failing.writer, onError: (error) => failures.push(error) });
+      failing.failWith(Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO' }));
+      broken.write(Buffer.concat([sized[0], sized[1].subarray(0, 20)]));
+      let failed = '';
+      try { await broken.finish(); } catch (error) { failed = error.message; }
+      assert(/failed after 0 frame\(s\): EIO: i\/o error, write; 1 frame\(s\) held in RAM were not written; ffmpeg output ended 20 byte\(s\) into frame 2, so that frame is missing$/.test(failed) && failures.length === 1,
+        `a drive that fails is reported once and at stop, beside the frame the stream cut off (got ${failed})`);
+      const lost = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      const brokenJson = JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8'));
+      assert(lost.length === 1 && lost[0].deferred === 'drain-failed' && brokenJson.framesLost === 1 && brokenJson.truncatedTailBytes === 20,
+        'the unwritten frame and the partial frame at stop are both recorded');
+
+      // A stream that ends inside a frame fails the stop, because that frame is missing; the frames before it are kept.
+      const cutDrive = drive();
+      const cutErrors = [];
+      const cut = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: cutDrive.writer, onError: (error) => cutErrors.push(error) });
+      cut.write(Buffer.concat([sized[0], sized[1].subarray(0, 20)]));
+      let cutOff = '';
+      try { await cut.finish(); } catch (error) { cutOff = error.message; }
+      const cutPackets = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      const cutJson = JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8'));
+      assert(cutOff === 'ffmpeg output ended 20 byte(s) into frame 2, so that frame is missing' && cutErrors.length === 0,
+        `a stream that ends inside a frame fails the stop (got ${cutOff})`);
+      assert(cutPackets.length === 1 && cutPackets[0].written && cutDrive.files.get('frame-00001.png')?.data.equals(sized[0])
+        && cutJson.framesWritten === 1 && cutJson.truncatedTailBytes === 20, 'the frame before the cut is written and the cut bytes are counted');
+      // A stream refused inside a frame names that cause only.
+      const refused = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: drive().writer });
+      refused.write(sized[1].subarray(0, 33));
+      refused.write(Buffer.from([0xff, 0xff, 0xff, 0xff, 0x49, 0x44, 0x41, 0x54]));
+      let refusedMessage = '';
+      try { await refused.finish(); } catch (error) { refusedMessage = error.message; }
+      assert(/^The capture stopped taking frames after 0 frame\(s\): ffmpeg output is not a PNG stream \(chunk length 4294967295 at byte 33\)$/.test(refusedMessage)
+        && JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8')).truncatedTailBytes === 33,
+        `a stream refused inside a frame is not also reported as cut off (got ${refusedMessage})`);
+
+      const garbage = [];
+      const confused = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: drive().writer, onError: (error) => garbage.push(error) });
+      confused.write(Buffer.from('[mprr] run\n'));
+      confused.write(sized[0]);
+      let garbled = '';
+      try { await confused.finish(); } catch (error) { garbled = error.message; }
+      assert(garbage.length === 1 && /not a PNG stream/.test(garbled), 'a non-PNG stream stops the ring and fails the stop');
+
+      // A malformed suffix stops the intake only: the frames before it are kept whatever the read boundaries,
+      // and frames already in RAM still reach the drive.
+      for (const [label, split] of [['one read', false], ['separate reads', true]]) {
+        const slow = drive();
+        const suffixErrors = [];
+        const tail = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: slow.writer, onError: (error) => suffixErrors.push(error) });
+        slow.hold();
+        const bytes = [sized[0], sized[1], Buffer.from('[mprr] run\n')];
+        if (split) for (const read of bytes) tail.write(read);
+        else tail.write(Buffer.concat(bytes));
+        tail.write(sized[2]);
+        await slow.release();
+        let stopped = '';
+        try { await tail.finish(); } catch (error) { stopped = error.message; }
+        const kept = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+        assert(/^The capture stopped taking frames after 2 frame\(s\): ffmpeg output is not a PNG stream \(bad signature/.test(stopped) && suffixErrors.length === 1,
+          `${label}: a malformed suffix fails the stop after the frames before it (got ${stopped})`);
+        assert(kept.length === 2 && kept.every((p) => p.written) && slow.files.get('frame-00001.png')?.data.equals(sized[0]) && slow.files.get('frame-00002.png')?.data.equals(sized[1]),
+          `${label}: the frames before the malformed bytes are written and recorded (got ${JSON.stringify(kept)})`);
+      }
+
+      // frames.jsonl grows while the capture runs, so RAM holds only the packets behind a frame still being written.
+      const live = drive();
+      rmSync(join(ringDir, 'frames.jsonl'), { force: true });
+      const streaming = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: live.writer });
+      for (const frame of sized.slice(0, 2)) streaming.write(frame);
+      let onDisk = [];
+      for (let tries = 0; tries < 400 && onDisk.length < 2; tries += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        onDisk = existsSync(join(ringDir, 'frames.jsonl')) ? readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').filter(Boolean) : [];
+      }
+      assert(onDisk.length === 2 && streaming.stats().packetsWaiting === 0, `written frames reach frames.jsonl before stop (got ${onDisk.length} line(s), ${streaming.stats().packetsWaiting} waiting)`);
+      await streaming.finish();
+
+      // A drive that stops keeping up cannot grow RAM: at the metadata budget the ring stops taking frames.
+      const stalled = drive();
+      const budgetErrors = [];
+      const bounded = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: stalled.writer, metadataBudget: 3, onError: (error) => budgetErrors.push(error) });
+      stalled.hold();
+      for (const frame of sized.slice(0, 5)) bounded.write(frame);
+      const full = bounded.stats();
+      assert(full.framesReceived === 3 && full.packetsWaiting === 3 && budgetErrors.length === 1 && /3 short packets are waiting in RAM for frames\.jsonl \(budget 3\)/.test(budgetErrors[0].message),
+        `the third waiting packet stops the intake (got ${JSON.stringify(full)}, ${budgetErrors[0]?.message})`);
+      await stalled.release();
+      let exhausted = '';
+      try { await bounded.finish(); } catch (error) { exhausted = error.message; }
+      const budgeted = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert(/^The capture stopped taking frames after 3 frame\(s\): 3 short packets are waiting/.test(exhausted) && budgeted.map((p) => p.frameIndex).join() === '1,2,3',
+        `a used-up budget fails the stop and keeps the packets it held (got ${exhausted})`);
+      // The packets in a frames.jsonl append that has not completed still count against the budget.
+      const appending = drive();
+      let releaseAppend;
+      const appendGate = new Promise((resolve) => { releaseAppend = resolve; });
+      let appends = 0;
+      const slowLog = new ringMod.CaptureRing(ringDir, 4096, {
+        clock: clock(), writer: appending.writer, metadataBudget: 3, onError: () => {},
+        openLog: async () => ({ async appendFile() { appends += 1; if (appends === 1) await appendGate; }, async close() {} }),
+      });
+      const settled = async (count) => { for (let tries = 0; tries < 400 && slowLog.stats().framesWritten < Math.min(count, slowLog.stats().framesReceived); tries += 1) await new Promise((resolve) => setTimeout(resolve, 5)); };
+      for (const [n, frame] of sized.slice(0, 5).entries()) {
+        slowLog.write(frame);
+        await settled(n + 1);
+      }
+      const inFlight = slowLog.stats();
+      assert(inFlight.framesReceived === 3 && inFlight.packetsWaiting === 3, `a stalled append keeps its packets counted (got ${JSON.stringify(inFlight)})`);
+      releaseAppend();
+      try { await slowLog.finish(); } catch { /* the used-up budget fails the stop */ }
+
+      assert(ringMod.captureMetadataBudget(16 * MiB) === 16384 && ringMod.captureMetadataBudget(8192 * MiB) === 2 * MiB,
+        'the default budget is one packet per 4 KiB of ring, and at least 16384');
+
+      // Stop finishes the ring only after the recorder has closed: ask, then kill, then SIGKILL, then fail.
+      const recorderThat = (closesOn) => {
+        let close;
+        const closed = new Promise((resolve) => { close = resolve; });
+        const kills = [];
+        if (closesOn === 'ask') close();
+        return { closed, kills, kill(signal) { kills.push(signal ?? 'TERM'); if ((closesOn === 'kill' && kills.length === 1) || (closesOn === 'SIGKILL' && signal === 'SIGKILL')) close(); return true; } };
+      };
+      for (const [closesOn, expected, kills] of [['ask', 'quit', ''], ['kill', 'killed', 'TERM'], ['SIGKILL', 'killed', 'TERM,SIGKILL']]) {
+        const recorder = recorderThat(closesOn);
+        const outcome = await ringMod.stopRecorder(recorder, recorder.closed, 5);
+        assert(outcome === expected && recorder.kills.join() === kills, `a recorder that closes on ${closesOn} is ${expected} (got ${outcome}, kills ${recorder.kills.join()})`);
+      }
+      const stuck = recorderThat('never');
+      let neverClosed = '';
+      try { await ringMod.stopRecorder(stuck, stuck.closed, 5); } catch (error) { neverClosed = error.message; }
+      assert(/did not close within 0\.015 s of Stop, even when killed/.test(neverClosed) && stuck.kills.join() === 'TERM,SIGKILL',
+        `a recorder that never closes fails the stop (got ${neverClosed})`);
+      assert(ringMod.recorderExitFailure('ffmpeg', { code: 0, signal: null }, 'quit') === undefined
+        && ringMod.recorderExitFailure('the GNOME Shell recorder', { code: 1, signal: null }, 'quit', false) === undefined
+        && /^ffmpeg ended with signal SIGSEGV instead of quitting when Stop asked, so the recording is incomplete$/.test(ringMod.recorderExitFailure('ffmpeg', { code: null, signal: 'SIGSEGV', stderrTail: ' \n' }, 'quit')?.message ?? ''),
+        'only a recorder that quits with exit code 0 when asked ended as asked; the GNOME recorder\'s exit code is not checked');
+      for (const [name, checkExit] of [['ffmpeg', true], ['the GNOME Shell recorder', false]]) {
+        const killedFailure = ringMod.recorderExitFailure(name, { code: null, signal: 'SIGTERM' }, 'killed', checkExit)?.message ?? '';
+        assert(killedFailure === `${name} did not quit within 4 s of Stop and was killed, so the frames it had not sent yet are missing`,
+          `a recorder that Stop had to kill fails the stop once, as a kill (got ${killedFailure})`);
+      }
+
+      const frameFile = join(ringDir, 'frame-00001.png');
+      await ringMod.nodeFrameFileWriter.write(frameFile, sized[0], 1_700_000_123_456.5);
+      assert(readFileSync(frameFile).equals(sized[0]) && !existsSync(`${frameFile}.tmp`), 'the drive writer leaves the whole frame and no temporary file');
+      assert(Math.abs(statSync(frameFile).mtimeMs - 1_700_000_123_456.5) < 1, `the frame file's mtime is its arrival time (got ${statSync(frameFile).mtimeMs})`);
+    } finally {
+      rmSync(ringDir, { recursive: true, force: true });
+    }
+
+    for (const bad of [15, 8193, 256.5, '256', null]) {
+      let message = '';
+      try { ringMod.captureRingBytes(bad); } catch (error) { message = error.message; }
+      assert(/captureRingMiB must be a whole number of MiB from 16 through 8192/.test(message), `captureRingMiB ${String(bad)} is refused`);
+    }
+    assert(ringMod.captureRingBytes(256) === 256 * MiB, 'captureRingMiB is read in MiB');
+    ringMod.admitCaptureRing(256 * MiB, 512 * MiB);
+    let tight = '';
+    try { ringMod.admitCaptureRing(256 * MiB, 511 * MiB); } catch (error) { tight = error.message; }
+    assert(/needs 256 MiB of RAM plus the same again as headroom, but only 511 MiB is free/.test(tight), `a ring that would leave less than its own size free is refused (got ${tight})`);
+    assert(JSON.stringify(platformMod.ffmpegPipeCaptureArgsForPlatform('win32', {}, undefined, 60))
+      === JSON.stringify(['-y', '-f', 'gdigrab', '-framerate', '1/60', '-i', 'desktop', '-f', 'image2pipe', '-c:v', 'png', 'pipe:1']),
+      'the capture argv streams PNG frames to stdout instead of naming files');
+
+    const root = mkdtempSync(join(tmpdir(), 'lba-ring-root-'));
+    const os = require('node:os');
+    const realFreemem = os.freemem;
+    const restorePlatform = setPlatform('win32');
+    try {
+      const desktopCommand = registered.find((command) => command.id === 'labviewBenchmarkActor.captureDesktop');
+      configStore.ffmpegPath = process.execPath;
+      configStore.desktopCaptureIntervalSeconds = 60;
+      configStore.captureStorageRoot = root;
+      for (const [setting, freeBytes, pattern] of [
+        [8, 64 * 1024 * MiB, /^Capture Desktop failed: labviewBenchmarkActor\.captureRingMiB must be a whole number/],
+        [256, 300 * MiB, /^Capture Desktop failed: The capture ring needs 256 MiB of RAM plus the same again as headroom, but only 300 MiB is free/],
+      ]) {
+        configStore.captureRingMiB = setting;
+        os.freemem = () => freeBytes;
+        const errorsBefore = errorMessages.length;
+        const spawnsBefore = spawnCalls.length;
+        await desktopCommand.handler();
+        assert(errorMessages.slice(errorsBefore).some((message) => pattern.test(message)), `captureRingMiB ${setting} with ${freeBytes / MiB} MiB free is refused (got ${JSON.stringify(errorMessages.slice(errorsBefore))})`);
+        assert(spawnCalls.length === spawnsBefore && !existsSync(join(root, 'captures')), 'a refused ring starts nothing and creates no run folder');
+      }
+      os.freemem = realFreemem;
+      configStore.captureRingMiB = 16;
+
+      const piped = [png(7, 16), png(8, 24)];
+      pipeChunks = reads(Buffer.concat(piped), 9);
+      const spawnsBefore = spawnCalls.length;
+      await desktopCommand.handler();
+      pipeChunks = [];
+      const recorder = spawnCalls.slice(spawnsBefore).find((call) => call.args?.includes('gdigrab'));
+      assert(recorder && recorder.args.slice(-7).join(' ') === '-i desktop -f image2pipe -c:v png pipe:1' && recorder.opts.stdio[1] === 'pipe',
+        'Capture Desktop reads PNG frames from ffmpeg stdout');
+      const runDir = join(root, 'captures', readdirSync(join(root, 'captures'))[0]);
+      writeFileSync(join(runDir, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      const streamed = (n) => existsSync(join(runDir, `frame-0000${n}.png`)) && readFileSync(join(runDir, `frame-0000${n}.png`)).equals(piped[n - 1]);
+      assert(streamed(1) && streamed(2), 'stopping waits for the ring to write every streamed frame to the drive');
+      const packets = readFileSync(join(runDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      const record = JSON.parse(readFileSync(join(runDir, 'capture.json'), 'utf8'));
+      const ringJson = JSON.parse(readFileSync(join(runDir, 'ring.json'), 'utf8'));
+      assert(record.frameCount === 2 && ringJson.ringBytes === 16 * MiB && ringJson.framesWritten === 2 && packets.length === 2, 'the capture assembles the frames the ring wrote');
+      assert(packets.every((packet) => Math.abs(statSync(join(runDir, packet.file)).mtimeMs - packet.epochMs) < 1), 'each streamed frame carries its arrival time as its mtime');
+
+      // An ffmpeg that fails after sending frames fails the stop with its exit code and stderr, after its frames are on the drive.
+      const runsBefore = readdirSync(join(root, 'captures'));
+      pipeChunks = reads(Buffer.concat(piped), 9);
+      pipeExit = { code: 1, stderr: [Buffer.from('[gdigrab @ 0x1] Failed to capture image (error 6)\n')] };
+      await desktopCommand.handler();
+      pipeChunks = [];
+      const failedDir = join(root, 'captures', readdirSync(join(root, 'captures')).find((name) => !runsBefore.includes(name)));
+      const errorsBeforeStop = errorMessages.length;
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      pipeExit = { code: 0, stderr: [] };
+      const stopErrors = errorMessages.slice(errorsBeforeStop);
+      assert(stopErrors.some((message) => /ffmpeg ended with exit code 1 instead of quitting when Stop asked, so the recording is incomplete \(ffmpeg said: \[gdigrab @ 0x1\] Failed to capture image \(error 6\)\)/.test(message)),
+        `a failed ffmpeg fails the stop with its exit code and stderr (got ${JSON.stringify(stopErrors)})`);
+      assert(readFileSync(join(failedDir, 'frame-00002.png')).equals(piped[1]) && JSON.parse(readFileSync(join(failedDir, 'ring.json'), 'utf8')).framesWritten === 2
+        && !existsSync(join(failedDir, 'capture.json')), 'the frames a failed ffmpeg sent reach the drive, and no capture is assembled from them');
+
+      // An ffmpeg that ignores the ask is killed after 4 s, and that fails the stop too, because the frames it had not
+      // sent yet are missing; the frames it did send still reach the drive.
+      const runsBeforeKill = readdirSync(join(root, 'captures'));
+      pipeChunks = reads(Buffer.concat(piped), 9);
+      pipeExit = { code: 0, stderr: [Buffer.from('[gdigrab @ 0x2] still grabbing\n')], ignoresQuit: true };
+      const spawnsBeforeKill = spawnCalls.length;
+      await desktopCommand.handler();
+      pipeChunks = [];
+      const killedRecorder = spawnCalls.slice(spawnsBeforeKill).find((call) => call.args?.includes('gdigrab'));
+      const killedDir = join(root, 'captures', readdirSync(join(root, 'captures')).find((name) => !runsBeforeKill.includes(name)));
+      const errorsBeforeKill = errorMessages.length;
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      pipeExit = { code: 0, stderr: [] };
+      const killErrors = errorMessages.slice(errorsBeforeKill);
+      assert(killedRecorder?.proc.killed === true
+        && killErrors.some((message) => /ffmpeg did not quit within 4 s of Stop and was killed, so the frames it had not sent yet are missing \(ffmpeg said: \[gdigrab @ 0x2\] still grabbing\)/.test(message)),
+        `an ffmpeg that Stop had to kill fails the stop (got ${JSON.stringify(killErrors)})`);
+      assert(readFileSync(join(killedDir, 'frame-00002.png')).equals(piped[1]) && JSON.parse(readFileSync(join(killedDir, 'ring.json'), 'utf8')).framesWritten === 2
+        && !existsSync(join(killedDir, 'capture.json')), 'the frames a killed ffmpeg sent reach the drive, and no capture is assembled from them');
+
+      // An ffmpeg that quits when asked but whose output ends inside a frame fails the stop too: that frame is missing.
+      const runsBeforeCut = readdirSync(join(root, 'captures'));
+      pipeChunks = reads(Buffer.concat([piped[0], piped[1].subarray(0, 20)]), 9);
+      await desktopCommand.handler();
+      pipeChunks = [];
+      const cutDir = join(root, 'captures', readdirSync(join(root, 'captures')).find((name) => !runsBeforeCut.includes(name)));
+      const errorsBeforeCut = errorMessages.length;
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      const cutStopErrors = errorMessages.slice(errorsBeforeCut);
+      const cutRing = JSON.parse(readFileSync(join(cutDir, 'ring.json'), 'utf8'));
+      assert(cutStopErrors.some((message) => /ffmpeg output ended 20 byte\(s\) into frame 2, so that frame is missing/.test(message)),
+        `an ffmpeg output that ends inside a frame fails the stop (got ${JSON.stringify(cutStopErrors)})`);
+      assert(readFileSync(join(cutDir, 'frame-00001.png')).equals(piped[0]) && !existsSync(join(cutDir, 'frame-00002.png'))
+        && cutRing.framesWritten === 1 && cutRing.truncatedTailBytes === 20 && !existsSync(join(cutDir, 'capture.json')),
+        'the frame before the cut reaches the drive, and no capture is assembled from them');
+    } finally {
+      os.freemem = realFreemem;
+      pipeChunks = [];
+      pipeExit = { code: 0, stderr: [] };
+      delete configStore.captureStorageRoot;
+      delete configStore.ffmpegPath;
+      delete configStore.desktopCaptureIntervalSeconds;
+      configStore.captureRingMiB = 16;
+      restorePlatform();
+      rmSync(root, { recursive: true, force: true });
     }
   }
 

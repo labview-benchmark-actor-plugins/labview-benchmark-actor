@@ -8,6 +8,7 @@ import * as path from 'node:path';
 
 import { CAPTURE_SOURCES, CaptureMetadata, captureFpsOf, captureMetadataForPlatform, CaptureWorkload } from './capturePlatform';
 import { gpuCueMarkers, MarkerImageGrabFn } from './captureMarkers';
+import { CAPTURE_FRAMES_FILE } from './captureRing';
 import { attachGpuSeries, gpuCues, GpuCueOptions, readGpuSeries } from './gpuSamples';
 
 export interface CaptureBuilder {
@@ -60,6 +61,24 @@ export function frameFilesInSequence(names: readonly string[]): string[] {
     .map((frame) => frame.name);
 }
 
+/**
+ * The frame numbers whose short packet in the ring's frames.jsonl has no PNG (`file: null`: deferred for lack of ring
+ * space, or lost when the drive failed; LBA-REQ-109). A capture without frames.jsonl has none. Lines that are not a
+ * frame's short packet, or were cut off by a crash, are skipped.
+ */
+export function framesWithoutPayload(dir: string): number[] {
+  const log = path.join(dir, CAPTURE_FRAMES_FILE);
+  if (!existsSync(log)) return [];
+  const numbers: number[] = [];
+  for (const line of readFileSync(log, 'utf8').split('\n')) {
+    let packet: unknown;
+    try { packet = JSON.parse(line); } catch { continue; }
+    const p = packet as { frameIndex?: unknown; file?: unknown } | null;
+    if (p && Number.isSafeInteger(p.frameIndex) && (p.frameIndex as number) >= 1 && p.file === null) numbers.push(p.frameIndex as number);
+  }
+  return numbers;
+}
+
 /** Optional #134 assembly extras: the shared marker grab (for automatic GPU agent cues) + the cue thresholds. */
 export interface AssembleCaptureExtras {
   grab?: MarkerImageGrabFn;
@@ -79,7 +98,7 @@ export function assembleCaptureFromDir(dir: string, builder: CaptureBuilder, ext
   // PowerShell sampler's UnixTimeMilliseconds share the one Windows clock, so they compare directly.
   const frames = frameFiles.map((image, i) => {
     const st = statSync(path.join(dir, image));
-    return { index: i, imageFile: image, imageBytes: st.size, ms: st.mtimeMs };
+    return { index: i, imageFile: image, imageBytes: st.size, ms: st.mtimeMs, frameNumber: Number(FRAME_FILE.exec(image)![1]) };
   });
   const firstFrameMs = frames[0].ms;
   const resourceSamples = readResourceSamples(dir);
@@ -93,12 +112,16 @@ export function assembleCaptureFromDir(dir: string, builder: CaptureBuilder, ext
       meta = parsed as CaptureMetadata;
     }
   }
+  // A frame the ring deferred or lost has a short packet but no PNG: frames[] keeps only the frames with an image (its
+  // index stays their position, which markers and clips rely on), and the dual-packet receipt counts the missing ones.
+  const withoutPayload = framesWithoutPayload(dir);
   const record = builder.buildLaunchCapture({
     frames,
     resourceSamples,
     startMs: firstFrameMs,
     fps: captureFpsOf(meta),
     meta,
+    ...(withoutPayload.length > 0 ? { framesWithoutPayload: withoutPayload } : {}),
   });
   // #134: the GPU series (additive; a capture without gpu.json is assembled exactly as before) and the automatic
   // GPU agent cues (memory rise = model load, utilization rise = compute) on the shared marker grab.

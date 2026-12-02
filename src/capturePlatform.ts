@@ -99,6 +99,17 @@ export function ffmpegCaptureArgsForPlatform(
   return ffmpegFrameCaptureArgs(platform, framePattern, frameRate, env, x11VideoSize);
 }
 
+/** LBA-REQ-109: the same capture, streaming PNG frames to stdout so the extension's RAM ring writes the files. */
+export function ffmpegPipeCaptureArgsForPlatform(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv = process.env,
+  x11VideoSize?: string,
+  frameIntervalSeconds?: number,
+): string[] {
+  const args = ffmpegCaptureArgsForPlatform(platform, 'pipe:1', env, x11VideoSize, frameIntervalSeconds);
+  return [...args.slice(0, -1), '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'];
+}
+
 /** The desktop frame-sequence capture argv (gdigrab on Windows, x11grab on Xorg) at an ffmpeg `-framerate` value. */
 export function ffmpegFrameCaptureArgs(
   platform: NodeJS.Platform,

@@ -277,6 +277,13 @@
           "minimum": 0,
           "markdownDescription": "Free space (GiB) the capture storage (`#labviewBenchmarkActor.captureStorageRoot#`, or the extension's global storage) must have before a capture starts. `0` turns the free-space check off; the folder must still exist and be writable."
         },
+        "labviewBenchmarkActor.captureRingMiB": {
+          "type": "integer",
+          "default": 256,
+          "minimum": 16,
+          "maximum": 8192,
+          "markdownDescription": "RAM (MiB) that holds captured frames before they are written to the capture storage. ffmpeg streams each PNG frame into this ring and the extension writes it to `frame-NNNNN.png`, so a slow or briefly stalled drive uses ring space instead of losing frames. A capture refuses to start unless free RAM is at least twice this size. When the ring is full, a new frame is deferred: its time is kept in `frames.jsonl` but its PNG is not written; `ring.json` reports the counts and the drive's write speed."
+        },
         "labviewBenchmarkActor.gpuCueThresholdPct": {
           "type": "integer",
           "default": 10,

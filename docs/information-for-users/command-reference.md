@@ -50,6 +50,40 @@ and refuses with the path and the numbers when:
 
 The Output channel logs the folder and its free space when a capture starts.
 
+Frames go through RAM before they reach that folder. ffmpeg streams each PNG frame into a ring of
+`labviewBenchmarkActor.captureRingMiB` (default 256 MiB, 16 to 8192), and the extension writes frames from the
+ring to `frame-<n>.png` while later ones keep arriving, so a drive that pauses uses ring space instead of
+stopping the capture. Each frame file's modified time is the moment the frame arrived. The capture refuses to
+start when less than twice the ring is free in RAM; lower the setting or close other programs.
+
+Two files in the run folder describe the ring:
+
+- `frames.jsonl`: one line per frame with its number, file, arrival time (`epochMs`, and `timingTicks64` in
+  100 ns ticks) and size. A frame that arrived while the ring was full has `"file": null` and
+  `"deferred": "ring-full"`: its time is kept, its picture is not, and there is no `frame-<n>.png` for its number.
+  The capture and its clips skip that number: the frame before it stays on screen until the next frame arrived.
+  `capture.json` then reports the capture as not authoritative (`dualPacket.outcome` is
+  `degraded-long-deferred`) and lists that frame as a `missing-long-payload`.
+  The file grows while the capture runs: a frame's line is added as soon as the frame is on the drive (or
+  deferred), in frame order.
+- `ring.json`: the ring size, its peak use, frames received, written, deferred and lost, the drive's write
+  rate (`drainMBps`) and the slowest frame write. If `framesDeferred` is above 0, raise `captureRingMiB` or
+  use a faster drive.
+
+If the drive stops accepting frames, a message says so while the capture runs, and stopping reports how
+many frames reached the drive and how many were left in RAM. If the drive falls so far behind that the lines
+waiting for `frames.jsonl` reach their limit (one per 4 KiB of ring, at least 16384, about 23 minutes at
+12 fps), or ffmpeg sends something that is not a PNG frame, the capture stops taking frames, the frames
+already in RAM are still written, and stopping reports how many frames were taken.
+
+**Stop Capture** asks ffmpeg to quit and waits for it to close, so the last frames it sent are kept. If it
+has not closed after 4 s it is killed, and stopping fails after saving the frames already received, because
+the frames ffmpeg had not sent yet are missing; if it still has not closed after 12 s, stopping fails the
+same way. If ffmpeg ends with an error (a nonzero exit code or a crash) instead of quitting when asked,
+stopping also fails after saving its frames, and shows its exit code and the last lines it printed. If its
+output ends partway through a frame, stopping fails after saving the frames before it and names the frame
+that was cut off.
+
 ## Handoff Beacon (agent&#8596;human)
 
 > When the agent asks you to perform a manual step in the reviewer VM (run a VI,

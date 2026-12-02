@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { execFile, spawn, spawnSync, ChildProcess } from 'node:child_process';
 import { readFileSync, mkdirSync, readdirSync, statSync, writeFileSync, existsSync, watch, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { freemem } from 'node:os';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import * as path from 'node:path';
@@ -13,6 +14,7 @@ import { appendCaptureMarker, MarkerImageGrabFn, resolveCaptureDir } from './cap
 import { GpuSampler, nvidiaSmiRunner, startGpuSampler } from './gpuSamples';
 import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
 import { CaptureStorage, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
+import { admitCaptureRing, CaptureRing, captureRingBytes, DEFAULT_CAPTURE_RING_MIB, type RecorderExit, recorderExitFailure, stopRecorder } from './captureRing';
 import { ffmpegRunnable, resolveFfmpegCommand } from './captureHost';
 import { registerHumanTasks } from './humanTasks';
 import { resolveLbabusExecutable } from './lbabusPath';
@@ -21,7 +23,7 @@ import {
   captureMetadataForPlatform,
   CaptureWorkload,
   desktopCaptureInterval,
-  ffmpegCaptureArgsForPlatform,
+  ffmpegPipeCaptureArgsForPlatform,
   gnomeScreencastScript,
   labviewCandidatesForPlatform,
   parseX11DisplaySize,
@@ -983,10 +985,14 @@ interface ActiveCapture {
   plane: ActiveCapturePlane;
   dir: string;
   recorder: ChildProcess;
+  /** Settles on the recorder's 'close' event (its stdout fully read), listened to from spawn, with how it ended. */
+  recorderClosed: Promise<RecorderExit>;
   recorderKind: 'frame-sequence' | 'gnome-video';
   ffmpegCommand: string;
   framePattern: string;
   videoFile?: string;
+  /** LBA-REQ-109: the RAM ring that receives ffmpeg's PNG stream (frame-sequence recorders only). */
+  ring?: CaptureRing;
   sampler: ChildProcess;
   gpuSampler: GpuSampler;
   status: vscode.StatusBarItem;
@@ -1010,12 +1016,14 @@ function writeCaptureSessionState(cap: ActiveCapture, state: ActiveCaptureState,
   }
 }
 
-async function startGnomeScreencast(videoTemplate: string, output: vscode.OutputChannel): Promise<{ recorder: ChildProcess; videoFile: string }> {
+async function startGnomeScreencast(videoTemplate: string, output: vscode.OutputChannel): Promise<{ recorder: ChildProcess; videoFile: string; closed: Promise<RecorderExit> }> {
   const recorder = spawn('gjs', ['-c', gnomeScreencastScript(), videoTemplate], {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   recorder.stderr?.on('data', (data: Buffer) => output.append(data.toString()));
+  let markClosed: (exit: RecorderExit) => void = () => undefined;
+  const closed = new Promise<RecorderExit>((resolve) => { markClosed = resolve; });
   return new Promise((resolve, reject) => {
     let stdout = '';
     let settled = false;
@@ -1028,11 +1036,14 @@ async function startGnomeScreencast(videoTemplate: string, output: vscode.Output
         recorder.kill();
         reject(error);
       } else {
-        resolve({ recorder, videoFile: String(videoFile) });
+        resolve({ recorder, videoFile: String(videoFile), closed });
       }
     };
     recorder.on('error', (error) => finish(error));
-    recorder.on('close', (code) => finish(new Error(`GNOME Shell screencast exited before capture began (exit ${code})`)));
+    recorder.on('close', (code, signal) => {
+      markClosed({ code, signal });
+      finish(new Error(`GNOME Shell screencast exited before capture began (exit ${code})`));
+    });
     recorder.stdout?.on('data', (data: Buffer) => {
       stdout += data.toString();
       const match = /(?:^|\n)READY:([^\r\n]+)/.exec(stdout);
@@ -1242,8 +1253,22 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     }
     return;
   }
-  const capturesDir = preflightCapturesRoot(context, output, desktop ? 'Capture Desktop' : 'Capture LabVIEW Launch');
+  const label = desktop ? 'Capture Desktop' : 'Capture LabVIEW Launch';
+  const capturesDir = preflightCapturesRoot(context, output, label);
   if (!capturesDir) return;
+  const sessionType = String(process.env.XDG_SESSION_TYPE || '').trim().toLowerCase();
+  const waylandCapture = process.platform === 'linux' && sessionType === 'wayland';
+  // LBA-REQ-109: frames stream through a RAM ring first; refuse before launching anything if RAM cannot hold it.
+  let ringBytes = 0;
+  if (!waylandCapture) {
+    try {
+      ringBytes = captureRingBytes(captureCfg<unknown>('captureRingMiB', DEFAULT_CAPTURE_RING_MIB));
+      admitCaptureRing(ringBytes, freemem());
+    } catch (error) {
+      reportUiError(output, label, error);
+      return;
+    }
+  }
   const labview = desktop ? null : resolveLabview();
   if (!desktop && !labview) {
     void vscode.window.showErrorMessage(
@@ -1278,8 +1303,6 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     await promptInstallFfmpeg(output);
     return;
   }
-  const sessionType = String(process.env.XDG_SESSION_TYPE || '').trim().toLowerCase();
-  const waylandCapture = process.platform === 'linux' && sessionType === 'wayland';
   let x11VideoSize: string | undefined;
   if (process.platform === 'linux' && !waylandCapture) {
     let x11Display: string;
@@ -1317,7 +1340,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
   let ffmpegArgs: string[] = [];
   if (!waylandCapture) {
     try {
-      ffmpegArgs = ffmpegCaptureArgsForPlatform(process.platform, framePattern, process.env, x11VideoSize, frameIntervalSeconds);
+      ffmpegArgs = ffmpegPipeCaptureArgsForPlatform(process.platform, process.env, x11VideoSize, frameIntervalSeconds);
     } catch (error) {
       reportUiError(output, 'Capture LabVIEW Launch (ffmpeg arguments)', error);
       return;
@@ -1337,17 +1360,38 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
 
   // 1) Capture the operator-visible desktop: direct ffmpeg on Windows/Xorg, GNOME Shell recorder on Wayland.
   let recorder: ChildProcess;
+  let recorderClosed: Promise<RecorderExit>;
   let recorderKind: ActiveCapture['recorderKind'] = 'frame-sequence';
   let videoFile: string | undefined;
+  let ring: CaptureRing | undefined;
   try {
     if (waylandCapture) {
       const started = await startGnomeScreencast(path.join(dir, 'visible-desktop'), output);
       recorder = started.recorder;
+      recorderClosed = started.closed;
       recorderKind = 'gnome-video';
       videoFile = started.videoFile;
       output.appendLine(`Wayland session detected; recording the operator-visible desktop through GNOME Shell -> ${videoFile}`);
     } else {
-      recorder = spawn(ffmpeg, ffmpegArgs, { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
+      const frameRing = new CaptureRing(dir, ringBytes, {
+        onError: (error) => {
+          output.appendLine(`capture ring: ${error.message}`);
+          void vscode.window.showErrorMessage(`Capture frames are not reaching ${dir}: ${error.message}. Stop the capture and check the drive.`);
+        },
+      });
+      ring = frameRing;
+      const ffmpegProcess = spawn(ffmpeg, ffmpegArgs, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      recorder = ffmpegProcess;
+      ffmpegProcess.stdout?.on('data', (chunk: Buffer) => frameRing.write(chunk));
+      // Read stderr so ffmpeg never blocks on a full pipe; keep the end for an unexpected exit.
+      let stderrTail = '';
+      ffmpegProcess.stderr?.on('data', (data: Buffer) => { stderrTail = (stderrTail + data.toString()).slice(-4000); });
+      recorderClosed = new Promise<RecorderExit>((resolve) => {
+        ffmpegProcess.on('close', (code, signal) => {
+          if (code !== 0 && activeCapture?.recorder === ffmpegProcess) output.appendLine(`ffmpeg exited (code ${code}) during the capture:\n${stderrTail}`);
+          resolve({ code, signal, stderrTail });
+        });
+      });
     }
   } catch (err) {
     reportUiError(output, 'Capture LabVIEW Launch (screen recorder)', err);
@@ -1392,10 +1436,12 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     plane: process.platform === 'win32' ? 'WIN' : 'LINUX',
     dir,
     recorder,
+    recorderClosed,
     recorderKind,
     ffmpegCommand: ffmpeg,
     framePattern,
     videoFile,
+    ring,
     sampler,
     gpuSampler,
     status,
@@ -1403,7 +1449,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
   };
   activeCapture = captureOwner;
   writeCaptureSessionState(captureOwner, 'capturing', undefined, output);
-  output.appendLine(`capture started: ${dir} (${captureOwner.source} 12fps + CPU/RAM/disk; LabVIEW launching)`);
+  output.appendLine(`capture started: ${dir} (${captureOwner.source} 12fps + CPU/RAM/disk; LabVIEW launching)${ring ? ` through a ${ringBytes / 1024 ** 2} MiB RAM ring` : ''}`);
   void vscode.window
     .showInformationMessage(
       desktop ? `Recording the desktop every ${frameIntervalSeconds} seconds.` : 'Capturing the visible LabVIEW launch at 12 fps. Interact with LabVIEW to create benchmark variations, then click "Stop LabVIEW Capture" in the status bar.',
@@ -1430,33 +1476,25 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
   }
   const gpuHeader = await cap.gpuSampler.stop();
   output.appendLine(`GPU series: ${JSON.stringify({ available: gpuHeader.available, reason: gpuHeader.reason, gpus: gpuHeader.gpus, sampleCount: gpuHeader.sampleCount })}`);
-  // Finalize the active recorder before assembling its frames.
+  // Finalize the active recorder before assembling its frames: the ring is finished only after the recorder has
+  // closed, so every frame it wrote to its stdout is in the ring (LBA-REQ-109).
   try {
     if (cap.recorderKind === 'gnome-video') cap.recorder.kill('SIGINT');
     else cap.recorder.stdin?.write('q\n');
   } catch {
-    /* fall through to kill */
+    /* stopRecorder kills it */
   }
-  await new Promise<void>((resolve) => {
-    let done = false;
-    const finish = (): void => {
-      if (!done) {
-        done = true;
-        resolve();
-      }
-    };
-    cap.recorder.on('close', finish);
-    setTimeout(() => {
-      try {
-        cap.recorder.kill();
-      } catch {
-        /* ignore */
-      }
-      finish();
-    }, 4000);
-  });
+  let recorderStopFailure: unknown;
+  try {
+    const outcome = await stopRecorder(cap.recorder, cap.recorderClosed);
+    const ffmpegRecorder = cap.recorderKind === 'frame-sequence';
+    recorderStopFailure = recorderExitFailure(ffmpegRecorder ? 'ffmpeg' : 'the GNOME Shell recorder', await cap.recorderClosed, outcome, ffmpegRecorder);
+  } catch (error) {
+    recorderStopFailure = error;
+  }
   if (cap.recorderKind === 'gnome-video') {
     try {
+      if (recorderStopFailure !== undefined) throw recorderStopFailure;
       if (!cap.videoFile || !existsSync(cap.videoFile)) throw new Error('GNOME Shell did not produce a visible-desktop recording');
       await execFileAsync(cap.ffmpegCommand, ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', cap.videoFile, '-vf', 'fps=12', cap.framePattern], {
         timeout: 120000,
@@ -1479,6 +1517,24 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
 
   const stoppedAt = new Date().toISOString();
   try {
+    let ringFailure: unknown;
+    if (cap.ring) {
+      try {
+        const ring = await cap.ring.finish();
+        const mib = (bytes: number): string => (bytes / 1024 ** 2).toFixed(1);
+        output.appendLine(
+          `capture ring: ${ring.framesWritten} of ${ring.framesReceived} frame(s) written, ${ring.framesDeferred} deferred (ring full); `
+          + `peak ${mib(ring.peakUsedBytes)} of ${mib(ring.ringBytes)} MiB; drain ${ring.drainMBps ?? 0} MB/s, slowest frame ${ring.maxFrameWriteMs} ms`,
+        );
+      } catch (error) {
+        ringFailure = error;
+      }
+    }
+    // The frames that did arrive are on the drive; a recorder that failed or never closed still fails the stop,
+    // and names its own cause beside a ring failure it may have caused.
+    const failures = [recorderStopFailure, ringFailure].filter((failure) => failure !== undefined);
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new Error(failures.map((failure) => (failure instanceof Error ? failure.message : String(failure))).join('; '));
     const record = await assembleCapture(context, cap.dir);
     // Handoff beacon FIRST: the rich stop status (which resolves the agent's await poll) also tells us the
     // peak-write frame, so the correlator opens THERE -- the human + agent land on the evidence, not frame 0.
