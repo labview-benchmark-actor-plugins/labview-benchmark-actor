@@ -114,24 +114,40 @@ const SCRIPT = `
   // dedicated memory MiB (with the card's total in the label and the percentage beside the value), power W and the
   // card's temperature in degrees C as the NVIDIA driver reports it. "[N/A]" readings stay gaps (null), never zero.
   // A sampled field this GPU never reported says "not reported by this GPU"; a capture whose nvidia-smi rejected
-  // temperature.gpu says it was not sampled; an old capture (no temperature field at all) charts as before.
+  // temperature.gpu says it was not sampled; an old capture (no temperature field at all) charts as before. When the
+  // model carries gpuSeries (what each GPU reported over ALL its samples), it decides "not reported" and the total,
+  // so a reading taken between frames counts and a reading missing at the selected frame shows "--".
   var gpuIndices = [];
   var gpuSampled = {};
   frames.forEach(function (f) { if (f && Array.isArray(f.gpus)) { f.gpus.forEach(function (g) { if (g && typeof g.index === 'number') { if (gpuIndices.indexOf(g.index) < 0) { gpuIndices.push(g.index); } Object.keys(g).forEach(function (k) { gpuSampled[k] = 1; }); } }); } });
   var rejected = (model && model.gpuQueryFallback && Array.isArray(model.gpuQueryFallback.fields)) ? model.gpuQueryFallback.fields : [];
+  var gpuSeries = (model && Array.isArray(model.gpuSeries)) ? model.gpuSeries : [];
+  function seriesOf(index) {
+    for (var i = 0; i < gpuSeries.length; i++) { if (gpuSeries[i] && gpuSeries[i].index === index && Array.isArray(gpuSeries[i].reported)) { return gpuSeries[i]; } }
+    return null;
+  }
   function gpuTotalMb(index) {
+    var series = seriesOf(index);
+    if (series) { return typeof series.memoryTotalMb === 'number' && series.memoryTotalMb > 0 ? series.memoryTotalMb : null; }
     var best = null;
     frames.forEach(function (f) { var t = valueOf(f, { gpu: index, field: 'memoryTotalMb' }); if (typeof t === 'number' && t > 0 && (best == null || t > best)) { best = t; } });
     return best;
   }
+  function gpuMetric(index, field, label, extra) {
+    var series = seriesOf(index);
+    var m = { gpu: index, field: field, label: label };
+    if (series) { m.neverReported = !!gpuSampled[field] && series.reported.indexOf(field) < 0; }
+    Object.keys(extra || {}).forEach(function (k) { m[k] = extra[k]; });
+    return m;
+  }
   gpuIndices.sort(function (a, b) { return a - b; }).forEach(function (index) {
     var total = gpuTotalMb(index);
     var memNote = total != null ? ' of ' + total : gpuSampled.memoryTotalMb ? ' (total not reported by this GPU)' : rejected.indexOf('memory.total') >= 0 ? ' (total not sampled)' : '';
-    metrics.push({ gpu: index, field: 'utilizationPct', label: 'GPU ' + index + ' util %' });
-    metrics.push({ gpu: index, field: 'memoryUsedMb', label: 'GPU ' + index + ' dedicated memory MiB' + memNote, totalMb: total });
-    metrics.push({ gpu: index, field: 'powerW', label: 'GPU ' + index + ' power W' });
+    metrics.push(gpuMetric(index, 'utilizationPct', 'GPU ' + index + ' util %'));
+    metrics.push(gpuMetric(index, 'memoryUsedMb', 'GPU ' + index + ' dedicated memory MiB' + memNote, { totalMb: total }));
+    metrics.push(gpuMetric(index, 'powerW', 'GPU ' + index + ' power W'));
     if (gpuSampled.temperatureC || rejected.indexOf('temperature.gpu') >= 0) {
-      metrics.push({ gpu: index, field: 'temperatureC', label: 'GPU ' + index + ' temperature \\u00b0C', notSampled: !gpuSampled.temperatureC });
+      metrics.push(gpuMetric(index, 'temperatureC', 'GPU ' + index + ' temperature \\u00b0C', { notSampled: !gpuSampled.temperatureC }));
     }
   });
   metrics.forEach(function (m, i) { m.color = PALETTE[i % PALETTE.length]; });
@@ -151,6 +167,7 @@ const SCRIPT = `
     var vals = frames.map(function (f) { var v = valueOf(f, m); return typeof v === 'number' ? v : null; });
     var present = vals.filter(function (v) { return v != null; });
     m.reported = present.length > 0;
+    if (m.gpu != null && m.neverReported == null) { m.neverReported = !m.reported && !!gpuSampled[m.field]; }
     m.min = present.length ? Math.min.apply(null, present) : 0;
     m.max = present.length ? Math.max.apply(null, present) : 1;
     var span = (m.max - m.min) || 1;
@@ -192,7 +209,7 @@ const SCRIPT = `
   function fmtVal(v) { return (typeof v === 'number') ? (Math.abs(v) >= 100 ? Math.round(v) : Math.round(v * 100) / 100) : v; }
   function valueText(f, m) {
     if (m.notSampled) { return 'not sampled (nvidia-smi rejected temperature.gpu)'; }
-    if (m.gpu != null && !m.reported && gpuSampled[m.field]) { return 'not reported by this GPU'; }
+    if (m.neverReported) { return 'not reported by this GPU'; }
     var v = valueOf(f, m);
     if (m.totalMb != null && typeof v === 'number') { return fmtVal(v) + ' (' + Math.round(v / m.totalMb * 1000) / 10 + '%)'; }
     return fmt(fmtVal(v));
@@ -327,7 +344,8 @@ const SCRIPT = `
  * @param {object} model { title, fps, frames:[{index,tMs,imageSrc, cpuPct?,ramMb?,diskPct?, counters?:{key:number}}],
  *   selectedIndex, counterKeys?:string[], markers?:[{id?,instantMs?,frameIndex?,kind?,label?,imageGrab?}], markerToleranceMs? }
  *   (frames may carry gpus:[{index,utilizationPct,memoryUsedMb,powerW,temperatureC?,memoryTotalMb?}] -> per-GPU
- *   indicators; gpuQueryFallback?:{fields,reason} names the fields nvidia-smi rejected)
+ *   indicators; gpuQueryFallback?:{fields,reason} names the fields nvidia-smi rejected; gpuSeries?:[{index,reported,
+ *   memoryTotalMb}] says what each GPU reported over all its samples, which decides "not reported" and the total)
  *   -- frames carrying a v2 `counters` object plot the performance-counter curves (counterKeys selects/orders which,
  *   else a curated default subset); legacy flat {cpuPct,ramMb,diskPct} frames still plot CPU/RAM/disk (back-compat).
  *   A CLICK (vs a scrub drag) drops a marker at that instant (nearest-frame image grabbed only within
@@ -348,6 +366,7 @@ export function buildFrameCorrelatorHtml(model, nonce, cspSource) {
     counterKeys: Array.isArray(model && model.counterKeys) ? model.counterKeys : [],
     diskNames: Array.isArray(model && model.diskNames) ? model.diskNames : [],
     ...(model && model.gpuQueryFallback && Array.isArray(model.gpuQueryFallback.fields) ? { gpuQueryFallback: model.gpuQueryFallback } : {}),
+    ...(model && Array.isArray(model.gpuSeries) ? { gpuSeries: model.gpuSeries } : {}),
   };
   const csp =
     "default-src 'none'; " +

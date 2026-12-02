@@ -149,7 +149,7 @@ progressively.
 | LBA-REQ-110 | The extension shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture. | The operator reviews captures as TDMS in Measurement Data Viewer (`wovalab.tdms-viewer`), and converting after the capture with wei05 `build` doubles the work and the wait (#3 slice 3). | With `labviewBenchmarkActor.captureTdms` on (default), a worker thread writes each stream's `images-00001.tdms` and `.tdms_index`, whose image segments and their index entries are byte for byte what wei05 `build` writes (LBA-REQ-111), and its `index.json` in the wei05 layout that `pull` reads; admission keeps 256 MiB of RAM for it; a busy worker skips frames instead of holding the ring; low space, an unsupported PNG or a dead worker stops TDMS with a warning and the capture goes on, and a dead worker's series are recovered from their journals; stop writes `tdms.json` and names the split to open in Measurement Data Viewer. | Test (T-110) |
 | LBA-REQ-111 | The extension shall separate the frames of every desktop and LabVIEW-launch capture into streams by PNG format and announce each stream with a short header before its first frame, in `frames.jsonl` and at the start of every TDMS split of that stream. | A capture can change resolution while it runs, and a viewer that depends on the resolution for display must know it before it reads an image (#3, operator steer). | Size, bit depth, colour type and interlace each start a new stream and a format seen before rejoins its stream; `frames.jsonl` holds each stream's header before its first packet and `ring.json` counts each stream; each stream has its own TDMS series in `tdms/stream-<n>-<W>x<H>/`, and every split starts with a metadata-only segment setting `Stream`, `Width`, `Height`, `PixelFormat` and `SourceFormat` on group `Images`, followed by image segments byte for byte as wei05 `build` writes them; the Output channel names each stream's split. | Test (T-111) |
 | LBA-REQ-112 | The extension shall take as many frames of a LabVIEW-launch capture as the host ingests, up to the maximum frame rate set in `labviewBenchmarkActor.captureMaxFps`, and write no copy of a frame to reach that rate. | A fixed 12 fps made ffmpeg pad a slow host's capture with copies of frames, which cost the ring, the drive and TDMS without adding information, and gave the operator no way to keep the capture from starving the workload it measures (#8, operator steer). | `captureMaxFps` is a number of at least 1 with no upper limit (default 12; fractions such as 12.5 and 1.3 allowed), and any other value is refused before a run folder or process exists; ffmpeg grabs at `-framerate <maximum>` and writes only the frames it grabbed (`-fps_mode passthrough` from ffmpeg 5.1, `-vsync passthrough` before or when the version is unknown), for Capture Desktop as well; GNOME Wayland records at the maximum rounded up, and Stop keeps at most one of its frames in each 1/maximum slot, with no copy and no resampling, each timed by its own timestamp in the recording; `capture-meta.json` and `capture.json` record the maximum, and the Output channel names it, the passthrough option and the rate achieved. | Test (T-112) |
-| LBA-REQ-113 | The extension shall record, in every GPU sample of a capture, each NVIDIA GPU's dedicated memory in use with the card's dedicated memory total and the card's temperature as the NVIDIA driver reports it, and say which of them a GPU or its driver did not give. | The operator reviews what a workload does to the GPU: how much of the card's own memory it fills and how hot the card runs, as the driver reports them; memory used without the total cannot show how full the card is, and the memory temperature is not what he asked for (#9, operator steer). | Each one-shot nvidia-smi sample asks for `temperature.gpu` and `memory.total` after `utilization.gpu`, `memory.used` and `power.draw` (never `temperature.memory`); `[N/A]` stays null, and at Stop each GPU in `gpu.json` lists in `neverReported` the sampled fields it never gave a number for; when nvidia-smi rejects the full query but answers the base one, every later sample asks the base query and `queryFallback` names `temperature.gpu`, `memory.total` and nvidia-smi's reason, which `capture.json` and the Output channel carry; the frame correlator shows each GPU's dedicated memory with the total in its label and the share beside the value, and the temperature in °C as its own curve, saying "not reported by this GPU" or "not sampled" instead of a number. | Test (T-113) |
+| LBA-REQ-113 | The extension shall record, in every GPU sample of a capture, each NVIDIA GPU's dedicated memory in use with the card's dedicated memory total and the card's temperature as the NVIDIA driver reports it, and say which of them a GPU or its driver did not give. | The operator reviews what a workload does to the GPU: how much of the card's own memory it fills and how hot the card runs, as the driver reports them; memory used without the total cannot show how full the card is, and the memory temperature is not what he asked for (#9, operator steer). | Each one-shot nvidia-smi sample asks for `temperature.gpu` and `memory.total` after `utilization.gpu`, `memory.used` and `power.draw` (never `temperature.memory`); `[N/A]` stays null, and at Stop each GPU in `gpu.json` lists in `neverReported` the sampled fields it never gave a number for; when nvidia-smi rejects a field of the full query (its `is not a valid field to query` line or exit code 2) but answers the base one, every later sample asks the base query and `queryFallback` names `temperature.gpu`, `memory.total` and nvidia-smi's reason, which `capture.json` and the Output channel carry, while any other failure is one failed sample and the next sample asks the full query again; the frame correlator shows each GPU's dedicated memory with the total in its label and the share beside the value, and the temperature in °C as its own curve, saying "not reported by this GPU" or "not sampled" instead of a number, judged from all of the GPU's samples, not only those nearest the frames. | Test (T-113) |
 
 ---
 
@@ -3800,12 +3800,15 @@ progressively.
     and records `temperatureC` and `memoryTotalMb` beside `utilizationPct`, `memoryUsedMb` and `powerW`.
     `temperature.memory` is never asked for. A row with more or fewer columns than were asked for fails the
     sample, and `[N/A]` stays null, never 0.
-  - Until a sample succeeds, each sample asks the full query first. When nvidia-smi rejects it but answers
-    the base query (`timestamp,utilization.gpu,memory.used,power.draw`), that sample and every later one use
-    the base query, the samples carry no `temperatureC` or `memoryTotalMb`, and `gpu.json` records
-    `queryFallback: { fields: ["temperature.gpu", "memory.total"], reason }` with nvidia-smi's reason. The
-    fallback is not a failed sample. When both queries fail, the sample counts once in `failedSamples` and
-    the next sample asks the full query again.
+  - Until a sample succeeds, each sample asks the full query first. When nvidia-smi rejects a field of it
+    (its `Field "<name>" is not a valid field to query.` line, or its exit code 2, "A supplied argument or
+    flag is invalid") and then answers the base query (`timestamp,utilization.gpu,memory.used,power.draw`),
+    that sample and every later one use the base query, the samples carry no `temperatureC` or
+    `memoryTotalMb`, and `gpu.json` records `queryFallback: { fields: ["temperature.gpu", "memory.total"],
+    reason }` with nvidia-smi's own words, or the meaning of exit code 2 when it printed none. The fallback
+    is not a failed sample. Any other failure of the full query (a timeout, a missing nvidia-smi, output
+    that does not parse), or a base query that fails too, counts once in `failedSamples`, and the next
+    sample asks the full query again.
   - At Stop, each GPU in `gpu.json` that never gave a number for one of the fields it was asked for lists
     those fields in `neverReported`. A field that was not asked for is not listed, and a GPU that reported
     every field, or an unavailable series, has no `neverReported`.
@@ -3813,14 +3816,16 @@ progressively.
     nearest sample's `temperatureC` and `memoryTotalMb`. The Output channel's `GPU series:` line includes
     `queryFallback`.
   - The frame correlator labels each GPU's memory curve `GPU <n> dedicated memory MiB of <total>`, with the
-    largest total above 0 that the GPU reported, and shows the share of the total beside the value
-    (`402 (4.9%)`). The temperature is its own curve, `GPU <n> temperature °C`. A sampled field that a GPU
-    never reported reads "not reported by this GPU" (for the total, in the label), and a capture whose
-    nvidia-smi rejected the fields reads "not sampled (nvidia-smi rejected temperature.gpu)" and
-    "(total not sampled)" and draws no temperature curve. A capture recorded before LBA-REQ-113 charts
-    utilization, memory and power as before. There is no memory-temperature indicator.
+    largest total above 0 that the GPU reported in any sample of the capture, and shows the share of the
+    total beside the value (`402 (4.9%)`). The temperature is its own curve, `GPU <n> temperature °C`. A
+    sampled field that a GPU reported in no sample reads "not reported by this GPU" (for the total, in the
+    label); a field it reported only between frames shows `--` at a frame without it. The correlator model
+    carries `gpuSeries`, what each GPU reported over all its samples; a model without it decides from the
+    frames. A capture whose nvidia-smi rejected the fields reads "not sampled (nvidia-smi rejected
+    temperature.gpu)" and "(total not sampled)" and draws no temperature curve. A capture recorded before
+    LBA-REQ-113 charts utilization, memory and power as before. There is no memory-temperature indicator.
 - Verification: `node test/correlated-capture.mjs` and `node test/extension-activation.mjs` (T-113); the
-  operator's laptop reading parses to its recorded values. Thirty-five mutants each fail a check: asking
+  operator's laptop reading parses to its recorded values. Fifty-seven mutants each fail a check: asking
   for no temperature or no total, asking for the memory temperature, asking the base query for the
   temperature, recording the temperature as the total, accepting extra columns, parsing with the base
   fields by default, writing `[N/A]` as 0, never falling back, not keeping the fallback or the full
@@ -3831,7 +3836,14 @@ progressively.
   from the label or the share from the value, a whole-percent share, saying nothing for an unreported
   field, an unreported or unsampled total or an unsampled temperature, ignoring which fields the GPUs
   reported or which fields nvidia-smi rejected, dropping the fallback from the page's model, and taking a
-  total of 0 or the first total.
+  total of 0 or the first total. After the Copilot review of PR #12, also: falling back on any failure or
+  on none, ignoring exit code 2 or taking any exit code as a rejection, not reading nvidia-smi's refusal
+  line, dropping nvidia-smi's output from the runner's error, giving only the generic exit-2 reason or the
+  `Command failed:` line, a per-GPU report that exists without samples, counts `[N/A]`, takes a total not
+  above 0 or the first total, mixes up the GPUs or leaves their index order, leaving `gpuSeries` out of
+  the correlator model or the page's model, and in the correlator ignoring the series, not using it for
+  "not reported" or for the total, no longer deciding from the frames without it, and taking a series
+  entry without a reported list or a series total not above 0.
 
 ## Traceability (requirement → architecture view / test)
 

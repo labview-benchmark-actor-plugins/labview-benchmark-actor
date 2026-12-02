@@ -184,15 +184,37 @@ export function parseNvidiaSmiQuery(
 
 export type NvidiaSmiRunner = (args: readonly string[]) => Promise<string>;
 
-/** Run nvidia-smi with an argument array (never a shell string). */
+/**
+ * Run nvidia-smi with an argument array (never a shell string). A failed run rejects with its `stdout` and `stderr`
+ * kept on the error, where nvidia-smi says why it refused a query ({@link nvidiaSmiFieldRejection}).
+ */
 export function nvidiaSmiRunner(command = 'nvidia-smi', timeoutMs = 5000): NvidiaSmiRunner {
   return (args) =>
     new Promise((resolve, reject) => {
-      execFile(command, [...args], { timeout: timeoutMs, windowsHide: true }, (error, stdout) => {
-        if (error) reject(error);
+      execFile(command, [...args], { timeout: timeoutMs, windowsHide: true }, (error, stdout, stderr) => {
+        if (error) reject(Object.assign(error, { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }));
         else resolve(String(stdout));
       });
     });
+}
+
+/** nvidia-smi's exit code for "A supplied argument or flag is invalid" (nvidia-smi(1), RETURN VALUE). */
+export const NVIDIA_SMI_INVALID_ARGUMENT_EXIT = 2;
+
+/**
+ * LBA-REQ-113: nvidia-smi's own words when it rejected a query field, or undefined for any other failure. A
+ * rejection is its `Field "<name>" is not a valid field to query.` line (on stdout, stderr or in the message), or
+ * its exit code 2 ("A supplied argument or flag is invalid"). The base query that follows uses the same flags, so
+ * it rules out a bad flag. A timeout, a missing nvidia-smi or output that does not parse is not a rejection.
+ */
+export function nvidiaSmiFieldRejection(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const { message, stdout, stderr, code } = error as { message?: unknown; stdout?: unknown; stderr?: unknown; code?: unknown };
+  const lines = [stderr, stdout, message].flatMap((text) => (typeof text === 'string' ? rows(text) : []));
+  const named = lines.find((line) => /is not a valid field to query/i.test(line));
+  if (named !== undefined) return named;
+  if (code !== NVIDIA_SMI_INVALID_ARGUMENT_EXIT) return undefined;
+  return lines.find((line) => !line.startsWith('Command failed:')) ?? `nvidia-smi exited with code ${code} (A supplied argument or flag is invalid)`;
 }
 
 function reasonOf(error: unknown): string {
@@ -243,8 +265,10 @@ export function startGpuSampler(options: GpuSamplerOptions): GpuSampler {
     if (!parsed.ok) throw new Error(parsed.reason);
     return parsed.value;
   };
-  // The full query first; when nvidia-smi rejects it but answers the base query, every later sample asks the base
-  // query and the header says which fields are missing and why. A failure of both is one failed sample.
+  // The full query first. Only nvidia-smi rejecting a field (nvidiaSmiFieldRejection) followed by a base query
+  // that answers moves every later sample to the base query, and the header then says which fields are missing and
+  // why. Any other failure (a timeout, output that does not parse), or a base query that fails too, is one failed
+  // sample, and the next sample asks the full query again.
   const sample = async (): Promise<GpuSample> => {
     if (fields) return query(fields);
     try {
@@ -252,11 +276,13 @@ export function startGpuSampler(options: GpuSamplerOptions): GpuSampler {
       fields = NVIDIA_SMI_QUERY_FIELDS;
       return value;
     } catch (error) {
+      const rejection = nvidiaSmiFieldRejection(error);
+      if (rejection === undefined) throw error;
       const value = await query(NVIDIA_SMI_BASE_QUERY_FIELDS);
       fields = NVIDIA_SMI_BASE_QUERY_FIELDS;
       header.queryFallback = {
         fields: NVIDIA_SMI_QUERY_FIELDS.filter((field) => !NVIDIA_SMI_BASE_QUERY_FIELDS.includes(field)),
-        reason: reasonOf(error)
+        reason: rejection
       };
       return value;
     }
@@ -397,6 +423,42 @@ export function attachGpuSeries(record: { startMs?: unknown; frames: Array<Recor
     while (j + 1 < series.samples.length && Math.abs(series.samples[j + 1].ms - at) <= Math.abs(series.samples[j].ms - at)) j += 1;
     frame.gpus = series.samples[j].gpus;
   }
+}
+
+/** LBA-REQ-113: what one GPU reported over a whole GPU series. */
+export interface GpuSeriesReport {
+  index: number;
+  /** The fields this GPU gave a number for in at least one sample, in reading order. */
+  reported: GpuField[];
+  /** The largest dedicated memory total (MiB, above 0) this GPU reported in any sample; null when none. */
+  memoryTotalMb: number | null;
+}
+
+/**
+ * Summarize the samples of a capture.json `gpu` block per GPU (LBA-REQ-113). A frame carries only the sample nearest
+ * to it, so a field or a memory total that a GPU reported only between frames still counts. Undefined when the block
+ * holds no samples.
+ */
+export function gpuSeriesReport(block: unknown): GpuSeriesReport[] | undefined {
+  const samples = block && typeof block === 'object' ? (block as { samples?: unknown }).samples : undefined;
+  if (!Array.isArray(samples) || samples.length === 0) return undefined;
+  const fieldsInOrder = Object.values(GPU_FIELD_OF);
+  const byIndex = new Map<number, { reported: Set<GpuField>; memoryTotalMb: number | null }>();
+  for (const sample of samples) {
+    const gpus: unknown = sample && typeof sample === 'object' ? (sample as { gpus?: unknown }).gpus : undefined;
+    if (!Array.isArray(gpus)) continue;
+    for (const reading of gpus as Array<Record<string, unknown> | null>) {
+      if (!reading || typeof reading.index !== 'number') continue;
+      const entry = byIndex.get(reading.index) ?? { reported: new Set<GpuField>(), memoryTotalMb: null };
+      for (const field of fieldsInOrder) if (typeof reading[field] === 'number') entry.reported.add(field);
+      const total = reading.memoryTotalMb;
+      if (typeof total === 'number' && total > 0 && (entry.memoryTotalMb === null || total > entry.memoryTotalMb)) entry.memoryTotalMb = total;
+      byIndex.set(reading.index, entry);
+    }
+  }
+  return [...byIndex]
+    .sort(([a], [b]) => a - b)
+    .map(([index, entry]) => ({ index, reported: fieldsInOrder.filter((field) => entry.reported.has(field)), memoryTotalMb: entry.memoryTotalMb }));
 }
 
 export interface GpuCue {

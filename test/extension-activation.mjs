@@ -815,6 +815,9 @@ try {
     const queryFallback = { fields: ['temperature.gpu', 'memory.total'], reason: 'rejected' };
     assert(ext.buildCorrelatorModel([], 0, [], [], { gpu: { available: true, queryFallback } }).gpuQueryFallback === queryFallback, 'LBA-REQ-113: the correlator model carries the GPU query fallback');
     assert(!('gpuQueryFallback' in cm) && !('gpuQueryFallback' in ext.buildCorrelatorModel([], 0, [], [], { gpu: { available: true } })) && !('gpuQueryFallback' in ext.buildCorrelatorModel([], 0, [], [], { gpu: 'x' })), 'a capture without a GPU fallback adds none to the model');
+    const seriesModel = ext.buildCorrelatorModel([], 0, [], [], { gpu: { available: true, samples: [{ gpus: [{ index: 0, utilizationPct: null, temperatureC: 50, memoryTotalMb: 8151 }] }] } });
+    assert(JSON.stringify(seriesModel.gpuSeries) === JSON.stringify([{ index: 0, reported: ['temperatureC', 'memoryTotalMb'], memoryTotalMb: 8151 }]), 'LBA-REQ-113: the correlator model carries what each GPU reported over all its samples');
+    assert(!('gpuSeries' in cm) && !('gpuSeries' in ext.buildCorrelatorModel([], 0, [], [], { gpu: { available: true, samples: [] } })) && !('gpuSeries' in ext.buildCorrelatorModel([], 0, [], [], { gpu: 'x' })), 'a capture without GPU samples adds no gpuSeries to the model');
     const fr = ext.buildCorrelatorFrame({ index: 3, tMs: 250, cpuPct: 10, ramMb: 200, diskPct: 5, disks: [{ name: '0 C:' }], counters: { a: 1 } }, 'vscode-webview://img.png');
     assert(fr.index === 3 && fr.tMs === 250 && fr.cpuPct === 10 && fr.ramMb === 200 && fr.diskPct === 5 && fr.imageSrc === 'vscode-webview://img.png' && fr.disks[0].name === '0 C:' && fr.counters.a === 1, 'buildCorrelatorFrame maps a capture frame + webview image src');
     const rdir = join(tmpdir(), 'lba-test-resamples-xyz');

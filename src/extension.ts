@@ -11,7 +11,7 @@ import { registerBenchmarkActorMcpServerProvider } from './mcp/benchmarkActorMcp
 import { ActiveCapturePlane, ActiveCaptureState, buildActiveCaptureSession, newCaptureRunId, writeActiveCaptureSession } from './captureSession';
 import { exportCaptureClip, parseClipArgs } from './captureClip';
 import { appendCaptureMarker, MarkerImageGrabFn, resolveCaptureDir } from './captureMarkers';
-import { GpuSampler, nvidiaSmiRunner, startGpuSampler } from './gpuSamples';
+import { GpuSampler, gpuSeriesReport, nvidiaSmiRunner, startGpuSampler } from './gpuSamples';
 import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
 import { CaptureStorage, captureMinFreeBytes, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
 import { admitCaptureRing, CaptureRing, captureRingBytes, DEFAULT_CAPTURE_RING_MIB, type RecorderExit, recorderExitFailure, stopRecorder } from './captureRing';
@@ -955,7 +955,8 @@ export function clampFrameIndex(index: number, count: number): number {
 
 /**
  * Build the frame-correlator webview model (pure): clamps the initial/auto-jump index + carries markers/disks, and
- * (LBA-REQ-113) the GPU series' `queryFallback` so the correlator can say which GPU fields were not sampled.
+ * (LBA-REQ-113) the GPU series' `queryFallback` so the correlator can say which GPU fields were not sampled, and
+ * `gpuSeries` ({@link gpuSeriesReport}): what each GPU reported over all its samples, not only at the frames.
  */
 export function buildCorrelatorModel(
   framesModel: unknown[],
@@ -963,14 +964,15 @@ export function buildCorrelatorModel(
   markers: unknown,
   diskNames: unknown,
   capture: { workload?: unknown; fps?: unknown; gpu?: unknown } = {}
-): { title: string; fps: number; selectedIndex: number; frames: unknown[]; markers: unknown[]; diskNames: unknown; gpuQueryFallback?: unknown } {
+): { title: string; fps: number; selectedIndex: number; frames: unknown[]; markers: unknown[]; diskNames: unknown; gpuQueryFallback?: unknown; gpuSeries?: unknown } {
   const frames = Array.isArray(framesModel) ? framesModel : [];
   const existingMarkers = Array.isArray(markers) ? markers : [];
   const selectedIndex = clampFrameIndex(initialIndex, frames.length);
   const fps = typeof capture.fps === 'number' && Number.isFinite(capture.fps) && capture.fps > 0 ? capture.fps : 12;
   const title = capture.workload === 'desktop-capture' ? 'Desktop capture' : 'LabVIEW launch \u2014 frame correlator';
   const gpuQueryFallback = capture.gpu && typeof capture.gpu === 'object' ? (capture.gpu as { queryFallback?: unknown }).queryFallback : undefined;
-  return { title, fps, selectedIndex, frames, markers: existingMarkers, diskNames, ...(gpuQueryFallback ? { gpuQueryFallback } : {}) };
+  const gpuSeries = gpuSeriesReport(capture.gpu);
+  return { title, fps, selectedIndex, frames, markers: existingMarkers, diskNames, ...(gpuQueryFallback ? { gpuQueryFallback } : {}), ...(gpuSeries ? { gpuSeries } : {}) };
 }
 
 /** Map one capture frame + its (webview) image src into the correlator's per-frame model (pure). */

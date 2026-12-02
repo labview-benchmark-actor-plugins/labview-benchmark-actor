@@ -139,8 +139,9 @@ written. If the background thread dies, Stop rebuilds each stream's `index.json`
 If the drive fails a read or a change during that rebuild, it stops and keeps every file for a later one. If
 Stop cannot write a stream's `index.json`, the Output channel names the folder and keeps its journal there.
 If the GPU series cannot be finished, Stop warns and still stops the capture. The Output channel's
-`GPU series:` line names `queryFallback` when the NVIDIA driver rejected `temperature.gpu` and `memory.total`:
-the capture then holds utilization, dedicated memory used and power only, and `gpu.json` keeps the reason.
+`GPU series:` line names `queryFallback` when nvidia-smi rejected `temperature.gpu` and `memory.total` (its
+"not a valid field to query" line or exit code 2): the capture then holds utilization, dedicated memory used
+and power only, and `gpu.json` keeps nvidia-smi's reason. A timeout or other failure is only a failed sample.
 Stop waits at most 120 s for the background thread and 120 s more to read or rebuild the streams and write
 `tdms.json`; a thread that is still writing after that is left alone, and only the streams with an
 `index.json` count. Until Stop has finished, Capture is refused with "The last LabVIEW capture is still

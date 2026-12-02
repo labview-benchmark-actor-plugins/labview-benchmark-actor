@@ -104,11 +104,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 - Each GPU sample of a capture now holds the card's dedicated memory total beside the memory used and the
   card's temperature as the NVIDIA driver reports it (`temperature.gpu`, never the memory temperature).
   A value the driver gives as `N/A` stays missing, never 0, and `gpu.json` lists for each GPU the fields it
-  never reported. A driver that rejects the two new fields keeps utilization, memory used and power for the
-  rest of the capture, and `gpu.json`, `capture.json` and the Output channel name the two fields and the
-  reason. The Benchmark Frame Correlator shows dedicated memory as "of <total>" with its share, and the
-  temperature as its own curve, or says the value was not reported or not sampled; older captures chart as
-  before (LBA-REQ-113, LBA-SYS-REQ-010, #9).
+  never reported. An nvidia-smi that rejects the two new fields (its "not a valid field to query" line or
+  exit code 2) keeps utilization, memory used and power for the rest of the capture, and `gpu.json`,
+  `capture.json` and the Output channel name the two fields and nvidia-smi's reason; any other failure, such
+  as a timeout, is one failed sample and the next sample asks for the two fields again. The Benchmark Frame
+  Correlator shows dedicated memory as "of <total>" with its share, and the temperature as its own curve, or
+  says the value was not reported or not sampled, judged from all of a GPU's samples rather than only those
+  nearest the frames; older captures chart as before (LBA-REQ-113, LBA-SYS-REQ-010, #9).
 - A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
   `System-Requirements-Specification`), holds what the system around the extension shall do: capture storage
   on the operator's drive and its checks, frames in RAM before the drive, RAM admission, the capture never
