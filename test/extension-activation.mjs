@@ -636,6 +636,29 @@ try {
     rmSync(capDir, { recursive: true, force: true });
     rmSync(capEmpty, { recursive: true, force: true });
 
+    // LBA-REQ-107: past frame 99,999 ffmpeg's `frame-%05d.png` writes frame-100000.png, which a text sort puts
+    // before frame-99998.png. Frames keep their numeric order, so index and tMs rise together across it.
+    assert(
+      JSON.stringify(ext.frameFilesInSequence(['frame-100000.png', 'notes.txt', 'frame-10001.png', 'frame-1.png', 'frame-99999.png', 'frame-x.png', 'frame-00001.png', 'frame-10000.png']))
+        === JSON.stringify(['frame-00001.png', 'frame-1.png', 'frame-10000.png', 'frame-10001.png', 'frame-99999.png', 'frame-100000.png']),
+      'frameFilesInSequence orders frame-<n>.png by n, skips other names and breaks equal numbers by name'
+    );
+    const capOrder = join(tmpdir(), 'lba-test-capture-order-xyz');
+    rmSync(capOrder, { recursive: true, force: true });
+    mkdirSync(capOrder, { recursive: true });
+    const boundary = ['frame-99998.png', 'frame-99999.png', 'frame-100000.png', 'frame-100001.png'];
+    boundary.forEach((name, i) => {
+      writeFileSync(join(capOrder, name), 'x'.repeat(100 + i));
+      utimesSync(join(capOrder, name), 1_700_000_000 + i, 1_700_000_000 + i);
+    });
+    const orderRec = ext.assembleCaptureFromDir(capOrder, capBuilder);
+    assert(
+      orderRec.frames.map((f) => f.image).join(',') === boundary.join(',')
+        && orderRec.frames.every((f, i) => f.index === i && f.tMs === i * 1000),
+      `frames across 99,999 -> 100,000 assemble in capture order, got ${orderRec.frames.map((f) => `${f.image}@${f.tMs}`).join(',')}`
+    );
+    rmSync(capOrder, { recursive: true, force: true });
+
     // PerformanceCounter sampler script: CPU %, used RAM (TotalVisible - Available), disk % busy, AND
     // per-physical-disk write/read throughput; plus a single-quote-escaped out path (no injection).
     const script = ext.samplerScript("C:\\lba\\res'ources.jsonl");

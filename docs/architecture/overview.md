@@ -133,13 +133,16 @@ multi-VM / Codespace topology.
   bridge is secret-safe (ADR-0032); proven live — the agent detected a real
   `password:` prompt (exit 42) and handed off without answering.
 
-### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009
+### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107
 - The agentic actor drives a run and emits a **schema-versioned run result**:
   an ordered metric time-series and an ordered set of captured pictures, all on
   one run clock. This schema is the contract between actor and viewer.
 - Captured pictures are stored **VM-locally** in mprr's ring buffer
   (long-packet), indexed via short-packet; the run result carries frame `ref`s
   into that local store, never image bytes (ADR-0005, LBA-REQ-009).
+- A desktop capture's frames are ordered by the number in `frame-<n>.png`, never by the file
+  name, so the order holds after `frame-99999.png` (8,333.25 s at 12 fps), where ffmpeg goes on
+  to `frame-100000.png` (LBA-REQ-107).
 
 ### 3.4 Viewer view — addresses LBA-REQ-004, LBA-REQ-005
 - A single **selected-time** value is the source of truth. The draggable

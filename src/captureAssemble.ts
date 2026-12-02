@@ -40,6 +40,26 @@ export function readResourceSamples(dir: string): Array<Record<string, unknown>>
   return out;
 }
 
+const FRAME_FILE = /^frame-(\d+)\.png$/;
+
+/**
+ * The `frame-<n>.png` names among `names`, in capture order (LBA-REQ-107): by the number n, never by the name.
+ * ffmpeg's `frame-%05d.png` is a minimum width, so frame 100,000 is `frame-100000.png`, which a text sort puts
+ * between `frame-10000.png` and `frame-10001.png`. Numbers compare by their digits without leading zeros, so no
+ * length overflows; equal numbers (`frame-1.png`, `frame-00001.png`) fall back to the name.
+ */
+export function frameFilesInSequence(names: readonly string[]): string[] {
+  const frames: Array<{ name: string; digits: string }> = [];
+  for (const name of names) {
+    const match = FRAME_FILE.exec(name);
+    if (match) frames.push({ name, digits: match[1].replace(/^0+(?=\d)/, '') });
+  }
+  const order = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+  return frames
+    .sort((a, b) => a.digits.length - b.digits.length || order(a.digits, b.digits) || order(a.name, b.name))
+    .map((frame) => frame.name);
+}
+
 /** Optional #134 assembly extras: the shared marker grab (for automatic GPU agent cues) + the cue thresholds. */
 export interface AssembleCaptureExtras {
   grab?: MarkerImageGrabFn;
@@ -50,9 +70,7 @@ export interface AssembleCaptureExtras {
 // and write capture.json. Split out from the cleanroom-gated ffmpeg CAPTURE that PRODUCES the frames, so this
 // pure file-assembly around the unit-tested builder is itself directly unit-testable with fixture frames.
 export function assembleCaptureFromDir(dir: string, builder: CaptureBuilder, extras: AssembleCaptureExtras = {}): LaunchCaptureRecord {
-  const frameFiles = readdirSync(dir)
-    .filter((f) => /^frame-\d+\.png$/.test(f))
-    .sort();
+  const frameFiles = frameFilesInSequence(readdirSync(dir));
   if (frameFiles.length === 0) {
     throw new Error('no frames were captured (is ffmpeg installed + did the capture run long enough?)');
   }
