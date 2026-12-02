@@ -674,8 +674,10 @@ export class CaptureRing {
       while (this.pending.length > 0 && !this.failure) {
         const frame = this.pending[0];
         const started = performance.now();
-        const bytes = this.view(frame.start, frame.end);
+        let bytes: Uint8Array;
         try {
+          // A frame that wraps the end of the ring is copied whole; a copy that finds no RAM fails the drain like a write.
+          bytes = this.view(frame.start, frame.end);
           await this.writer.write(path.join(this.dir, frame.file), bytes, frame.packet.epochMs);
         } catch (error) {
           this.fail(error);

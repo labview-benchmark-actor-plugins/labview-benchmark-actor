@@ -74,9 +74,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   starting or still stopping is refused, and a capture that fails to start, even after ffmpeg started or when
   the resource sampler cannot start, stops what it started and leaves a failed `capture-status.json`. A LabVIEW
   that cannot be run, or an ffmpeg that stopped reading when Stop asks it to quit, is logged in the Output
-  and no longer ends the extension host. `index.json` is written to a new file and renamed into place, so it is
-  never written through a link. A Stop while a capture is starting stops it once it has started, and a `gpu.json`
-  or `tdms.json` that cannot be written is named in the Output.
+  and no longer ends the extension host. `index.json` and `tdms.json` are written to a new file, synced and
+  renamed into place, so they are never written through a link. The background thread creates its split,
+  index and journal files itself and never writes through or removes a file already at their names, and a
+  rebuild never takes an `index.json` that is a link or was replaced while it was read. A frame that cannot be
+  handed to the background thread stops TDMS (`TDMS_OFFER`), and a frame that wraps the ring with no RAM left
+  to copy it fails the ring's drive writes like a failed write. A Stop while a capture is starting stops it
+  once it has started, and a `gpu.json` or `tdms.json` that cannot be written is named in the Output.
   `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's

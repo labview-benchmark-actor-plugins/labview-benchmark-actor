@@ -749,6 +749,34 @@ try {
       [true, 1, 1, [], false], `the ${kind} link is replaced by the series' own index.json, and the journal goes`);
   }
 
+  // LBA-REQ-110: the writer creates each split, its index and the journal itself, never through what is at their names:
+  // a file, or a hard or symbolic link to a file outside the series, already at one of them fails the frame (EEXIST),
+  // what it holds is not written, and only the files the writer created are removed.
+  for (const [kind, put] of [['file', (target, at) => copyFileSync(target, at)], ['hard', (target, at) => linkSync(target, at)], ['symbolic', (target, at) => symlinkSync(target, at, 'file')]]) {
+    let made = true;
+    for (const name of ['images-00001.tdms', 'images-00001.tdms_index', tdmsMod.TDMS_JOURNAL_FILE]) {
+      const dir = freshDir();
+      mkdirSync(dir, { recursive: true });
+      const outside = `${dir}-outside`;
+      writeFileSync(outside, 'not the series');
+      try {
+        put(outside, join(dir, name));
+      } catch (error) {
+        if (kind === 'symbolic' && error.code === 'EPERM') {
+          made = false;
+          break;
+        }
+        throw error;
+      }
+      const writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
+      assert.throws(() => writer.append(T(1), goldenPng(1)), { code: 'EEXIST' }, `a ${kind} at ${name} fails the frame`);
+      const manifest = writer.finish();
+      assert.deepEqual([readFileSync(outside, 'utf8'), readFileSync(join(dir, name), 'utf8'), readdirSync(dir).sort(), manifest.Frames.length],
+        ['not the series', 'not the series', ['index.json', name].sort(), 0], `what a ${kind} at ${name} holds is not written, it stays, and the files the writer created are removed`);
+    }
+    if (!made) console.log('capture-tdms: symbolic links cannot be made here; the symbolic cases of the writer are skipped');
+  }
+
   // A writer that dies keeps its files open, as a worker thread's descriptors outlive it; `release` closes them.
   const dying = (dir, { failWrite = () => false, failTruncate = () => false, ...options } = {}) => {
     const held = new Set();
@@ -874,17 +902,41 @@ try {
         fsp[patched] = real;
       }
     };
-    for (const [why, unreadable] of [['an index.json', 'index.json'], ['a journal', tdmsMod.TDMS_JOURNAL_FILE]]) {
+    for (const [why, unreadable, code] of [['an index.json', 'index.json', 'EISDIR'], ['a journal', tdmsMod.TDMS_JOURNAL_FILE, 'EISDIR']]) {
       dir = unfinished();
       rmSync(join(dir, unreadable), { force: true });
       mkdirSync(join(dir, unreadable));
       const kept = splitFilesOf(dir);
-      await assert.rejects(tdmsMod.recoverTdmsSeries(dir), { code: 'EISDIR' }, `${why} that cannot be read fails recovery`);
-      assert.deepEqual(splitFilesOf(dir), kept, `${why} that cannot be read leaves every split file as it was`);
+      // A folder at index.json could not be replaced by the rebuilt one, so recovery fails before the replay cuts the
+      // torn split back.
+      await assert.rejects(tdmsMod.recoverTdmsSeries(dir), { code }, `${why} that cannot be read or replaced fails recovery`);
+      assert.deepEqual(splitFilesOf(dir), kept, `${why} that cannot be read or replaced leaves every split file as it was, the rejected and stray ones too`);
+      assert.deepEqual([existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), readdirSync(dir).filter((name) => name.startsWith('index.json.'))], [true, []],
+        `${why} that cannot be read or replaced keeps the journal for a later recovery, and leaves no temporary index.json`);
     }
-    dir = unfinished();
-    mkdirSync(join(dir, 'index.json'));
-    await assert.rejects(tdmsMod.readTdmsManifest(dir), { code: 'EISDIR' }, 'an index.json that cannot be read is not taken for a missing one');
+    {
+      // A whole index.json that cannot be checked or opened for another reason than being missing (EIO) is not taken
+      // for a missing one.
+      const d = freshDir();
+      const w = new tdmsMod.TdmsSeriesWriter(d, { stream: RGBA_5x3 });
+      w.append(T(1), goldenPng(1));
+      w.finish();
+      for (const method of ['lstat', 'open']) {
+        await failing(method, join(d, 'index.json'), () => assert.rejects(tdmsMod.readTdmsManifest(d), { code: 'EIO' }, `an EIO from ${method} on index.json is thrown`));
+      }
+      assert.equal((await tdmsMod.readTdmsManifest(d))?.Frames.length, 1, 'the same index.json, read without a failure, is published');
+    }
+    {
+      // LBA-REQ-110: once index.json is in place the series is recovered. A removal that fails after it ends the clean-up
+      // there: recovery returns the manifest published, the journal and the stray split stay, and a later recovery
+      // returns that index.json as it is.
+      dir = unfinished();
+      const expected = await tdmsMod.recoverTdmsSeries(unfinished());
+      recovered = await failing('rm', join(dir, 'images-00004.tdms'), () => tdmsMod.recoverTdmsSeries(dir));
+      assert.deepEqual([JSON.parse(JSON.stringify(recovered)).Frames.map((f) => f.CaptureMs), existsSync(join(dir, 'index.json')), existsSync(join(dir, 'images-00004.tdms')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))],
+        [expected.Frames.map((f) => f.CaptureMs), true, true, true], 'a removal that fails once index.json is in place does not fail recovery');
+      assert.deepEqual(await tdmsMod.recoverTdmsSeries(dir), JSON.parse(JSON.stringify(recovered)), 'and a later recovery returns that index.json as it is');
+    }
     for (const [method, name] of [
       ['lstat', 'images-00001.tdms'], ['lstat', 'images-00001.tdms_index'], ['lstat', 'images-00003.tdms'], ['open', 'images-00003.tdms'],
       ['lstat', 'images-00003.tdms_index'], ['open', 'images-00003.tdms_index'], ['ftruncate', 'images-00003.tdms'], ['ftruncate', 'images-00003.tdms_index'],
@@ -955,6 +1007,56 @@ try {
       const index = join(dir, 'index.json');
       assert.deepEqual([lstatSync(index).isFile(), statSync(index).nlink, JSON.parse(readFileSync(index, 'utf8')).Frames.length, readdirSync(dir).filter((name) => name.startsWith('index.json.')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))],
         [true, 1, recovered.Frames.length, [], false], `the ${kind} link is replaced by the recovered index.json, the stale temporary file is removed, and the journal goes`);
+    }
+
+    // LBA-REQ-110: a whole index.json that is a link, hard or symbolic, is not the series' own (here another series'
+    // index.json): readTdmsManifest takes it for none, so recovery does not return the other series. It replays the
+    // journal and replaces the link, and the other series' index.json is left as it was.
+    for (const [kind, link] of [['hard', (target, at) => linkSync(target, at)], ['symbolic', (target, at) => symlinkSync(target, at, 'file')]]) {
+      dir = unfinished();
+      const other = freshDir();
+      const otherWriter = new tdmsMod.TdmsSeriesWriter(other, { stream: RGBA_5x3 });
+      otherWriter.append(T(9), goldenPng(1));
+      otherWriter.finish();
+      const otherIndex = join(other, 'index.json');
+      const otherText = readFileSync(otherIndex, 'utf8');
+      try {
+        link(otherIndex, join(dir, 'index.json'));
+      } catch (error) {
+        if (kind === 'symbolic' && error.code === 'EPERM') {
+          console.log('capture-tdms: symbolic links cannot be made here; the symbolic whole index.json case is skipped');
+          continue;
+        }
+        throw error;
+      }
+      assert.equal(await tdmsMod.readTdmsManifest(dir), undefined, `a whole index.json that is a ${kind} link is not taken as published`);
+      const expected = await tdmsMod.recoverTdmsSeries(unfinished());
+      recovered = await tdmsMod.recoverTdmsSeries(dir);
+      const index = join(dir, 'index.json');
+      assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), readFileSync(otherIndex, 'utf8') === otherText, lstatSync(index).isFile(), statSync(index).nlink],
+        [expected.Frames.map((f) => f.CaptureMs), true, true, 1], `recovery replays the journal over a ${kind} link at index.json, and the series it names is untouched`);
+    }
+
+    // An index.json replaced between its check and its opening is not the file checked: it is taken for none.
+    {
+      const d = freshDir();
+      const w = new tdmsMod.TdmsSeriesWriter(d, { stream: RGBA_5x3 });
+      w.append(T(1), goldenPng(1));
+      w.finish();
+      const target = join(d, 'index.json');
+      const realOpen = fsp.open;
+      fsp.open = async (file, ...rest) => {
+        if (String(file) === target) {
+          copyFileSync(target, `${target}.copy`);
+          renameSync(`${target}.copy`, target);
+        }
+        return realOpen.call(fsp, file, ...rest);
+      };
+      try {
+        assert.equal(await tdmsMod.readTdmsManifest(d), undefined, 'an index.json replaced while it was opened is not taken as published');
+      } finally {
+        fsp.open = realOpen;
+      }
     }
 
     // An open split replaced between its check and its opening is not the file checked: it is left out with its
@@ -1149,13 +1251,13 @@ try {
           const ours = String(target).startsWith(d);
           if (ours) log.push(`${method} ${name}`);
           const result = real[method].call(fsp, target, ...rest);
-          // A cut goes through the handle opened on the file.
+          // A cut, and the temporary index.json's write and sync, go through the handle opened on the file.
           return method === 'open' && ours
             ? result.then((handle) => {
-              const truncate = handle.truncate.bind(handle);
-              handle.truncate = (...args) => (log.push(`truncate ${name}`), truncate(...args));
-              const stat = handle.stat.bind(handle);
-              handle.stat = (...args) => (log.push(`stat ${name}`), stat(...args));
+              for (const [call, label] of [['truncate', 'truncate'], ['stat', 'stat'], ['readFile', 'read'], ['writeFile', 'write'], ['sync', 'sync']]) {
+                const own = handle[call].bind(handle);
+                handle[call] = (...args) => (log.push(`${label} ${name}`), own(...args));
+              }
               return handle;
             })
             : result;
@@ -1171,13 +1273,14 @@ try {
     };
     const whole = await traced(unfinished());
     assert.deepEqual(whole.log, [
-      'check', 'readdir .', 'check', 'readFile index.json', 'check', `readFile ${tdmsMod.TDMS_JOURNAL_FILE}`,
+      'check', 'readdir .', 'check', 'lstat index.json', 'check', `readFile ${tdmsMod.TDMS_JOURNAL_FILE}`,
       'check', 'lstat images-00001.tdms', 'check', 'lstat images-00001.tdms_index', 'check', 'lstat images-00002.tdms', 'check', 'lstat images-00002.tdms_index',
       'check', 'lstat images-00003.tdms', 'check', 'open images-00003.tdms', 'check', 'stat images-00003.tdms',
       'check', 'lstat images-00003.tdms_index', 'check', 'open images-00003.tdms_index', 'check', 'stat images-00003.tdms_index',
-      'check', 'check', 'truncate images-00003.tdms', 'check', 'truncate images-00003.tdms_index', 'check', 'rm images-00004.tdms',
-      'check', 'open index.json.tmp', 'check', 'rename index.json.tmp', 'check', `rm ${tdmsMod.TDMS_JOURNAL_FILE}`,
-    ], 'every read and change on the drive is preceded by its own stop check, the one read-back chunk too, and index.json is written to a new file and renamed into place before the journal goes');
+      'check', 'check', 'truncate images-00003.tdms', 'check', 'truncate images-00003.tdms_index',
+      'check', 'open index.json.tmp', 'check', 'write index.json.tmp', 'check', 'sync index.json.tmp', 'check', 'rename index.json.tmp',
+      'check', 'rm images-00004.tdms', 'check', `rm ${tdmsMod.TDMS_JOURNAL_FILE}`,
+    ], 'every read and change on the drive is preceded by its own stop check, the one read-back chunk and the temporary index.json\'s write and sync too; index.json is written to a new file and renamed into place before a split file left out is removed, and before the journal goes');
     // A stop at each of the first three checks ends recovery before the folder, index.json or the journal is read.
     for (const stopAt of [1, 2, 3]) {
       dir = unfinished();
@@ -1186,15 +1289,47 @@ try {
       assert.deepEqual([early.result.message, early.log, filesOf(dir)], ['recovery stopped', whole.log.slice(0, 2 * stopAt - 1), untouched],
         `a stop at check ${stopAt} ends recovery before its read, and no file is changed`);
     }
+    {
+      // LBA-REQ-110: a published series is returned as it is: its index.json is checked, opened, checked again through
+      // the handle and read through it, each after its own stop check, and a stop at any of them ends recovery there.
+      const d = freshDir();
+      const w = new tdmsMod.TdmsSeriesWriter(d, { stream: RGBA_5x3 });
+      w.append(T(1), goldenPng(1));
+      const manifest = w.finish();
+      const untouched = filesOf(d);
+      const published = await traced(d);
+      assert.deepEqual([published.log, published.result], [
+        ['check', 'readdir .', 'check', 'lstat index.json', 'check', 'open index.json', 'check', 'stat index.json', 'check', 'read index.json'],
+        JSON.parse(JSON.stringify(manifest)),
+      ], 'a published index.json is read through a handle checked to be the file checked, each step after a stop check');
+      for (let stopAt = 2; stopAt <= 5; stopAt += 1) {
+        const stopped = await traced(d, stopAt);
+        assert.deepEqual([stopped.result.message, stopped.log, filesOf(d)], ['recovery stopped', published.log.slice(0, 2 * stopAt - 1), untouched],
+          `a stop at check ${stopAt} ends the reading of a published index.json there, and no file is changed`);
+      }
+    }
     dir = unfinished();
     const lastStop = await traced(dir, whole.log.filter((entry) => entry === 'check').length);
-    assert.match(lastStop.result.message, /recovery stopped/);
-    assert.ok(existsSync(join(dir, 'index.json')) && existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), 'a stop before the journal is removed keeps it next to index.json');
-    // A stop before index.json is renamed into place removes the file it was written to: no index.json, and the journal stays.
+    assert.deepEqual([lastStop.result.Frames?.length, existsSync(join(dir, 'index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), existsSync(join(dir, 'images-00004.tdms'))],
+      [whole.result.Frames.length, true, true, false], 'a stop once index.json is in place ends the clean-up before the journal goes; the manifest published is returned');
+    dir = unfinished();
+    const pruneStop = await traced(dir, whole.log.slice(0, whole.log.indexOf('rm images-00004.tdms')).filter((entry) => entry === 'check').length);
+    assert.deepEqual([pruneStop.result.Frames?.length, existsSync(join(dir, 'index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), existsSync(join(dir, 'images-00004.tdms'))],
+      [whole.result.Frames.length, true, true, true], 'a stop before a split file left out is removed ends the clean-up there, and the manifest published is returned');
+    // A stop before index.json is renamed into place removes the file it was written to: no index.json, the journal
+    // stays, and no split file is removed.
     dir = unfinished();
     const renameStop = await traced(dir, whole.log.slice(0, whole.log.indexOf('rename index.json.tmp')).filter((entry) => entry === 'check').length);
-    assert.deepEqual([renameStop.result.message, renameStop.log.slice(-3), readdirSync(dir).filter((name) => name.startsWith('index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))],
-      ['recovery stopped', ['open index.json.tmp', 'check', 'rm index.json.tmp'], [], true], 'a stop before index.json is renamed into place removes the file it was written to, leaves no index.json and keeps the journal');
+    assert.deepEqual([renameStop.result.message, renameStop.log.slice(-3), readdirSync(dir).filter((name) => name.startsWith('index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), existsSync(join(dir, 'images-00004.tdms'))],
+      ['recovery stopped', ['sync index.json.tmp', 'check', 'rm index.json.tmp'], [], true, true], 'a stop before index.json is renamed into place removes the file it was written to, leaves no index.json, keeps the journal and removes no split file');
+    // LBA-REQ-110: a deadline that passes while the temporary index.json is being opened, or written, stops recovery
+    // before it writes the manifest, or syncs it: the file is removed and the journal stays.
+    for (const [step, next] of [['open', 'write index.json.tmp'], ['write', 'sync index.json.tmp']]) {
+      dir = unfinished();
+      const stopped = await traced(dir, whole.log.slice(0, whole.log.indexOf(next)).filter((entry) => entry === 'check').length);
+      assert.deepEqual([stopped.result.message, stopped.log.slice(-3), readdirSync(dir).filter((name) => name.startsWith('index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), existsSync(join(dir, 'images-00004.tdms'))],
+        ['recovery stopped', [`${step} index.json.tmp`, 'check', 'rm index.json.tmp'], [], true, true], `a stop while the temporary index.json was being ${step === 'open' ? 'opened writes nothing to it' : 'written does not sync it'}; it is removed and the journal stays`);
+    }
     dir = unfinished();
     const kept = filesOf(dir);
     const chunkStop = await traced(dir, whole.log.slice(0, whole.log.indexOf('stat images-00003.tdms_index') + 2).filter((entry) => entry === 'check').length);
@@ -1387,11 +1522,14 @@ try {
   }
   // ---- Main-thread sink, with a fake worker ----
   const fakeBackend = () => {
-    const state = { posts: [], closed: 0, closeError: null, closeHangs: false };
+    const state = { posts: [], closed: 0, closeError: null, closeHangs: false, postError: null };
     const factory = (data, onMessage, onError) => {
       Object.assign(state, { data, reply: onMessage, crash: onError });
       return {
-        post: (message, transfer) => state.posts.push({ message, transfer }),
+        post: (message, transfer) => {
+          if (state.postError && message.type === 'frame') throw state.postError;
+          state.posts.push({ message, transfer });
+        },
         close: async () => {
           state.closed += 1;
           if (state.closeHangs) await new Promise(() => {});
@@ -1535,6 +1673,8 @@ try {
       'a worker that never finishes is given up on, and Stop does not wait for a close that never ends');
     await tick();
     assert.equal(state.closed, 1, 'the late worker is still told to close');
+    // tdms.json has only the 20 ms left after the worker's: its synced write may land after Stop returned.
+    for (let waited = 0; !existsSync(join(runDir, 'tdms.json')) && waited < 10000; waited += 10) await tick(10);
     const written = readFileSync(join(runDir, 'tdms.json'), 'utf8');
     state.reply({ type: 'frame', captureMs: 1000, ok: true, bytes: 60, decodeMs: 0, writeMs: 0 });
     state.reply({ type: 'finished', splits: 1, streams: [] });
@@ -1581,6 +1721,29 @@ try {
     state.reply({ type: 'finished', splits: 0 });
     const summary = await finishing;
     assert.deepEqual([summary.framesSkippedRam, summary.framesSelected, summary.stoppedCode], [2, 3, 'TDMS_RAM']);
+  }
+  for (const [why, bytes, postError] of [
+    // A copy that fails: here the bytes cannot be read, as a copy that finds no RAM throws from the same call.
+    ['copying the PNG', { byteLength: 3, get length() { throw new RangeError('Array buffer allocation failed'); } }, null],
+    ['posting it to the worker', Buffer.alloc(3), new Error('the TDMS worker cannot take the frame')],
+  ]) {
+    // LBA-REQ-110: the ring ignores what offer throws, so a frame the sink cannot copy or post stops TDMS here with
+    // TDMS_OFFER, once: it was selected and is not written, and it frees its slot. offer does not throw.
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const { state, factory } = fakeBackend();
+    state.postError = postError;
+    const stops = [];
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, onStop: (error) => stops.push(error.message) });
+    assert.doesNotThrow(() => sink.offer(packet(1000), bytes, H0), `a failure ${why} is not thrown to the ring`);
+    sink.offer(packet(2000), Buffer.alloc(3), H0);
+    const reason = `a frame could not be handed to the TDMS worker: ${postError ? postError.message : 'Array buffer allocation failed'}`;
+    assert.deepEqual(stops, [reason], `a failure ${why} stops TDMS once, with why`);
+    const finishing = sink.finish();
+    state.reply({ type: 'finished', splits: 0, streams: [] });
+    const summary = await finishing;
+    assert.deepEqual([summary.stopped, summary.stoppedCode, summary.framesOffered, summary.framesSelected, summary.framesNotWritten, summary.framesWritten, framePosts(state)],
+      [reason, 'TDMS_OFFER', 1, 1, 1, 0, []], `a frame not handed over ${why} is selected and not written, and holds no slot at Stop`);
   }
   {
     // LBA-SYS-REQ-005: TDMS backs off while PNG frames fill a quarter of the ring, and tells the worker to wait.
@@ -1666,9 +1829,10 @@ try {
     mkdirSync(runDir);
     const { state, factory } = fakeBackend();
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 50 });
-    const real = fsp.writeFile;
+    const real = fsp.open;
     let hung = 0;
-    fsp.writeFile = (target, ...rest) => (String(target) === join(runDir, 'tdms.json') ? (hung += 1, new Promise(() => {})) : real.call(fsp, target, ...rest));
+    // tdms.json is written to a new file next to it, then renamed into place: hang the opening of that file.
+    fsp.open = (target, ...rest) => (String(target).startsWith(join(runDir, 'tdms.json.')) ? (hung += 1, new Promise(() => {})) : real.call(fsp, target, ...rest));
     try {
       const started = Date.now();
       const finishing = sink.finish();
@@ -1678,8 +1842,47 @@ try {
       assert.match(summary.stopped, /^tdms\.json could not be written: the drive did not finish within the 0\.1 s Stop waits for TDMS$/);
       assert.ok(Date.now() - started < 2000, `Stop went on after ${Date.now() - started} ms`);
     } finally {
-      fsp.writeFile = real;
+      fsp.open = real;
     }
+  }
+  for (const [kind, link] of [['hard', (target, at) => linkSync(target, at)], ['symbolic', (target, at) => symlinkSync(target, at, 'file')]]) {
+    // LBA-REQ-110: tdms.json is never written through what is at its name: a link there, hard or symbolic, is replaced
+    // by the run's own tdms.json, and the file it named is left as it was.
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const outside = `${runDir}-outside.json`;
+    writeFileSync(outside, 'not the run');
+    try {
+      link(outside, join(runDir, 'tdms.json'));
+    } catch (error) {
+      if (kind === 'symbolic' && error.code === 'EPERM') {
+        console.log('capture-tdms: symbolic links cannot be made here; the symbolic tdms.json case is skipped');
+        continue;
+      }
+      throw error;
+    }
+    const { state, factory } = fakeBackend();
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
+    const finishing = sink.finish();
+    state.reply({ type: 'finished', splits: 0, streams: [] });
+    const summary = await finishing;
+    const file = join(runDir, 'tdms.json');
+    assert.deepEqual([summary.stopped, readFileSync(outside, 'utf8'), lstatSync(file).isFile(), statSync(file).nlink, JSON.parse(readFileSync(file, 'utf8')), readdirSync(runDir)],
+      [null, 'not the run', true, 1, JSON.parse(JSON.stringify(summary)), ['tdms.json']], `a ${kind} link at tdms.json is replaced, and the file it named is not written`);
+  }
+  {
+    // LBA-REQ-110: a tdms.json that cannot be replaced, here a folder at its name, is TDMS_SUMMARY with why, and the
+    // new file written for it is removed.
+    const runDir = freshDir();
+    mkdirSync(join(runDir, 'tdms.json'), { recursive: true });
+    const { state, factory } = fakeBackend();
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
+    const finishing = sink.finish();
+    state.reply({ type: 'finished', splits: 0, streams: [] });
+    const summary = await finishing;
+    assert.equal(summary.stoppedCode, 'TDMS_SUMMARY');
+    assert.match(summary.stopped, /^tdms\.json could not be written: (EISDIR|EPERM)/, 'why the summary could not be written is kept');
+    assert.deepEqual(readdirSync(runDir), ['tdms.json'], 'the new file written for tdms.json is removed');
   }
   {
     // LBA-REQ-110: a worker that dies leaves its series without index.json; the sink recovers each stream it sent frames of.
@@ -1761,16 +1964,16 @@ try {
       series.writer.append(ms, png);
       series.writer.finish();
     }
-    const realReadFile = fsp.readFile;
+    const realLstat = fsp.lstat;
     const read = [];
     let slowRead;
     const slowDone = new Promise((resolve) => { slowRead = resolve; });
-    // Stream 0's index.json takes three times the reading time to read.
-    fsp.readFile = (target, ...rest) => {
+    // Stream 0's index.json takes three times the reading time to check, the first step of reading it.
+    fsp.lstat = (target, ...rest) => {
       read.push(String(target));
       return String(target).startsWith(slowDir)
-        ? new Promise((resolve) => setTimeout(resolve, 150)).then(() => realReadFile.call(fsp, target, ...rest)).finally(slowRead)
-        : realReadFile.call(fsp, target, ...rest);
+        ? new Promise((resolve) => setTimeout(resolve, 150)).then(() => realLstat.call(fsp, target, ...rest)).finally(slowRead)
+        : realLstat.call(fsp, target, ...rest);
     };
     try {
       const summary = await sink.finish();
@@ -1779,7 +1982,7 @@ try {
       assert.deepEqual([summary.streams, read.includes(join(slowDir, 'index.json')), read.includes(join(nextDir, 'index.json'))], [[], true, false],
         'a published index.json not read before the deadline is not read after it');
     } finally {
-      fsp.readFile = realReadFile;
+      fsp.lstat = realLstat;
     }
   }
   {
@@ -1806,9 +2009,9 @@ try {
     const runDir = freshDir();
     mkdirSync(runDir);
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 50 });
-    const realWrite = fsp.writeFile;
+    const realOpen = fsp.open;
     const realNow = Date.now;
-    fsp.writeFile = (target, ...rest) => (String(target) === join(runDir, 'tdms.json') ? new Promise(() => {}) : realWrite.call(fsp, target, ...rest));
+    fsp.open = (target, ...rest) => (String(target).startsWith(join(runDir, 'tdms.json.')) ? new Promise(() => {}) : realOpen.call(fsp, target, ...rest));
     try {
       const started = performance.now();
       const finishing = sink.finish();
@@ -1819,7 +2022,7 @@ try {
       assert.ok(summary !== 'hung' && took < 1000, `a wall clock set back does not hold Stop (close ${closeHangs ? 'hangs' : 'ends'}, took ${took.toFixed(0)} ms)`);
       assert.equal(summary.stoppedCode, 'TDMS_SUMMARY');
     } finally {
-      fsp.writeFile = realWrite;
+      fsp.open = realOpen;
       Date.now = realNow;
     }
   }
@@ -1968,6 +2171,39 @@ try {
     assert.deepEqual(seen.map((s) => [s.index, s.written, s.onDisk]), [[1, true, true], [2, true, true], [3, true, true]],
       'each frame is handed over after its file is written');
     assert.ok(seen.every((s, i) => s.data.equals(frames[i])), 'the bytes handed over are the frame, including one that wraps the end of the ring');
+  }
+  {
+    // A frame that wraps the end of the ring is copied whole before it is written; a copy that finds no RAM fails the
+    // drain like a failed write: it is reported once, and Stop says why instead of losing the frame unnoticed.
+    const frames = [1, 2].map((seed) => encodePng(6, 6, 0, (x, y) => [(seed * 41 + x * 9 + y * 5) & 0xff]));
+    const errors = [];
+    let ticks = 0n;
+    const ring = new ringMod.CaptureRing(freshDir(), Math.ceil(frames[0].length * 1.5), {
+      clock: { now: () => { ticks += 10_000_000n; return { ticks, epochMs: 1_700_000_000_000 + Number(ticks) / 10_000 }; } },
+      writer: { async write() {} },
+      onError: (error) => errors.push(error.message),
+    });
+    mkdirSync(ring.dir, { recursive: true });
+    ring.write(frames[0]);
+    await tick();
+    const realAlloc = Buffer.allocUnsafe;
+    let refused = 0;
+    Buffer.allocUnsafe = (size, ...rest) => {
+      if (size === frames[1].length && refused === 0) {
+        refused += 1;
+        throw new RangeError('Array buffer allocation failed');
+      }
+      return realAlloc.call(Buffer, size, ...rest);
+    };
+    try {
+      ring.write(frames[1]);
+      await tick();
+    } finally {
+      Buffer.allocUnsafe = realAlloc;
+    }
+    assert.equal(refused, 1, 'the second frame wraps the end of the ring and is copied');
+    await assert.rejects(ring.finish(), /Writing frames to .* failed after 1 frame\(s\): Array buffer allocation failed/);
+    assert.deepEqual(errors, ['Array buffer allocation failed'], 'the failed copy is reported once');
   }
 
   // ---- LBA-SYS-REQ-005: the ring reports the share of its bytes still waiting for the drive ----

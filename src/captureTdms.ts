@@ -7,6 +7,7 @@
  * between write chunks then), or when it would take the frames in flight past the RAM kept for TDMS
  * (TDMS_RAM_RESERVE_BYTES, LBA-SYS-REQ-004). The first TDMS failure stops TDMS; the capture goes on.
  */
+import { randomBytes } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -98,6 +99,28 @@ export interface CaptureTdmsOptions {
 }
 
 const round3 = (ms: number): number => Math.round(ms * 1000) / 1000;
+
+/**
+ * Writes `text` as the whole of `file`, never through what is at its name: to a file created exclusively next to it
+ * (so not through a link), synced, then renamed over `file`, so a hard or symbolic link at the name is replaced and the
+ * file it names is not written. A failure leaves `file` as it was and removes the new file.
+ */
+async function replaceFile(file: string, text: string): Promise<void> {
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  const handle = await fsp.open(temp, 'wx');
+  try {
+    try {
+      await handle.writeFile(text);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fsp.rename(temp, file);
+  } catch (error) {
+    await fsp.rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
 
 interface FinishReply {
   streams?: TdmsStreamResult[];
@@ -200,16 +223,35 @@ export class CaptureTdmsSink {
       this.summary.framesSkippedRam += 1;
       return;
     }
-    const png = new Uint8Array(bytes.byteLength);
-    png.set(bytes);
+    // The ring ignores what offer throws, so a frame that cannot be handed over stops TDMS here, and frees its slot.
+    this.summary.framesSelected += 1;
+    let png: Uint8Array<ArrayBuffer>;
+    try {
+      png = new Uint8Array(bytes.byteLength);
+      png.set(bytes);
+    } catch (error) {
+      this.notHandedOver(error);
+      return;
+    }
     const info: TdmsStreamInfo = { stream: stream.stream, width, height, bitDepth, colourType };
     this.lastSecond.set(stream.stream, second);
     this.posted.set(stream.stream, info);
     this.inFlight += 1;
     this.inFlightRam.push(ram);
     this.inFlightRamBytes += ram;
-    this.summary.framesSelected += 1;
-    this.backend.post({ type: 'frame', captureMs, png, stream: info }, [png.buffer]);
+    try {
+      this.backend.post({ type: 'frame', captureMs, png, stream: info }, [png.buffer]);
+    } catch (error) {
+      this.inFlight -= 1;
+      this.inFlightRamBytes -= this.inFlightRam.pop() ?? 0;
+      this.notHandedOver(error);
+    }
+  }
+
+  /** LBA-REQ-110: a selected frame that could not be copied or posted to the worker is not written, and stops TDMS. */
+  private notHandedOver(error: unknown): void {
+    this.summary.framesNotWritten += 1;
+    this.stop(`a frame could not be handed to the TDMS worker: ${error instanceof Error ? error.message : String(error)}`, 'TDMS_OFFER');
   }
 
   /**
@@ -282,11 +324,12 @@ export class CaptureTdmsSink {
   /**
    * Writes tdms.json without blocking the extension host, and waits for it only until `deadline`: a drive that stalls
    * leaves the summary's reason as TDMS_SUMMARY, and a write that lands later holds the summary without it. A failure
-   * is kept in summaryError whether or not TDMS had stopped already.
+   * is kept in summaryError whether or not TDMS had stopped already. tdms.json is never written through what is at its
+   * name (replaceFile): a link there is replaced, and the file it names is left as it was.
    */
   private async writeSummary(deadline: number): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
-    const written = fsp.writeFile(path.join(this.runDir, CAPTURE_TDMS_FILE), `${JSON.stringify(this.summary, null, 2)}\n`)
+    const written = replaceFile(path.join(this.runDir, CAPTURE_TDMS_FILE), `${JSON.stringify(this.summary, null, 2)}\n`)
       .then(() => undefined, (error: Error) => error.message);
     const late = new Promise<string>((resolve) => {
       timer = setTimeout(() => resolve(`the drive did not finish within the ${(2 * this.finishTimeoutMs) / 1000} s Stop waits for TDMS`), Math.max(0, deadline - monotonicMs()));

@@ -1591,7 +1591,8 @@ try {
       const streaming = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: live.writer });
       for (const frame of sized.slice(0, 2)) streaming.write(frame);
       let onDisk = [];
-      for (let tries = 0; tries < 400 && onDisk.length < 3; tries += 1) {
+      // The appended lines can be read before appendFile's promise settles and the ring counts them as written.
+      for (let tries = 0; tries < 400 && (onDisk.length < 3 || streaming.stats().packetsWaiting > 0); tries += 1) {
         await new Promise((resolve) => setTimeout(resolve, 5));
         onDisk = existsSync(join(ringDir, 'frames.jsonl')) ? readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
       }
@@ -1854,8 +1855,9 @@ try {
       writeFileSync(join(summaryRun, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
       await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
       const summaryLines = outputLines.slice(linesBeforeSummary);
+      // tdms.json is renamed into place, which fails over a folder with EISDIR on Linux and EPERM on Windows.
       assert(summaryLines.some((line) => /^TDMS: 0 frame\(s\) .*; stopped early: PNG is 16x16, 8-bit colour type 3/.test(line))
-        && summaryLines.some((line) => /^TDMS: tdms\.json could not be written: EISDIR/.test(line)),
+        && summaryLines.some((line) => /^TDMS: tdms\.json could not be written: (EISDIR|EPERM)\b/.test(line)),
       `both why TDMS stopped and why tdms.json could not be written are in the Output channel (got ${JSON.stringify(summaryLines.filter((line) => line.startsWith('TDMS')))})`);
 
       // A series whose index.json cannot be written at Stop is named in the Output channel and in tdms.json, and its

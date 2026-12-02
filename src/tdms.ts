@@ -346,7 +346,11 @@ export class TdmsVerifyError extends Error {
   readonly code = 'TDMS_VERIFY';
 }
 
-/** The file calls the writer makes; tests replace them to simulate short writes and failing drives. */
+/**
+ * The file calls the writer makes; tests replace them to simulate short writes and failing drives. `open` creates a new
+ * file and fails if anything (a file or a link) is already at its name, so the writer never writes through a file it did
+ * not create.
+ */
 export interface TdmsFileIo {
   open(file: string): number;
   write(fd: number, data: Uint8Array, offset: number, length: number, position: number): number;
@@ -357,7 +361,8 @@ export interface TdmsFileIo {
 }
 
 export const nodeTdmsFileIo: TdmsFileIo = {
-  open: (file) => openSync(file, 'w+'),
+  // 'wx+': created here or not at all (EEXIST), never truncating a file or following a link already at the name.
+  open: (file) => openSync(file, 'wx+'),
   write: (fd, data, offset, length, position) => writeSync(fd, data, offset, length, position),
   read: (fd, data, offset, length, position) => readSync(fd, data, offset, length, position),
   sync: (fd) => fsyncSync(fd),
@@ -641,7 +646,8 @@ export class TdmsSeriesWriter {
         this.writeAll(indexFd, this.header.index, 0);
       }
     } catch (error) {
-      // Each file is closed and removed on its own; the error that stopped the split is the one thrown.
+      // Each file this writer created is closed and removed on its own; a file that was already at the index's name,
+      // which made its open fail, is not this writer's and stays. The error that stopped the split is the one thrown.
       const failed: string[] = [];
       const attempt = (what: string, step: () => void): void => {
         try {
@@ -654,7 +660,7 @@ export class TdmsSeriesWriter {
       attempt(`closing ${name}`, () => this.io.close(fd));
       if (indexFd !== undefined) attempt(`closing ${name}_index`, () => this.io.close(indexFd as number));
       attempt(`removing ${name}`, () => rmSync(file, { force: true }));
-      attempt(`removing ${name}_index`, () => rmSync(`${file}_index`, { force: true }));
+      if (indexFd !== undefined) attempt(`removing ${name}_index`, () => rmSync(`${file}_index`, { force: true }));
       if (failed.length > 0 && error instanceof Error) error.message += `; cleaning up the split also failed (${failed.join('; ')})`;
       throw error;
     }
@@ -701,7 +707,7 @@ export class TdmsSeriesWriter {
         rmSync(split.path, { force: true });
         rmSync(`${split.path}_index`, { force: true });
       } catch {
-        /* it is out of index.json either way, and the next split with its number starts it afresh */
+        /* it is out of index.json either way; a file left at its name makes the next split's exclusive open fail */
       }
       return undefined;
     }
@@ -751,15 +757,36 @@ function writeManifestSync(dir: string, manifest: TdmsSeriesManifest): void {
 }
 
 /**
- * The index.json in `dir`, or undefined when there is none or it is not a whole manifest. Any other failure to read
- * it (EIO, EACCES) is thrown, so a published series is never taken for one that has none.
+ * The index.json in `dir`, or undefined when there is none, it is not a whole manifest, or it is not the series' own:
+ * a hard or symbolic link (it could name another series' index.json), or a file replaced while it was opened. It is
+ * read without following a link (O_NOFOLLOW where the platform has it), through a read-only handle checked to be the
+ * file checked (same inode). Any other failure to read it (EIO, EACCES) is thrown, so a published series is never
+ * taken for one that has none. `stop` is called before the check, the open, the handle's check and the read, and
+ * throws to end it.
  */
-export async function readTdmsManifest(dir: string): Promise<TdmsSeriesManifest | undefined> {
+export async function readTdmsManifest(dir: string, stop: () => void = () => undefined): Promise<TdmsSeriesManifest | undefined> {
+  const file = path.join(dir, TDMS_MANIFEST_FILE);
   let text: string;
   try {
-    text = await fsp.readFile(path.join(dir, TDMS_MANIFEST_FILE), 'utf8');
+    stop();
+    const checked = await fsp.lstat(file, { bigint: true });
+    // A folder can be neither read nor replaced by the new index.json, so recovery fails before it changes any file.
+    if (checked.isDirectory()) throw Object.assign(new Error(`EISDIR: illegal operation on a directory, read '${file}'`), { code: 'EISDIR' });
+    if (!ownFile(checked)) return undefined;
+    stop();
+    const handle = await fsp.open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      stop();
+      const opened = await handle.stat({ bigint: true });
+      if (!ownFile(opened) || opened.ino !== checked.ino) return undefined;
+      stop();
+      text = await handle.readFile('utf8');
+    } finally {
+      await handle.close();
+    }
   } catch (error) {
-    if (isMissing(error)) return undefined;
+    // ELOOP: it became a symbolic link between the check and the open.
+    if (isMissing(error) || (error as NodeJS.ErrnoException).code === 'ELOOP') return undefined;
     throw error;
   }
   try {
@@ -860,18 +887,20 @@ async function openOwnFile(file: string, stop: () => void): Promise<{ handle: Fi
 }
 
 /**
- * LBA-REQ-110: the manifest of a series whose writer died before finish. A whole index.json is returned as it is.
- * Otherwise index.journal.jsonl is replayed up to its first line that is not a whole record of the writer's: a closed split stays if it and its
- * index have the sizes journaled; an open split is cut back to its last journaled frame and hashed, or left out with its frames
- * if it is shorter or a frame's pixels do not read back with their journaled SHA-256; a frame at an offset below its
- * split's journaled length means the split's number was taken
- * again, so the earlier frames of that number are left out. Split files left out are removed, index.json is written
- * with the paths of the files in `dir` (to a new file renamed over it, never through a link at its name) and the
- * journal removed once it is in place; a temporary index.json file that a writer which died while finishing left is
- * removed. Only a missing file, a size other than journaled or
- * pixels that do not match leave a split out: any other failure to read or change a file (EIO, EACCES) is thrown,
- * and so is a journal or index.json that cannot be read, before the split files are removed. Reading is asynchronous
- * and chunked; `aborted` is checked before each read, the journal and index.json included, and each change on the drive, and stops
+ * LBA-REQ-110: the manifest of a series whose writer died before finish. A whole index.json of the series' own
+ * (readTdmsManifest: not a link) is returned as it is. Otherwise index.journal.jsonl is replayed up to its first line
+ * that is not a whole record of the writer's: a closed split stays if it and its index have the sizes journaled; an
+ * open split is cut back to its last journaled frame and hashed, or left out with its frames if it is shorter or a
+ * frame's pixels do not read back with their journaled SHA-256; a frame at an offset below its split's journaled
+ * length means the split's number was taken again, so the earlier frames of that number are left out. index.json is
+ * written with the paths of the files in `dir` (to a new file renamed over it, never through a link at its name). Only
+ * once it is in place are the split
+ * files left out, and any temporary index.json file that a writer which died while finishing left, removed, then the
+ * journal; a stop or a failed removal ends that clean-up, and the manifest published is still returned. Only a missing
+ * file, a size other than journaled or pixels that do not match leave a split out: any other failure to read or change
+ * a file (EIO, EACCES) before index.json is in place is thrown, and so is a journal or index.json that cannot be read,
+ * and no file is removed. Reading is asynchronous and chunked; `aborted` is checked before each read, the journal and
+ * index.json included, and each change on the drive, the temporary index.json's write and sync included, and stops
  * recovery there.
  * Records are taken by the split name they end in, with either platform's separators; replay stops at a record naming
  * no split of the writer's. Split files are checked without following a link, and an open split and its index are read
@@ -885,8 +914,7 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   };
   stop();
   const names = await fsp.readdir(dir);
-  stop();
-  const published = await readTdmsManifest(dir);
+  const published = await readTdmsManifest(dir, stop);
   if (published) return published;
   let text = '';
   try {
@@ -985,10 +1013,6 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     }
   }
   splits.sort((a, b) => (a.SplitPath < b.SplitPath ? -1 : 1));
-  const kept = new Set(splits.map((split) => split.SplitPath));
-  for (const name of names.filter((n) => SPLIT_FILE.test(n) || MANIFEST_TEMP_FILE.test(n))) {
-    if (!kept.has(name.replace(/_index$/, ''))) await change(() => fsp.rm(path.join(dir, name), { force: true }));
-  }
   const manifest: TdmsSeriesManifest = {
     NorthStarPath: '',
     Frames: frames.map((frame) => ({ ...frame, SplitPath: local(frame.SplitPath) })),
@@ -1000,7 +1024,10 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     await change(async () => {
       const handle = await fsp.open(temp, 'wx');
       try {
+        // A stop while the open, or the write, was pending writes, and syncs, nothing more.
+        stop();
         await handle.writeFile(manifestText(manifest));
+        stop();
         await handle.sync();
       } finally {
         await handle.close();
@@ -1011,6 +1038,17 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await fsp.rm(temp, { force: true }).catch(() => undefined);
     throw error;
   }
-  await change(() => fsp.rm(path.join(dir, TDMS_JOURNAL_FILE), { force: true }));
+  // index.json is in place, so the series is recovered: only now are the split files left out, and the temporary
+  // index.json files of a writer that died while finishing, removed, then the journal. A stop or a failed removal ends
+  // the clean-up there and leaves the rest, which no reader takes (index.json does not name them).
+  try {
+    const kept = new Set(splits.map((split) => split.SplitPath));
+    for (const name of names.filter((n) => SPLIT_FILE.test(n) || MANIFEST_TEMP_FILE.test(n))) {
+      if (!kept.has(name.replace(/_index$/, ''))) await change(() => fsp.rm(path.join(dir, name), { force: true }));
+    }
+    await change(() => fsp.rm(path.join(dir, TDMS_JOURNAL_FILE), { force: true }));
+  } catch {
+    /* a later recovery returns this index.json as it is */
+  }
   return manifest;
 }
