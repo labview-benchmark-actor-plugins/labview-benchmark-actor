@@ -19,7 +19,8 @@
  * split, so a writer that dies before it finishes (its worker crashed) can be recovered by recoverTdmsSeries.
  */
 import { createHash, type Hash } from 'node:crypto';
-import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, promises as fsp, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { type BigIntStats, closeSync, constants as fsConstants, fsyncSync, ftruncateSync, mkdirSync, openSync, promises as fsp, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import * as path from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { nodeCaptureStorageProbe } from './captureStorage';
@@ -737,53 +738,89 @@ export async function readTdmsManifest(dir: string): Promise<TdmsSeriesManifest 
 }
 
 /**
- * Reads `length` bytes of a split once, a chunk at a time: returns its SHA-256, and whether each of `frames` holds
- * the pixels journaled for it. `stop` is called before each read, and throws to end it.
+ * Reads `length` bytes of the split open as `handle` once, a chunk at a time: returns its SHA-256, and whether each of
+ * `frames` holds the pixels journaled for it. `stop` is called before each read, and throws to end it.
  */
 async function readBackSplit(
-  file: string,
+  handle: FileHandle,
+  name: string,
   length: number,
   frames: TdmsFrameEntry[],
-  stop: () => void = () => undefined,
+  stop: () => void,
 ): Promise<{ sha256Hex: string; framesMatch: boolean }> {
-  stop();
-  const handle = await fsp.open(file, 'r');
-  try {
-    const whole = createHash('sha256');
-    const ordered = [...frames].sort((a, b) => a.AbsoluteByteOffset - b.AbsoluteByteOffset);
-    const pixels = new Map<number, Hash>();
-    let next = 0;
-    let framesMatch = true;
-    const chunk = Buffer.allocUnsafe(Math.max(1, Math.min(length, TDMS_IO_CHUNK_BYTES)));
-    for (let done = 0; done < length;) {
-      stop();
-      const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, length - done), done);
-      if (!(bytesRead > 0)) throw new TdmsVerifyError(`${path.basename(file)} ended at byte ${done} of ${length}`);
-      const end = done + bytesRead;
-      whole.update(chunk.subarray(0, bytesRead));
-      for (let i = next; i < ordered.length && ordered[i].AbsoluteByteOffset < end; i += 1) {
-        const frame = ordered[i];
-        const frameEnd = frame.AbsoluteByteOffset + frame.ByteLength;
-        const from = Math.max(frame.AbsoluteByteOffset, done);
-        const to = Math.min(frameEnd, end);
-        const hash = pixels.get(i) ?? createHash('sha256');
-        pixels.set(i, hash);
-        if (to > from) hash.update(chunk.subarray(from - done, to - done));
-        if (frameEnd <= end) {
-          framesMatch &&= hash.digest('hex').toUpperCase() === frame.PixelSha256Hex;
-          pixels.delete(i);
-          next = i + 1;
-        }
+  const whole = createHash('sha256');
+  const ordered = [...frames].sort((a, b) => a.AbsoluteByteOffset - b.AbsoluteByteOffset);
+  const pixels = new Map<number, Hash>();
+  let next = 0;
+  let framesMatch = true;
+  const chunk = Buffer.allocUnsafe(Math.max(1, Math.min(length, TDMS_IO_CHUNK_BYTES)));
+  for (let done = 0; done < length;) {
+    stop();
+    const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, length - done), done);
+    if (!(bytesRead > 0)) throw new TdmsVerifyError(`${name} ended at byte ${done} of ${length}`);
+    const end = done + bytesRead;
+    whole.update(chunk.subarray(0, bytesRead));
+    for (let i = next; i < ordered.length && ordered[i].AbsoluteByteOffset < end; i += 1) {
+      const frame = ordered[i];
+      const frameEnd = frame.AbsoluteByteOffset + frame.ByteLength;
+      const from = Math.max(frame.AbsoluteByteOffset, done);
+      const to = Math.min(frameEnd, end);
+      const hash = pixels.get(i) ?? createHash('sha256');
+      pixels.set(i, hash);
+      if (to > from) hash.update(chunk.subarray(from - done, to - done));
+      if (frameEnd <= end) {
+        framesMatch &&= hash.digest('hex').toUpperCase() === frame.PixelSha256Hex;
+        pixels.delete(i);
+        next = i + 1;
       }
-      done = end;
     }
-    return { sha256Hex: whole.digest('hex').toUpperCase(), framesMatch: framesMatch && next === ordered.length };
-  } finally {
-    await handle.close();
+    done = end;
   }
+  return { sha256Hex: whole.digest('hex').toUpperCase(), framesMatch: framesMatch && next === ordered.length };
 }
 
 const SPLIT_FILE = /^images-\d+\.tdms(?:_index)?$/;
+const SPLIT_NAME = /^images-\d+\.tdms$/;
+
+/**
+ * The split name a journal record names, read with either platform's separators, so a series journaled on Windows is
+ * recovered on Linux and the other way round; undefined when it is not a name the writer gives its splits.
+ */
+const splitNameOf = (splitPath: string): string | undefined => {
+  const name = splitPath.split(/[\\/]/).pop() ?? '';
+  return SPLIT_NAME.test(name) ? name : undefined;
+};
+
+/** A file of the series' own: a regular file (not a link) with no other name. */
+const ownFile = (stats: BigIntStats): boolean => stats.isFile() && stats.nlink === 1n;
+
+/**
+ * Opens a split file of the series to read and cut back without following a link (O_NOFOLLOW where the platform has
+ * it): the file must be a regular file with one link, and the file opened the one checked (same inode). A link, a
+ * file with another name, or one replaced while it was opened is a TdmsVerifyError; a missing one throws ENOENT.
+ */
+async function openOwnFile(file: string, stop: () => void): Promise<{ handle: FileHandle; size: number }> {
+  const name = path.basename(file);
+  stop();
+  const checked = await fsp.lstat(file, { bigint: true });
+  if (!ownFile(checked)) throw new TdmsVerifyError(`${name} is not a regular file of the series' own (a link, or a file with another name)`);
+  stop();
+  let handle: FileHandle;
+  try {
+    handle = await fsp.open(file, fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') throw new TdmsVerifyError(`${name} became a link while it was opened`);
+    throw error;
+  }
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (!ownFile(opened) || opened.ino !== checked.ino) throw new TdmsVerifyError(`${name} changed while it was opened`);
+    return { handle, size: Number(opened.size) };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
 
 /**
  * LBA-REQ-110: the manifest of a series whose writer died before finish. A whole index.json is returned as it is.
@@ -797,6 +834,10 @@ const SPLIT_FILE = /^images-\d+\.tdms(?:_index)?$/;
  * and so is a journal or index.json that cannot be read, before the split files are removed. Reading is asynchronous
  * and chunked; `aborted` is checked before each read, the journal and index.json included, and each change on the drive, and stops
  * recovery there.
+ * Records are taken by the split name they end in, with either platform's separators; replay stops at a record naming
+ * no split of the writer's. Split files are checked without following a link, and an open split and its index are read
+ * back and cut through handles on the files checked: a split file that is a link or has another name is left out, and
+ * only its name in `dir` is removed.
  * Throws when `dir` does not exist.
  */
 export async function recoverTdmsSeries(dir: string, aborted: () => boolean = () => false): Promise<TdmsSeriesManifest> {
@@ -817,6 +858,8 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     if (!isMissing(error)) throw error;
   }
   let frames: TdmsFrameEntry[] = [];
+  // Records are keyed by split name, read with either platform's separators: the folder a record names is where the
+  // series was written, not where it is now, and a series journaled on Windows can be recovered on Linux.
   // A closed split keeps the index length of its last frame: both its files are checked against the journal.
   const closed = new Map<string, { split: TdmsSplitEntry; indexLength: number | undefined }>();
   const open = new Map<string, { length: number; indexLength: number }>();
@@ -828,28 +871,36 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
       break;
     }
     if (record === undefined) break;
+    const name = splitNameOf('Frame' in record ? record.Frame.SplitPath : record.Split.SplitPath);
+    // A record that names no split of the writer's is not one of its records.
+    if (name === undefined) break;
     if ('Frame' in record) {
-      const splitPath = record.Frame.SplitPath;
-      const before = open.get(splitPath);
-      if (before && record.Frame.AbsoluteByteOffset < before.length) frames = frames.filter((frame) => frame.SplitPath !== splitPath);
-      frames.push(record.Frame);
-      open.set(splitPath, { length: record.SplitLength, indexLength: record.IndexLength });
-    } else if ('Split' in record) {
-      closed.set(record.Split.SplitPath, { split: record.Split, indexLength: open.get(record.Split.SplitPath)?.indexLength });
-      open.delete(record.Split.SplitPath);
+      const before = open.get(name);
+      if (before && record.Frame.AbsoluteByteOffset < before.length) frames = frames.filter((frame) => frame.SplitPath !== name);
+      frames.push({ ...record.Frame, SplitPath: name });
+      open.set(name, { length: record.SplitLength, indexLength: record.IndexLength });
+    } else {
+      closed.set(name, { split: { ...record.Split, SplitPath: name }, indexLength: open.get(name)?.indexLength });
+      open.delete(name);
     }
   }
   const splits: TdmsSplitEntry[] = [];
-  const leaveOut = (splitPath: string): void => {
-    frames = frames.filter((frame) => frame.SplitPath !== splitPath);
+  const leaveOut = (name: string): void => {
+    frames = frames.filter((frame) => frame.SplitPath !== name);
   };
   // Only files in `dir` are touched and published, whatever folder the journal names.
-  const local = (splitPath: string): string => path.join(dir, path.basename(splitPath));
-  const sizeOf = async (file: string): Promise<number> => {
+  const local = (name: string): string => path.join(dir, name);
+  // A closed split is only checked, never changed: its files must be the series' own, not links, and the sizes journaled.
+  const ownSizeOrMissing = async (file: string): Promise<number> => {
     stop();
-    return (await fsp.stat(file)).size;
+    try {
+      const stats = await fsp.lstat(file, { bigint: true });
+      return ownFile(stats) ? Number(stats.size) : -1;
+    } catch (error) {
+      if (isMissing(error)) return -1;
+      throw error;
+    }
   };
-  const sizeOrMissing = (file: string): Promise<number> => sizeOf(file).catch((error: unknown) => (isMissing(error) ? -1 : Promise.reject(error)));
   const change = async (make: () => Promise<void>): Promise<void> => {
     stop();
     await make();
@@ -857,24 +908,30 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   for (const { split, indexLength } of closed.values()) {
     const file = local(split.SplitPath);
     // A split closed with no frame journaled has no index length to check against: it is left out.
-    const whole = (await sizeOrMissing(file)) === split.ByteSize && (await sizeOrMissing(`${file}_index`)) === indexLength;
+    const whole = (await ownSizeOrMissing(file)) === split.ByteSize && (await ownSizeOrMissing(`${file}_index`)) === indexLength;
     if (whole) splits.push(split);
     else leaveOut(split.SplitPath);
   }
-  for (const [splitPath, lengths] of open) {
-    const file = local(splitPath);
+  for (const [name, lengths] of open) {
+    const file = local(name);
+    // An open split and its index are checked and cut back through the handles opened on them, never through a link.
+    const handles: FileHandle[] = [];
     try {
+      const split = await openOwnFile(file, stop);
+      handles.push(split.handle);
+      const index = await openOwnFile(`${file}_index`, stop);
+      handles.push(index.handle);
       // A split shorter than journaled fails its read-back below; the index is not read back, so its size is checked.
-      if ((await sizeOf(`${file}_index`)) < lengths.indexLength) throw new TdmsVerifyError(`${path.basename(file)}_index is shorter than its journaled frames`);
-      const own = frames.filter((frame) => frame.SplitPath === splitPath);
+      if (index.size < lengths.indexLength) throw new TdmsVerifyError(`${name}_index is shorter than its journaled frames`);
+      const own = frames.filter((frame) => frame.SplitPath === name);
       // The same check as the writer's read-back: a split number taken again before its new file journaled a
       // frame can be as long as the old one, with other pixels.
-      const { sha256Hex, framesMatch } = await readBackSplit(file, lengths.length, own, stop);
-      if (!framesMatch) throw new TdmsVerifyError(`${path.basename(file)} does not hold the pixels journaled for it`);
-      await change(() => fsp.truncate(file, lengths.length));
-      await change(() => fsp.truncate(`${file}_index`, lengths.indexLength));
+      const { sha256Hex, framesMatch } = await readBackSplit(split.handle, name, lengths.length, own, stop);
+      if (!framesMatch) throw new TdmsVerifyError(`${name} does not hold the pixels journaled for it`);
+      await change(() => split.handle.truncate(lengths.length));
+      await change(() => index.handle.truncate(lengths.indexLength));
       splits.push({
-        SplitPath: splitPath,
+        SplitPath: name,
         StartMs: own[0].CaptureMs,
         EndMs: own[own.length - 1].CaptureMs,
         ByteSize: lengths.length,
@@ -882,11 +939,14 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
       });
     } catch (error) {
       if (!(error instanceof TdmsVerifyError || isMissing(error))) throw error;
-      leaveOut(splitPath);
+      leaveOut(name);
+    } finally {
+      // Every handle is closed, and a failure to close one does not hide why recovery failed.
+      await Promise.allSettled(handles.map((handle) => handle.close()));
     }
   }
-  splits.sort((a, b) => (path.basename(a.SplitPath) < path.basename(b.SplitPath) ? -1 : 1));
-  const kept = new Set(splits.map((split) => path.basename(split.SplitPath)));
+  splits.sort((a, b) => (a.SplitPath < b.SplitPath ? -1 : 1));
+  const kept = new Set(splits.map((split) => split.SplitPath));
   for (const name of names.filter((n) => SPLIT_FILE.test(n))) {
     if (!kept.has(name.replace(/_index$/, ''))) await change(() => fsp.rm(path.join(dir, name), { force: true }));
   }

@@ -1391,6 +1391,15 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   let videoFile: string | undefined;
   let ring: CaptureRing | undefined;
   let tdms: CaptureTdmsSink | undefined;
+  // A capture that fails to start finishes its TDMS worker and replaces its capturing beacon with a failed one: the
+  // agent's poll must not wait on a capture that never started.
+  const failStart = async (step: string, err: unknown): Promise<void> => {
+    if (tdms) await finishCaptureTdms(tdms, output);
+    const message = err instanceof Error ? err.message : String(err);
+    await capturingBeacon;
+    await writeCaptureStatusBeacon(context.extensionUri, dir, (b) => b.buildFailedStatus({ runDir: dir, startedAt, stoppedAt: new Date().toISOString(), error: message }), output);
+    reportUiError(output, `Capture LabVIEW Launch (${step})`, err);
+  };
   try {
     if (waylandCapture) {
       const started = await startGnomeScreencast(path.join(dir, 'visible-desktop'), output);
@@ -1455,12 +1464,7 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
       });
     }
   } catch (err) {
-    if (tdms) await finishCaptureTdms(tdms, output);
-    // The capturing beacon must not outlive a capture that never started: the agent's poll would wait on it.
-    const message = err instanceof Error ? err.message : String(err);
-    await capturingBeacon;
-    await writeCaptureStatusBeacon(context.extensionUri, dir, (b) => b.buildFailedStatus({ runDir: dir, startedAt, stoppedAt: new Date().toISOString(), error: message }), output);
-    reportUiError(output, 'Capture LabVIEW Launch (screen recorder)', err);
+    await failStart('screen recorder', err);
     return;
   }
   recorder.on('error', (e) => {
@@ -1470,51 +1474,79 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
     );
   });
 
-  // 2) CPU/RAM/disk sampler.
-  const samplerCommand = resourceSamplerCommand(process.platform, resourcesFile);
-  const sampler = spawn(samplerCommand.command, samplerCommand.args,
-    samplerCommand.windowsHide ? { windowsHide: true, stdio: 'ignore' } : { stdio: 'ignore' });
+  // The recorder, ring and TDMS worker are running, and Stop reaches them only once the capture is handed over below:
+  // until then, a step that throws stops what has started and fails the start.
+  let sampler: ChildProcess | undefined;
+  let gpuSampler: GpuSampler | undefined;
+  let status: vscode.StatusBarItem | undefined;
+  let captureOwner: ActiveCapture;
+  try {
+    // 2) CPU/RAM/disk sampler.
+    const samplerCommand = resourceSamplerCommand(process.platform, resourcesFile);
+    sampler = spawn(samplerCommand.command, samplerCommand.args,
+      samplerCommand.windowsHide ? { windowsHide: true, stdio: 'ignore' } : { stdio: 'ignore' });
 
-  // 2b) GPU sampler: one-shot nvidia-smi per sample at the same cadence, stamped by nvidia-smi's own timestamp
-  // on the same epoch-ms axis; no nvidia-smi => gpu.json says why (never zeros).
-  const gpuSampler = startGpuSampler({ dir, run: nvidiaSmiRunner() });
+    // 2b) GPU sampler: one-shot nvidia-smi per sample at the same cadence, stamped by nvidia-smi's own timestamp
+    // on the same epoch-ms axis; no nvidia-smi => gpu.json says why (never zeros).
+    gpuSampler = startGpuSampler({ dir, run: nvidiaSmiRunner() });
 
-  // 3) launch LabVIEW itself.
-  if (labview) {
-    try {
-      spawn(labview, [], { detached: true, stdio: 'ignore' }).unref();
-    } catch (err) {
-      output.appendLine(`LabVIEW launch error: ${err instanceof Error ? err.message : String(err)}`);
+    // 3) launch LabVIEW itself.
+    if (labview) {
+      try {
+        spawn(labview, [], { detached: true, stdio: 'ignore' }).unref();
+      } catch (err) {
+        output.appendLine(`LabVIEW launch error: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
+
+    status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
+    status.text = desktop ? '$(debug-stop) Stop Desktop Capture' : '$(debug-stop) Stop LabVIEW Capture';
+    status.tooltip = 'Stop the LabVIEW-launch capture and open the frame correlator';
+    status.command = 'labviewBenchmarkActor.stopCapture';
+    status.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    status.show();
+
+    captureOwner = {
+      runId,
+      workload,
+      source: String(captureMetadata.source),
+      plane: process.platform === 'win32' ? 'WIN' : 'LINUX',
+      dir,
+      recorder,
+      recorderClosed,
+      recorderKind,
+      ffmpegCommand: ffmpeg,
+      framePattern,
+      videoFile,
+      ring,
+      tdms,
+      sampler,
+      gpuSampler,
+      status,
+      startedAt
+    };
+    activeCapture = captureOwner;
+  } catch (err) {
+    // Each step is tried on its own; the recorder stops first, so the ring and TDMS worker are finished with every
+    // frame it sent.
+    status?.dispose();
+    try {
+      sampler?.kill();
+    } catch {
+      /* ignore */
+    }
+    await gpuSampler?.stop().catch(() => undefined);
+    try {
+      if (recorderKind === 'gnome-video') recorder.kill('SIGINT');
+      else recorder.stdin?.write('q\n');
+    } catch {
+      /* stopRecorder kills it */
+    }
+    await stopRecorder(recorder, recorderClosed).catch(() => undefined);
+    await ring?.finish().catch((error: unknown) => output.appendLine(`capture ring: ${error instanceof Error ? error.message : String(error)}`));
+    await failStart('capture start', err);
+    return;
   }
-
-  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
-  status.text = desktop ? '$(debug-stop) Stop Desktop Capture' : '$(debug-stop) Stop LabVIEW Capture';
-  status.tooltip = 'Stop the LabVIEW-launch capture and open the frame correlator';
-  status.command = 'labviewBenchmarkActor.stopCapture';
-  status.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
-  status.show();
-
-  const captureOwner: ActiveCapture = {
-    runId,
-    workload,
-    source: String(captureMetadata.source),
-    plane: process.platform === 'win32' ? 'WIN' : 'LINUX',
-    dir,
-    recorder,
-    recorderClosed,
-    recorderKind,
-    ffmpegCommand: ffmpeg,
-    framePattern,
-    videoFile,
-    ring,
-    tdms,
-    sampler,
-    gpuSampler,
-    status,
-    startedAt
-  };
-  activeCapture = captureOwner;
   writeCaptureSessionState(captureOwner, 'capturing', undefined, output);
   output.appendLine(`capture started: ${dir} (${captureOwner.source} 12fps + CPU/RAM/disk; LabVIEW launching)${ring ? ` through a ${ringBytes / 1024 ** 2} MiB RAM ring` : ''}`);
   void vscode.window

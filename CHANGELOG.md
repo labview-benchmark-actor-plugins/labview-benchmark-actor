@@ -63,12 +63,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   split that cannot be cut back after a failed write is left out of `index.json`. Each frame read back is
   journaled, so a background thread that dies leaves series that Stop rebuilds with every frame it read back;
   a file the rebuild cannot read or change (EIO, EACCES) stops it with every file kept for a later one, and a
-  stream whose `index.json` Stop cannot write is listed in `tdms.json` (`unpublished`) and the Output with
-  its journal kept. A GPU series that cannot be finished is a warning, and Stop still stops the capture.
+  stream whose `index.json` Stop cannot write, or cannot rebuild after the thread died, is listed in `tdms.json`
+  (`unpublished`) and the Output with its journal kept. A rebuild reads split names journaled on Windows or
+  Linux, and never follows or cuts back a link: a split file that is a link or has another name is left out,
+  and only its name in the series folder is removed. A GPU series that cannot be finished is a warning, and Stop still stops the capture.
   TDMS stops with a warning, keeping the PNG capture, before the drive goes below `captureMinFreeGiB`, and
   Stop waits at most 240 s for it (120 s for the thread, 120 s to read or rebuild its series and write
   `tdms.json`). A Capture command while another capture is starting or still stopping is refused, and a
-  capture that fails to start leaves a failed
+  capture that fails to start, even after ffmpeg started, stops what it started and leaves a failed
   `capture-status.json`. `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's

@@ -235,6 +235,8 @@ const childProcessMock = {
     const streamOutput = _file === 'gjs' ? `READY:${_args.at(-1)}.mp4\n` : '[mprr] run\n';
     const piped = Array.isArray(_args) && _args.includes('image2pipe');
     if (piped && spawnMode.throwPiped) throw Object.assign(new Error('spawn EPERM'), { code: 'EPERM' });
+    // With `throwSampler`, the resource sampler (bash or powershell) throws as spawn can (EMFILE), after the recorder started.
+    if ((_file === 'bash' || _file === 'powershell') && spawnMode.throwSampler) throw Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' });
     const mkStream = (chunks) => ({ on(event, cb) { if (event === 'data') { for (const chunk of chunks) cb(chunk); } return this; } });
     const handlers = {};
     const emitClose = (signal = null) => { if (handlers.close) handlers.close(signal ? null : piped ? pipeExit.code : spawnMode.code, signal); };
@@ -1833,6 +1835,25 @@ try {
       }
       const afterEvent = await capture([png(9, 16)]);
       assert(existsSync(join(afterEvent, 'frame-00001.png')), 'the failed start left no capture active, so the next capture starts');
+
+      // A step that throws after the recorder started (the resource sampler's spawn) stops the recorder, so its frame
+      // reaches the ring and TDMS, fails the start with a failed beacon, and leaves nothing running that Stop cannot reach.
+      spawnMode.throwSampler = true;
+      const errorsBeforeSampler = errorMessages.length;
+      const infosBeforeSampler = infoMessages.length;
+      const samplerFailed = await capture([png(9, 16)], { stop: false });
+      spawnMode.throwSampler = false;
+      const samplerStatus = JSON.parse(readFileSync(join(samplerFailed, 'capture-status.json'), 'utf8'));
+      assert(errorMessages.slice(errorsBeforeSampler).some((message) => /^Capture LabVIEW Launch \(capture start\) failed: spawn EMFILE/.test(message))
+        && samplerStatus.state === 'failed' && /spawn EMFILE/.test(samplerStatus.error),
+      `a start that fails after the recorder started is reported with a failed beacon (got ${JSON.stringify([errorMessages.slice(errorsBeforeSampler), samplerStatus])})`);
+      assert(existsSync(join(samplerFailed, 'frame-00001.png')) && JSON.parse(readFileSync(join(samplerFailed, 'ring.json'), 'utf8')).framesWritten === 1
+        && JSON.parse(readFileSync(join(samplerFailed, 'tdms.json'), 'utf8')).framesWritten === 1 && !existsSync(join(samplerFailed, 'capture.json')),
+      'the recorder is stopped and the ring and TDMS worker are finished with its frame');
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      assert(infoMessages.slice(infosBeforeSampler).includes('No LabVIEW capture is running.'), 'no capture is left half-started');
+      const afterSampler = await capture([png(9, 16)]);
+      assert(existsSync(join(afterSampler, 'frame-00001.png')), 'and the next capture starts');
 
       // LBA-REQ-110: a second Capture while the first is still starting (ffmpeg not yet spawned) is refused, not started twice.
       let announce;

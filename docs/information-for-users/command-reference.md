@@ -112,7 +112,8 @@ Next to the stream folders:
   TDMS's RAM), the bytes written, the slowest decode and write, each stream's folder, size, frames, splits,
   bytes, first and last capture time (`firstCaptureMs`, `lastCaptureMs`) and the first split its
   `index.json` lists (`firstSplitPath`), the folder and error of each stream whose `index.json` could not be
-  written at Stop (`unpublished`; its `index.journal.jsonl` stays there for a later rebuild), and why TDMS
+  written at Stop, or rebuilt after the background thread died (`unpublished`; its `index.journal.jsonl` stays
+  there for a later rebuild), and why TDMS
   stopped, if it did.
 - `frames.jsonl` (in the run folder) holds a stream header (`"record": "stream"` with the stream number,
   width, height, bit depth, colour type, interlace and first frame) just before the first frame of each

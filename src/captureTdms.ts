@@ -76,7 +76,7 @@ export interface CaptureTdmsSummary {
    * byte counts above are the totals of these series.
    */
   streams: TdmsStreamResult[];
-  /** The series whose index.json could not be written, with why: their journals stay for recovery. */
+  /** The series whose index.json could not be written, or whose recovery failed, with why: their journals stay for recovery. */
   unpublished: TdmsUnpublished[];
   /** Why TDMS stopped before the capture ended, or null. */
   stopped: string | null;
@@ -247,7 +247,8 @@ export class CaptureTdmsSink {
     const exited = await this.closeBackend(workerDeadline);
     // A worker that died never wrote its index.json files: recover them from their journals, once it is known to have
     // exited. One that may still be writing has only the index.json files it has published read.
-    const streams = reply.streams ?? (await this.salvage(this.workerGone && exited));
+    const salvaged = reply.streams === undefined ? await this.salvage(this.workerGone && exited) : { streams: reply.streams, unpublished: [] };
+    const streams = salvaged.streams;
     // Count what the series hold: a torn split's frames were written, then left out of index.json, and a frame the
     // worker wrote but could not acknowledge before it died is in its recovered series.
     const held = streams.reduce((sum, stream) => sum + stream.frames, 0);
@@ -256,7 +257,7 @@ export class CaptureTdmsSink {
     this.summary.bytesWritten = streams.reduce((sum, stream) => sum + stream.bytes, 0);
     this.summary.splits = streams.reduce((sum, stream) => sum + stream.splits, 0);
     this.summary.streams = streams;
-    this.summary.unpublished = reply.unpublished ?? [];
+    this.summary.unpublished = [...(reply.unpublished ?? []), ...salvaged.unpublished];
     const bounded = streams.filter((stream) => stream.firstCaptureMs !== null);
     this.summary.firstCaptureMs = bounded.length > 0 ? Math.min(...bounded.map((stream) => stream.firstCaptureMs as number)) : null;
     this.summary.lastCaptureMs = bounded.length > 0 ? Math.max(...bounded.map((stream) => stream.lastCaptureMs as number)) : null;
@@ -324,11 +325,14 @@ export class CaptureTdmsSink {
   /**
    * The series of each stream the worker was sent frames of, in stream order: recovered from its journal when the
    * worker is gone, else only an index.json already written. Takes no longer than the finish timeout; a series that
-   * cannot be read is left out, and one with no folder had no frame written. Once the time is up no other stream is
-   * started and recovery stops before its next read or change on the drive.
+   * cannot be read is left out, and one with no folder had no frame written. A series whose recovery fails is listed
+   * in `unpublished` with its folder and why, its journal kept; one with no folder, or whose recovery the deadline
+   * stopped, is not. Once the time is up no other stream is started and recovery stops before its next read or change
+   * on the drive.
    */
-  private async salvage(recover: boolean): Promise<TdmsStreamResult[]> {
+  private async salvage(recover: boolean): Promise<{ streams: TdmsStreamResult[]; unpublished: TdmsUnpublished[] }> {
     const found: TdmsStreamResult[] = [];
+    const failed: TdmsUnpublished[] = [];
     let aborted = false;
     const work = (async () => {
       for (const info of [...this.posted.values()].sort((a, b) => a.stream - b.stream)) {
@@ -337,8 +341,10 @@ export class CaptureTdmsSink {
         try {
           const manifest = recover ? await recoverTdmsSeries(dir, () => aborted) : await readTdmsManifest(dir);
           if (manifest && !aborted) found.push(tdmsStreamResult(info, dir, manifest));
-        } catch {
-          /* left out: its frames count as not written */
+        } catch (error) {
+          // Left out: its frames count as not written. A recovery the deadline stopped fails after the list is returned.
+          const missing = (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+          if (recover && !missing) failed.push({ dir, error: `recovery failed: ${error instanceof Error ? error.message : String(error)}` });
         }
       }
     })();
@@ -346,7 +352,7 @@ export class CaptureTdmsSink {
     await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, this.finishTimeoutMs); })]);
     clearTimeout(timer);
     aborted = true;
-    return found.slice();
+    return { streams: found.slice(), unpublished: failed.slice() };
   }
 
   private crash(error: Error): void {

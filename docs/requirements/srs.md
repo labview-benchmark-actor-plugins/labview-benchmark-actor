@@ -3509,15 +3509,23 @@ progressively.
     file that is missing, of another size or that fails these checks is left out: any other failure to read the
     journal, `index.json` or a split, or to change a file (EIO, EACCES), fails recovery and leaves the files for
     a later one, and an `index.json` that cannot be read is never taken for a missing one. Recovery touches and
-    publishes only files in the series folder, whatever folder the journal names, and it checks whether it was
-    stopped before each read (listing the folder, reading `index.json` and the journal, each `stat`, read-back
-    open and read-back chunk) and each cut,
+    publishes only files in the series folder, whatever folder the journal names: a record's split is taken by
+    the name it ends in, read with either platform's separators (a series journaled on Windows is recovered on
+    Linux and the other way round), and the replay also stops at a record naming no split of the writer's.
+    Split files are checked with `lstat`, never through a link, and an open split and its index are read back
+    and cut through handles on the files checked (opened without following a link where the platform can, and
+    checked to be the file seen): a split file that is a link or has another name is left out with its frames,
+    and only its name in the series folder is removed, never the file it names. Recovery checks whether it was
+    stopped before each read (listing the folder, reading `index.json` and the journal, each `lstat`, open and
+    read-back chunk) and each cut,
     removal and write, so a stopped recovery reads no further and leaves the journal for a later one.
   - The first frame TDMS cannot take, a full drive or a worker that dies stops TDMS once, with a warning that
     the PNG capture goes on; the capture itself is unaffected. A recorder that cannot start, whether `spawn`
     throws or ffmpeg emits `error` (a missing ffmpeg), still finishes the worker and replaces the run's
     capturing beacon with a failed one (`capture-status.json`), and a worker that cannot start warns and leaves
-    the PNG capture as it is. A second Capture command while one is starting or running is refused with a
+    the PNG capture as it is. A step that fails after the recorder started (the resource or GPU sampler, or the
+    status bar item) stops the recorder, finishes the ring and the worker with every frame it sent and fails
+    the start the same way, so no capture is left running that Stop cannot reach. A second Capture command while one is starting or running is refused with a
     warning, so two captures never share the ring's RAM or a TDMS worker; so is a Capture while the last one
     is still stopping, with a warning of its own, and a second Stop then says the capture is already stopping.
   - Stop finishes TDMS after the ring (also when the ring fails, and also when the GPU series cannot be
@@ -3526,10 +3534,11 @@ progressively.
     while PNG frames waited for the drive, skipped to stay within its RAM and not written, splits, bytes,
     first and last capture time, slowest decode and write, each stream in stream order with the frames, bytes,
     first and last capture time and first split its `index.json` holds, the streams whose `index.json` could not
-    be written with their error, and why and with which code TDMS stopped, or
+    be written or recovered with their error, and why and with which code TDMS stopped, or
     null). The frames written, bytes, splits and capture times are those the streams' `index.json` files hold.
     When the worker dies, Stop recovers the series of every stream it sent frames to from their journals, once
-    the worker's shutdown confirms that it exited. The worker has 120 s to finish and exit: Stop waits for its
+    the worker's shutdown confirms that it exited; a series whose recovery fails is listed in `unpublished`
+    (`recovery failed:` and why) with its journal kept, unless its folder is missing or the deadline stopped it. The worker has 120 s to finish and exit: Stop waits for its
     shutdown only until then, also after a reply. A worker that has not finished, or whose shutdown has not
     confirmed that it exited, within 120 s is given up on: Stop does not wait for it to close, its later
     replies change nothing, and only the `index.json` files it has published count, while the other series
@@ -3539,7 +3548,7 @@ progressively.
     it is not), so Stop waits at most 240 s for TDMS. The Output channel gives the counts and, for each stream
     with a frame, the path of the first split its `index.json` lists, to open in Measurement Data Viewer.
 - Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). A hundred and
-  thirty-four mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+  fifty-two mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
   tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start; and, from the PR #7
@@ -3584,7 +3593,14 @@ progressively.
   checked, a frame line without its pixel SHA-256, a whole byte length or the index length, a split line
   without its SHA-256, the worker not listing a stream it could not publish or listing it only while TDMS
   runs, the sink dropping that list, the Output not naming it, a GPU series that cannot be finished failing
-  Stop, and dropping its warning.
+  Stop, and dropping its warning; and, from its seventh round, reading split names with POSIX separators
+  only, replaying a record that names a file that is not a split or replaying past one, taking a split file
+  with another name or a closed split that is not the series' own, following a link to a closed or an open
+  split, keeping an open split replaced while it was opened, no stop check before opening a split, not
+  listing a series whose recovery failed or listing one with no folder or one
+  only read, the sink dropping that list, a start that fails after the recorder started not being caught,
+  not stopping the recorder, not finishing the ring or not failing the start then, and not finishing TDMS
+  when a start fails.
 
 ### LBA-REQ-111: Capture frames are separated into streams, each announced by a short header
 
