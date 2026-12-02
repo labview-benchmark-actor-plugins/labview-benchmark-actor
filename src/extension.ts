@@ -1550,8 +1550,16 @@ async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.
   } catch {
     /* ignore */
   }
-  const gpuHeader = await cap.gpuSampler.stop();
-  output.appendLine(`GPU series: ${JSON.stringify({ available: gpuHeader.available, reason: gpuHeader.reason, gpus: gpuHeader.gpus, sampleCount: gpuHeader.sampleCount })}`);
+  // A GPU series that cannot be finished is a warning: the recorder, ring and TDMS worker are still stopped below, as
+  // Stop has already let go of the capture.
+  try {
+    const gpuHeader = await cap.gpuSampler.stop();
+    output.appendLine(`GPU series: ${JSON.stringify({ available: gpuHeader.available, reason: gpuHeader.reason, gpus: gpuHeader.gpus, sampleCount: gpuHeader.sampleCount })}`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    output.appendLine(`GPU series: gpu.json could not be finished (${message}); the capture stops without it`);
+    void vscode.window.showWarningMessage(`The GPU series (gpu.json) could not be finished: ${message}. The capture stops without it.`);
+  }
   // Finalize the active recorder before assembling its frames: the ring is finished only after the recorder has
   // closed, so every frame it wrote to its stdout is in the ring (LBA-REQ-109).
   try {
@@ -1643,6 +1651,9 @@ async function finishCaptureTdms(sink: CaptureTdmsSink, output: vscode.OutputCha
     output.appendLine(
       `TDMS: review ${stream.firstSplitPath} (stream ${stream.stream}, ${stream.width}x${stream.height}) in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`,
     );
+  }
+  for (const failure of tdms.unpublished) {
+    output.appendLine(`TDMS: index.json could not be written in ${failure.dir} (${failure.error}); its index.journal.jsonl stays there for recovery.`);
   }
 }
 

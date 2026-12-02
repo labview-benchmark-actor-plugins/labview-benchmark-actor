@@ -45,7 +45,13 @@ export type TdmsRequest =
 export type TdmsResponse =
   | { type: 'frame'; captureMs: number; ok: true; bytes: number; decodeMs: number; writeMs: number }
   | { type: 'frame'; captureMs: number; ok: false; error?: string; code?: string }
-  | { type: 'finished'; frames: number; splits: number; bytes: number; streams: TdmsStreamResult[]; error?: string };
+  | { type: 'finished'; frames: number; splits: number; bytes: number; streams: TdmsStreamResult[]; unpublished: TdmsUnpublished[]; error?: string };
+
+/** A series whose index.json could not be written: its journal stays in `dir` for recovery. */
+export interface TdmsUnpublished {
+  dir: string;
+  error: string;
+}
 
 const describe = (error: unknown): { error: string; code?: string } => {
   const { message, code } = error as { message: string; code?: unknown };
@@ -77,6 +83,7 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
   return (message) => {
     if (message.type === 'finish') {
       const streams: TdmsStreamResult[] = [];
+      const unpublished: TdmsUnpublished[] = [];
       let error = stopped?.error;
       // Streams are reported by number: a stream whose first frames were deferred can open its series after a later one.
       for (const writer of [...series.values()].sort((a, b) => (a.stream as TdmsStreamInfo).stream - (b.stream as TdmsStreamInfo).stream)) {
@@ -85,11 +92,14 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
           streams.push(tdmsStreamResult(writer.stream as TdmsStreamInfo, writer.dir, writer.finish()));
           error ??= writer.closeFailure;
         } catch (finishError) {
-          error ??= describe(finishError).error;
+          // Listed even when TDMS had already stopped, so the folders whose journals still need recovery are named.
+          const failure = describe(finishError).error;
+          unpublished.push({ dir: writer.dir, error: failure });
+          error ??= failure;
         }
       }
       const total = (key: 'frames' | 'splits' | 'bytes'): number => streams.reduce((sum, stream) => sum + stream[key], 0);
-      post({ type: 'finished', frames: total('frames'), splits: total('splits'), bytes: total('bytes'), streams, ...(error === undefined ? {} : { error }) });
+      post({ type: 'finished', frames: total('frames'), splits: total('splits'), bytes: total('bytes'), streams, unpublished, ...(error === undefined ? {} : { error }) });
       return;
     }
     if (!stopped) {

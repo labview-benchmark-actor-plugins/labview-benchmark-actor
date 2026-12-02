@@ -1082,6 +1082,29 @@ try {
         execFileHandler = savedClipHandler;
         inputQueue.push(...pendingInputs);
       }
+
+      // A GPU series that cannot be finished (gpu.json turned into a folder) warns, and Stop still ends the capture.
+      const beforeGpuRun = new Set(readdirSync(captureRoot));
+      await desktopCommand.handler();
+      const gpuRun = join(captureRoot, readdirSync(captureRoot).find((name) => !beforeGpuRun.has(name)));
+      for (let waited = 0; !existsSync(join(gpuRun, 'gpu.json')) && waited < 5000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
+      rmSync(join(gpuRun, 'gpu.json'));
+      mkdirSync(join(gpuRun, 'gpu.json'));
+      writeFileSync(join(gpuRun, 'frame-00001.png'), image);
+      writeFileSync(join(gpuRun, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+      const warningsBeforeGpu = warnMessages.length;
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      const gpuWarnings = warnMessages.slice(warningsBeforeGpu);
+      assert(gpuWarnings.some((message) => /^The GPU series \(gpu\.json\) could not be finished: EISDIR.*\. The capture stops without it\.$/.test(message)),
+        `a GPU series that cannot be finished warns (got ${JSON.stringify(gpuWarnings)})`);
+      assert(outputLines.some((line) => /^GPU series: gpu\.json could not be finished \(EISDIR.*\); the capture stops without it$/.test(line)), 'and says so in the Output channel');
+      const gpuBeacon = JSON.parse(readFileSync(join(gpuRun, 'active-capture-session.json'), 'utf8'));
+      const gpuRecord = JSON.parse(readFileSync(join(gpuRun, 'capture.json'), 'utf8'));
+      assert(gpuBeacon.state === 'stopped' && /gpu\.json unreadable/.test(gpuRecord.gpu.reason) && gpuRecord.frameCount === 1,
+        `the capture is still stopped and assembled, with the GPU series marked unreadable (got ${JSON.stringify([gpuBeacon.state, gpuRecord.gpu])})`);
+      const infosBeforeSecondStop = infoMessages.length;
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      assert(infoMessages.slice(infosBeforeSecondStop).includes('No LabVIEW capture is running.'), 'a second Stop finds no capture left running');
     } finally {
       delete configStore.labviewPath;
       delete configStore.ffmpegPath;
@@ -1770,6 +1793,21 @@ try {
       assert(stoppedJson.stoppedCode === 'TDMS_WRITE' && stoppedJson.framesWritten === 0 && existsSync(join(stopped, 'frame-00002.png'))
         && JSON.parse(readFileSync(join(stopped, 'capture.json'), 'utf8')).frameCount === 2,
       `the PNG capture keeps both frames after TDMS stops (got ${JSON.stringify(stoppedJson)})`);
+
+      // A series whose index.json cannot be written at Stop is named in the Output channel and in tdms.json, and its
+      // journal stays for recovery. The recorder sends its frames when asked to stop, so the series folder is made
+      // first, with a folder where index.json goes.
+      const unpublishedRun = await capture([png(9, 16)], { stop: false });
+      const unpublishedStream = join(unpublishedRun, 'tdms', 'stream-0-16x16');
+      const unpublishedJournal = join(unpublishedStream, 'index.journal.jsonl');
+      mkdirSync(join(unpublishedStream, 'index.json'), { recursive: true });
+      writeFileSync(join(unpublishedRun, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      const unpublishedLine = outputLines.find((line) => line.startsWith(`TDMS: index.json could not be written in ${unpublishedStream} (EISDIR`));
+      const unpublishedJson = JSON.parse(readFileSync(join(unpublishedRun, 'tdms.json'), 'utf8'));
+      assert(unpublishedLine?.endsWith('); its index.journal.jsonl stays there for recovery.') && unpublishedJson.unpublished[0]?.dir === unpublishedStream
+        && existsSync(unpublishedJournal),
+      `a series left unpublished is named with its journal kept (got ${JSON.stringify([unpublishedLine, unpublishedJson.unpublished])})`);
 
       // ffmpeg that cannot be started still closes the TDMS worker and leaves its summary.
       spawnMode.throwPiped = true;

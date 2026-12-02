@@ -3477,12 +3477,18 @@ progressively.
     and, for a split about to open, the stream header in both files. The journal line that closes a split and
     the `index.json` written at finish come out of that reserve. A frame that waited for the PNG frames before
     a write chunk or an fsync has the free space checked again against what it has left to write, since the PNG
-    frames may have used the drive meanwhile, and is rolled back as `TDMS_LOW_SPACE` when that no longer fits. A frame counts only after the segment and its index entry are
+    frames may have used the drive meanwhile, and is rolled back as `TDMS_LOW_SPACE` when that no longer fits.
+    Just before its journal line is written, every frame has the free space checked once more against that
+    line, as the fsyncs and the read-back can take long enough for the PNG frames to use the space it was
+    checked against, and is cut back as `TDMS_LOW_SPACE` when the line no longer fits. A frame counts only after the segment and its index entry are
     fsynced and its pixels are read back and match their SHA-256 (a mismatch is `TDMS_VERIFY`). A write, fsync
     or read-back that fails truncates both files back to the last whole segment, trying each file on its own.
     A split that cannot be cut back is torn: it takes no more frames, it and its frames stay out of
     `index.json`, it is removed at finish, and the next split takes its number. A split with no frames is
-    removed. The read-back uses a chunk allocated for that frame, so a writer holds no buffer between frames.
+    removed. The read-back uses a chunk allocated for that frame, so a writer holds no buffer between frames,
+    and waits for the PNG frames before each chunk it reads, as it does before each write chunk and before the
+    frame's journal line. A split header that cannot be written closes and removes both new files, each step
+    tried on its own, and the error names every step that failed too.
     A split with frames that closes is recorded even when closing it or its index fails, since each of its
     frames was fsynced and read back: both files are closed on their own, a rollover whose close fails
     refuses the frame that rolled over (TDMS stops), and a close that fails at finish is reported while
@@ -3490,8 +3496,12 @@ progressively.
   - Once a frame counts, the writer appends its `index.json` entry and the lengths of both files as a line of
     `index.journal.jsonl` in the series folder, and a frame whose line cannot be written is rolled back like a
     failed write; a split that closes adds its `index.json` entry. Finish writes `index.json`, then removes the
-    journal. A series with no whole `index.json` (its worker died) is recovered from its journal
-    (`recoverTdmsSeries`): the replay stops at the first line that is not a whole JSON record of a known kind;
+    journal; when `index.json` cannot be written, the journal stays for a later recovery and Stop lists the
+    stream's folder and error in `tdms.json` (`unpublished`, also when TDMS had already stopped) and the
+    Output channel. A series with no whole `index.json` (its worker died) is recovered from its journal
+    (`recoverTdmsSeries`): the replay stops at the first line that is not a whole JSON record of a known kind
+    with every field of that kind (a frame's split, PNG and pixel SHA-256, capture time, size, offsets and
+    length and both file lengths; a split's path, times, size and SHA-256);
     a split number taken again drops the frames journaled for the earlier file; a closed split is kept only at
     its journaled size with its `.tdms_index` at the length journaled for its last frame; an open split is kept only when both files are at least their journaled length and
     each frame's pixels read back with their journaled SHA-256, and is then cut back to its last journaled
@@ -3500,7 +3510,8 @@ progressively.
     journal, `index.json` or a split, or to change a file (EIO, EACCES), fails recovery and leaves the files for
     a later one, and an `index.json` that cannot be read is never taken for a missing one. Recovery touches and
     publishes only files in the series folder, whatever folder the journal names, and it checks whether it was
-    stopped before each read after the journal (each `stat`, read-back open and read-back chunk) and each cut,
+    stopped before each read (listing the folder, reading `index.json` and the journal, each `stat`, read-back
+    open and read-back chunk) and each cut,
     removal and write, so a stopped recovery reads no further and leaves the journal for a later one.
   - The first frame TDMS cannot take, a full drive or a worker that dies stops TDMS once, with a warning that
     the PNG capture goes on; the capture itself is unaffected. A recorder that cannot start, whether `spawn`
@@ -3509,11 +3520,13 @@ progressively.
     the PNG capture as it is. A second Capture command while one is starting or running is refused with a
     warning, so two captures never share the ring's RAM or a TDMS worker; so is a Capture while the last one
     is still stopping, with a warning of its own, and a second Stop then says the capture is already stopping.
-  - Stop finishes TDMS after the ring (also when the ring fails) and writes `tdms.json` (schema
+  - Stop finishes TDMS after the ring (also when the ring fails, and also when the GPU series cannot be
+    finished, which is a warning) and writes `tdms.json` (schema
     `labview-benchmark-actor/capture-tdms@1`: frames offered, selected, written, skipped while busy, skipped
     while PNG frames waited for the drive, skipped to stay within its RAM and not written, splits, bytes,
     first and last capture time, slowest decode and write, each stream in stream order with the frames, bytes,
-    first and last capture time and first split its `index.json` holds, and why and with which code TDMS stopped, or
+    first and last capture time and first split its `index.json` holds, the streams whose `index.json` could not
+    be written with their error, and why and with which code TDMS stopped, or
     null). The frames written, bytes, splits and capture times are those the streams' `index.json` files hold.
     When the worker dies, Stop recovers the series of every stream it sent frames to from their journals, once
     the worker's shutdown confirms that it exited. The worker has 120 s to finish and exit: Stop waits for its
@@ -3526,7 +3539,7 @@ progressively.
     it is not), so Stop waits at most 240 s for TDMS. The Output channel gives the counts and, for each stream
     with a frame, the path of the first split its `index.json` lists, to open in Measurement Data Viewer.
 - Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). A hundred and
-  eleven mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+  thirty-four mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
   tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start; and, from the PR #7
@@ -3563,7 +3576,15 @@ progressively.
   it waited, closing a split's index only when the split's close succeeds, dropping a split whose close
   fails, ignoring a close failure at rollover or at finish (in the writer or in the worker), keeping a closed
   split whose index is not at its journaled length, and a `stat`, read-back open or read-back chunk with no
-  stop check before it or no stop handed to the read-back.
+  stop check before it or no stop handed to the read-back; and, from its sixth round, no free-space check
+  before the journal line or one checked as a new frame, an unpaced journal line or read-back, a paced split
+  line, closing a failed split header's file outside its own step or dropping the cleanup failures from the
+  error, removing the journal or dropping the error when `index.json` cannot be written, listing the folder,
+  reading `index.json` or reading the journal with no stop check before it, replaying a record that is not
+  checked, a frame line without its pixel SHA-256, a whole byte length or the index length, a split line
+  without its SHA-256, the worker not listing a stream it could not publish or listing it only while TDMS
+  runs, the sink dropping that list, the Output not naming it, a GPU series that cannot be finished failing
+  Stop, and dropping its warning.
 
 ### LBA-REQ-111: Capture frames are separated into streams, each announced by a short header
 

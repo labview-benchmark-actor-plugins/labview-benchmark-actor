@@ -12,7 +12,7 @@ import * as path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { CaptureShortPacket, CaptureStreamHeader } from './captureRing';
 import { readTdmsManifest, recoverTdmsSeries, tdmsFrameRamBytes, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo } from './tdms';
-import type { TdmsRequest, TdmsResponse, TdmsStreamResult, TdmsWorkerData } from './tdmsWorker';
+import type { TdmsRequest, TdmsResponse, TdmsStreamResult, TdmsUnpublished, TdmsWorkerData } from './tdmsWorker';
 
 export const CAPTURE_TDMS_SETTING = 'labviewBenchmarkActor.captureTdms';
 export const CAPTURE_TDMS_SCHEMA = 'labview-benchmark-actor/capture-tdms@1';
@@ -76,6 +76,8 @@ export interface CaptureTdmsSummary {
    * byte counts above are the totals of these series.
    */
   streams: TdmsStreamResult[];
+  /** The series whose index.json could not be written, with why: their journals stay for recovery. */
+  unpublished: TdmsUnpublished[];
   /** Why TDMS stopped before the capture ended, or null. */
   stopped: string | null;
   stoppedCode: string | null;
@@ -96,6 +98,7 @@ const round3 = (ms: number): number => Math.round(ms * 1000) / 1000;
 
 interface FinishReply {
   streams?: TdmsStreamResult[];
+  unpublished?: TdmsUnpublished[];
   error?: string;
 }
 
@@ -143,6 +146,7 @@ export class CaptureTdmsSink {
       maxDecodeMs: 0,
       maxWriteMs: 0,
       streams: [],
+      unpublished: [],
       stopped: null,
       stoppedCode: null,
     };
@@ -252,6 +256,7 @@ export class CaptureTdmsSink {
     this.summary.bytesWritten = streams.reduce((sum, stream) => sum + stream.bytes, 0);
     this.summary.splits = streams.reduce((sum, stream) => sum + stream.splits, 0);
     this.summary.streams = streams;
+    this.summary.unpublished = reply.unpublished ?? [];
     const bounded = streams.filter((stream) => stream.firstCaptureMs !== null);
     this.summary.firstCaptureMs = bounded.length > 0 ? Math.min(...bounded.map((stream) => stream.firstCaptureMs as number)) : null;
     this.summary.lastCaptureMs = bounded.length > 0 ? Math.max(...bounded.map((stream) => stream.lastCaptureMs as number)) : null;
@@ -283,7 +288,7 @@ export class CaptureTdmsSink {
   private receive(message: TdmsResponse): void {
     if (this.closed) return;
     if (message.type === 'finished') {
-      this.settleFinish?.({ streams: message.streams, error: message.error });
+      this.settleFinish?.({ streams: message.streams, unpublished: message.unpublished, error: message.error });
       return;
     }
     this.inFlight -= 1;

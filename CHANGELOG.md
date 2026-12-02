@@ -62,7 +62,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   drive writes while PNG frames wait for the drive. Each frame is fsynced and read back before it counts, and a
   split that cannot be cut back after a failed write is left out of `index.json`. Each frame read back is
   journaled, so a background thread that dies leaves series that Stop rebuilds with every frame it read back;
-  a file the rebuild cannot read or change (EIO, EACCES) stops it with every file kept for a later one.
+  a file the rebuild cannot read or change (EIO, EACCES) stops it with every file kept for a later one, and a
+  stream whose `index.json` Stop cannot write is listed in `tdms.json` (`unpublished`) and the Output with
+  its journal kept. A GPU series that cannot be finished is a warning, and Stop still stops the capture.
   TDMS stops with a warning, keeping the PNG capture, before the drive goes below `captureMinFreeGiB`, and
   Stop waits at most 240 s for it (120 s for the thread, 120 s to read or rebuild its series and write
   `tdms.json`). A Capture command while another capture is starting or still stopping is refused, and a

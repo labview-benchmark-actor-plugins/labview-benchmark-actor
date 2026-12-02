@@ -277,6 +277,34 @@ function journalLine(record: TdmsJournalRecord): Buffer {
   return Buffer.from(`${JSON.stringify(record)}\n`);
 }
 
+const isText = (value: unknown): value is string => typeof value === 'string';
+const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+const fieldsOf = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+
+/**
+ * A parsed journal line as the record the writer wrote, or undefined when it is not one: replay stops there, as at a
+ * line that is not whole, so a damaged line never puts a frame or split into index.json with a missing field.
+ */
+function journalRecordOf(value: unknown): TdmsJournalRecord | undefined {
+  const record = fieldsOf(value);
+  const frame = fieldsOf(record?.Frame);
+  if (record && frame) {
+    const whole = isText(frame.SplitPath) && isText(frame.PngSha256Hex) && isText(frame.PixelSha256Hex)
+      && isFiniteNumber(frame.CaptureMs) && isCount(frame.Width) && isCount(frame.Height) && isCount(frame.TdmsValueOffset)
+      && isCount(frame.AbsoluteByteOffset) && isCount(frame.ByteLength) && isCount(record.SplitLength) && isCount(record.IndexLength);
+    return whole ? (record as unknown as TdmsJournalRecord) : undefined;
+  }
+  const split = fieldsOf(record?.Split);
+  if (record && split) {
+    const whole = isText(split.SplitPath) && isFiniteNumber(split.StartMs) && isFiniteNumber(split.EndMs)
+      && isCount(split.ByteSize) && isText(split.Sha256Hex);
+    return whole ? (record as unknown as TdmsJournalRecord) : undefined;
+  }
+  return undefined;
+}
+
 /** One stream's series, as its index.json holds it (LBA-REQ-111). The capture bounds are null for a series without frames. */
 export interface TdmsStreamResult {
   stream: number;
@@ -345,8 +373,9 @@ export interface TdmsSeriesOptions {
   /** LBA-REQ-111: start every split with this stream's header segment, and take only images of its size. */
   stream?: TdmsStreamInfo;
   /**
-   * LBA-SYS-REQ-005: called before each write chunk and each fsync, so the worker can wait while PNG frames wait. It
-   * returns true when it waited: the free space is then checked again against what the frame has left to write.
+   * LBA-SYS-REQ-005: called before each write chunk, each fsync and each read-back chunk, so the worker can wait while
+   * PNG frames wait. It returns true when it waited: the free space is then checked again against what the frame has
+   * left to write.
    */
   pace?: () => boolean | void;
   /** Bytes per write and read-back chunk (TDMS_IO_CHUNK_BYTES); tests make it small. */
@@ -452,7 +481,7 @@ export class TdmsSeriesWriter {
     // the split and its index.
     const opening = this.split || !this.header ? 0 : this.header.segment.length + this.header.index.length;
     this.toWrite = segmentLength + indexEntryLength + line.length + opening;
-    this.checkSpace(this.toWrite, false);
+    this.checkSpace(this.toWrite, 'frame');
     const split = this.split ?? this.openSplit();
     try {
       this.writeAll(split.fd, header, segmentStart);
@@ -463,7 +492,10 @@ export class TdmsSeriesWriter {
       this.paceWrite();
       this.io.sync(split.indexFd);
       this.verify(split.fd, segmentStart + header.length, rawLength, pixelSha);
-      this.journal(line);
+      // PNG frames may have used the space the frame was checked against without backing up: it is committed only if
+      // the drive still keeps the minimum with it, and is cut back otherwise.
+      this.checkSpace(this.toWrite, 'commit');
+      this.journal(line, true);
     } catch (error) {
       this.rollBack(split, segmentStart, error);
       throw error;
@@ -480,8 +512,9 @@ export class TdmsSeriesWriter {
   }
 
   /**
-   * Closes the open split and writes index.json; returns the manifest. The journal goes once index.json is written. A
-   * close that fails is kept in `closeFailure`: the split is still in index.json, as its frames were synced.
+   * Closes the open split and writes index.json; returns the manifest. The journal goes once index.json is written; if
+   * index.json cannot be written, the journal is closed and kept for recovery, and the error is thrown. A close that
+   * fails is kept in `closeFailure`: the split is still in index.json, as its frames were synced.
    */
   finish(): TdmsSeriesManifest {
     if (!this.finished) {
@@ -489,17 +522,24 @@ export class TdmsSeriesWriter {
       if (this.split) this.closeFailure = this.closeSplit()?.message;
     }
     const manifest: TdmsSeriesManifest = { NorthStarPath: '', Frames: this.frames, Splits: this.splits, Hits: [] };
-    writeFileSync(path.join(this.dir, TDMS_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
+    let unwritten: unknown;
+    try {
+      writeFileSync(path.join(this.dir, TDMS_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
+    } catch (error) {
+      unwritten = error;
+    }
     if (this.journalFd !== undefined) {
       const fd = this.journalFd;
       this.journalFd = undefined;
       try {
         this.io.close(fd);
-        rmSync(path.join(this.dir, TDMS_JOURNAL_FILE), { force: true });
+        // Without index.json, the journal is what recovery reads: it stays.
+        if (unwritten === undefined) rmSync(path.join(this.dir, TDMS_JOURNAL_FILE), { force: true });
       } catch {
-        /* index.json is written: recovery reads it before any journal */
+        /* recovery reads index.json before any journal */
       }
     }
+    if (unwritten !== undefined) throw unwritten;
     return manifest;
   }
 
@@ -514,32 +554,39 @@ export class TdmsSeriesWriter {
   }
 
   /**
-   * Refuses a write that would leave the drive below the minimum. `afterWait`: the frame has waited for the PNG
-   * frames, which may have used the space it was checked against, so what it has left to write is checked again.
+   * Refuses a write that would leave the drive below the minimum. `frame`: before the frame is written. `wait`: the
+   * frame has waited for the PNG frames, which may have used the space it was checked against, so what it has left to
+   * write is checked again. `commit`: the frame is written and read back, and is kept only if the drive still keeps
+   * the minimum with it.
    */
-  private checkSpace(needed: number, afterWait: boolean): void {
+  private checkSpace(needed: number, kind: 'frame' | 'wait' | 'commit'): void {
     if (this.minFreeBytes <= 0) return;
     const free = this.freeBytes(this.dir);
     if (free - needed < this.minFreeBytes) {
       const left = (needed / 1024 ** 2).toFixed(1);
+      const minimum = `the ${(this.minFreeBytes / 1024 ** 3).toFixed(1)} GiB minimum`;
+      const has = `${this.dir} has ${(free / 1024 ** 3).toFixed(1)} GiB free`;
       throw new TdmsSpaceError(
-        `${this.dir} has ${(free / 1024 ** 3).toFixed(1)} GiB free${afterWait ? ` after waiting for the PNG frames; the ${left} MiB left of this frame` : `; another ${left} MiB frame`} would go below the ${(this.minFreeBytes / 1024 ** 3).toFixed(1)} GiB minimum`,
+        kind === 'frame' ? `${has}; another ${left} MiB frame would go below ${minimum}`
+          : kind === 'wait' ? `${has} after waiting for the PNG frames; the ${left} MiB left of this frame would go below ${minimum}`
+            : `${has} with this frame written, below ${minimum}: PNG frames used the space it was checked against, so it is cut back`,
       );
     }
   }
 
   /** LBA-SYS-REQ-005: waits while PNG frames wait for the drive; after a wait, the space left is checked again. */
   private paceWrite(): void {
-    if (this.pace?.() === true) this.checkSpace(this.toWrite, true);
+    if (this.pace?.() === true) this.checkSpace(this.toWrite, 'wait');
   }
 
   /**
    * Appends a line to index.journal.jsonl. A line that fails part way is overwritten by the next one, and has no
-   * newline, so recovery never reads it.
+   * newline, so recovery never reads it. `paced`: a frame's line waits for the PNG frames like the frame's other
+   * writes; a closing split's line is not part of a frame's space check.
    */
-  private journal(line: Buffer): void {
+  private journal(line: Buffer, paced = false): void {
     this.journalFd ??= this.io.open(path.join(this.dir, TDMS_JOURNAL_FILE));
-    this.writeAll(this.journalFd, line, this.journalLength, false);
+    this.writeAll(this.journalFd, line, this.journalLength, paced);
     this.journalLength += line.length;
   }
 
@@ -549,6 +596,7 @@ export class TdmsSeriesWriter {
     const chunk = Buffer.allocUnsafe(Math.min(length, this.ioChunkBytes));
     const hash = createHash('sha256');
     for (let done = 0; done < length;) {
+      this.paceWrite();
       const read = this.io.read(fd, chunk, 0, Math.min(chunk.length, length - done), position + done);
       if (!(read > 0)) throw new TdmsVerifyError(`TDMS read-back ended at byte ${position + done} of a ${length}-byte image`);
       hash.update(chunk.subarray(0, read));
@@ -591,10 +639,21 @@ export class TdmsSeriesWriter {
         this.writeAll(indexFd, this.header.index, 0);
       }
     } catch (error) {
-      this.io.close(fd);
-      if (indexFd !== undefined) this.io.close(indexFd);
-      rmSync(file, { force: true });
-      rmSync(`${file}_index`, { force: true });
+      // Each file is closed and removed on its own; the error that stopped the split is the one thrown.
+      const failed: string[] = [];
+      const attempt = (what: string, step: () => void): void => {
+        try {
+          step();
+        } catch (cleanupError) {
+          failed.push(`${what}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+        }
+      };
+      const name = path.basename(file);
+      attempt(`closing ${name}`, () => this.io.close(fd));
+      if (indexFd !== undefined) attempt(`closing ${name}_index`, () => this.io.close(indexFd as number));
+      attempt(`removing ${name}`, () => rmSync(file, { force: true }));
+      attempt(`removing ${name}_index`, () => rmSync(`${file}_index`, { force: true }));
+      if (failed.length > 0 && error instanceof Error) error.message += `; cleaning up the split also failed (${failed.join('; ')})`;
       throw error;
     }
     this.splitCount = number;
@@ -728,7 +787,7 @@ const SPLIT_FILE = /^images-\d+\.tdms(?:_index)?$/;
 
 /**
  * LBA-REQ-110: the manifest of a series whose writer died before finish. A whole index.json is returned as it is.
- * Otherwise index.journal.jsonl is replayed up to its first line that is not whole: a closed split stays if it and its
+ * Otherwise index.journal.jsonl is replayed up to its first line that is not a whole record of the writer's: a closed split stays if it and its
  * index have the sizes journaled; an open split is cut back to its last journaled frame and hashed, or left out with its frames
  * if it is shorter or a frame's pixels do not read back with their journaled SHA-256; a frame at an offset below its
  * split's journaled length means the split's number was taken
@@ -736,16 +795,22 @@ const SPLIT_FILE = /^images-\d+\.tdms(?:_index)?$/;
  * with the paths of the files in `dir` and the journal removed. Only a missing file, a size other than journaled or
  * pixels that do not match leave a split out: any other failure to read or change a file (EIO, EACCES) is thrown,
  * and so is a journal or index.json that cannot be read, before the split files are removed. Reading is asynchronous
- * and chunked; `aborted` is checked before each read after the journal and each change on the drive, and stops
+ * and chunked; `aborted` is checked before each read, the journal and index.json included, and each change on the drive, and stops
  * recovery there.
  * Throws when `dir` does not exist.
  */
 export async function recoverTdmsSeries(dir: string, aborted: () => boolean = () => false): Promise<TdmsSeriesManifest> {
+  const stop = (): void => {
+    if (aborted()) throw new Error('recovery stopped');
+  };
+  stop();
   const names = await fsp.readdir(dir);
+  stop();
   const published = await readTdmsManifest(dir);
   if (published) return published;
   let text = '';
   try {
+    stop();
     text = await fsp.readFile(path.join(dir, TDMS_JOURNAL_FILE), 'utf8');
   } catch (error) {
     // Without a journal no frame was journaled; a journal that cannot be read leaves every file for a later recovery.
@@ -756,12 +821,13 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   const closed = new Map<string, { split: TdmsSplitEntry; indexLength: number | undefined }>();
   const open = new Map<string, { length: number; indexLength: number }>();
   for (const line of text.split('\n').slice(0, -1)) {
-    let record: TdmsJournalRecord;
+    let record: TdmsJournalRecord | undefined;
     try {
-      record = JSON.parse(line) as TdmsJournalRecord;
+      record = journalRecordOf(JSON.parse(line));
     } catch {
       break;
     }
+    if (record === undefined) break;
     if ('Frame' in record) {
       const splitPath = record.Frame.SplitPath;
       const before = open.get(splitPath);
@@ -771,8 +837,6 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     } else if ('Split' in record) {
       closed.set(record.Split.SplitPath, { split: record.Split, indexLength: open.get(record.Split.SplitPath)?.indexLength });
       open.delete(record.Split.SplitPath);
-    } else {
-      break;
     }
   }
   const splits: TdmsSplitEntry[] = [];
@@ -781,9 +845,6 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   };
   // Only files in `dir` are touched and published, whatever folder the journal names.
   const local = (splitPath: string): string => path.join(dir, path.basename(splitPath));
-  const stop = (): void => {
-    if (aborted()) throw new Error('recovery stopped');
-  };
   const sizeOf = async (file: string): Promise<number> => {
     stop();
     return (await fsp.stat(file)).size;
