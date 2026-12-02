@@ -51,11 +51,23 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   keeps its arrival time as its file's modified time, and `frames.jsonl` and `ring.json` record every frame,
   the ring's peak use and the drive's write rate. A drive that pauses costs ring space, not frames
   (LBA-REQ-109, #3).
-- The same captures write the first frame of each second as TDMS (`tdms/images-00001.tdms`, its
+- The same captures write the first frame of each second as TDMS (`images-00001.tdms`, its
   `.tdms_index` and `index.json`, byte for byte in the wei05 layout) on a background thread, for review in
   Measurement Data Viewer; the Output channel prints the file to open. TDMS needs 256 MiB more free RAM, skips
   frames rather than slowing the capture, and stops with a warning, keeping the PNG capture, before the drive
   goes below `captureMinFreeGiB`. `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
+- Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
+  depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's
+  frames. Each stream gets its own TDMS series in `tdms/stream-<n>-<width>x<height>/`, one frame per second
+  per stream, and every split starts with a short header that sets `Stream`, `Width`, `Height`,
+  `PixelFormat` and `SourceFormat` on group `Images`, so Measurement Data Viewer shows the resolution before
+  any image. The Output channel prints one file to open per stream (LBA-REQ-111, #3).
+- A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
+  `System-Requirements-Specification`), holds what the system around the extension shall do: capture storage
+  on the operator's drive and its checks, frames in RAM before the drive, RAM admission, the capture never
+  slowed by TDMS, review in Measurement Data Viewer 0.6.0, each stream's resolution before its frames, and the
+  wei05 layout (LBA-SYS-REQ-001 to LBA-SYS-REQ-008). LBA-REQ-108 to LBA-REQ-111 now state what the extension
+  shall do and name their system requirements; #6 moves the older system-level rows of the SRS.
 
 ### Fixed
 

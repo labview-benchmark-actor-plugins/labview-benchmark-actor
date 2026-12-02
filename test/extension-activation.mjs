@@ -1266,14 +1266,18 @@ try {
     for (const size of [1, 7, 13, 64, stream.length]) {
       const splitter = new ringMod.PngStreamSplitter();
       const out = [];
+      const formats = [];
       let current = [];
       for (const read of reads(stream, size)) {
         for (const piece of splitter.push(read)) {
           current.push(piece.bytes);
-          if (piece.end) { out.push(Buffer.concat(current)); current = []; }
+          if (piece.end) { out.push(Buffer.concat(current)); formats.push(piece.format); current = []; }
         }
       }
       assert(out.length === 3 && out.every((frame, i) => frame.equals(frames[i])) && current.length === 0, `the PNG splitter recovers every frame, by chunk length, from ${size}-byte reads`);
+      // LBA-REQ-111: the last piece of each frame carries the IHDR fields that put it in a stream.
+      assert(JSON.stringify(formats) === JSON.stringify([8, 8, 32].map((side) => ({ width: side, height: side, bitDepth: 8, colourType: 0, interlace: 0 }))),
+        `the PNG splitter reads the IHDR of each frame, even across ${size}-byte reads (got ${JSON.stringify(formats)})`);
     }
     let notPng = '';
     try { new ringMod.PngStreamSplitter().push(Buffer.from('[mprr] run\n')); } catch (error) { notPng = error.message; }
@@ -1283,6 +1287,18 @@ try {
     assert(suffixError instanceof ringMod.PngStreamError && suffixError.pieces.length === 1 && suffixError.pieces[0].end && suffixError.pieces[0].bytes.equals(frames[0])
       && new RegExp(`bad signature at byte ${frames[0].length}\\)`).test(suffixError.message),
       `a bad byte after a whole frame in the same read still returns that frame (got ${suffixError?.message})`);
+    const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    for (const [bytes, expected, framesBefore] of [
+      [Buffer.concat([signature, pngChunk('tEXt', Buffer.from('x')), png(1).subarray(8)]), '(the first chunk is "tEXt" of 1 bytes, not a 13-byte IHDR, at byte 8)', 0],
+      [Buffer.concat([signature, pngChunk('IHDR', Buffer.alloc(12)), png(1).subarray(33)]), '(the first chunk is "IHDR" of 12 bytes, not a 13-byte IHDR, at byte 8)', 0],
+      [Buffer.concat([png(1), signature, pngChunk('IDAT', Buffer.alloc(2))]), `(the first chunk is "IDAT" of 2 bytes, not a 13-byte IHDR, at byte ${png(1).length + 8})`, 1],
+    ]) {
+      let refused;
+      try { new ringMod.PngStreamSplitter().push(bytes); } catch (error) { refused = error; }
+      assert(refused instanceof ringMod.PngStreamError && refused.message === `ffmpeg output is not a PNG stream ${expected}`
+        && refused.pieces.filter((piece) => piece.end).length === framesBefore,
+        `a frame that does not start with a 13-byte IHDR is refused, keeping the ${framesBefore} whole frame(s) before it (got ${refused?.message}, ${refused?.pieces?.length} piece(s))`);
+    }
 
     const clock = () => {
       let ticks = 0n;
@@ -1336,8 +1352,12 @@ try {
       assert(written.every((n) => disk.files.get(`frame-0000${n}.png`)?.data.equals(sized[n - 1])) && !disk.files.has('frame-00003.png'),
         'every frame that fit reaches its own file byte for byte, and the deferred frame has none');
       assert(written.reduce((sum, n) => sum + sized[n - 1].length, 0) > capacity, 'the frames written wrap around the ring');
-      const packets = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-      assert(packets.length === 6 && packets.map((p) => p.frameIndex).join() === '1,2,3,4,5,6', 'every frame has a short packet, deferred ones included');
+      const [ringStream, ...packets] = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert(packets.length === 6 && packets.map((p) => p.frameIndex).join() === '1,2,3,4,5,6' && packets.every((p) => p.stream === 0),
+        'every frame has a short packet in stream 0, deferred ones included');
+      // LBA-REQ-111: the stream header comes first, before the stream's first packet.
+      const header10 = { record: 'stream', stream: 0, width: 10, height: 10, bitDepth: 8, colourType: 0, interlace: 0, firstFrameIndex: 1, firstEpochMs: packets[0].epochMs };
+      assert(JSON.stringify(ringStream) === JSON.stringify(header10), `frames.jsonl starts with the stream header (got ${JSON.stringify(ringStream)})`);
       assert(packets[2].file === null && packets[2].written === false && packets[2].deferred === 'ring-full' && packets[2].bytes === sized[2].length,
         'the deferred frame keeps its time and size');
       assert(packets.every((p, i) => p.timingTicks64 === String(833_333n * BigInt(i + 1))), 'each packet carries its arrival in 100 ns ticks');
@@ -1346,6 +1366,9 @@ try {
       assert(ringJson.schema === 'labview-benchmark-actor/capture-ring@1' && summary.framesReceived === 6 && summary.framesWritten === 5
         && summary.framesDeferred === 1 && summary.framesLost === 0 && summary.truncatedTailBytes === 0 && summary.peakUsedBytes <= capacity
         && ringJson.framesWritten === 5 && errors.length === 0, `ring.json reports what happened (got ${JSON.stringify(summary)})`);
+      const { record: _record, ...stream10 } = header10;
+      assert(JSON.stringify(ringJson.streams) === JSON.stringify([{ ...stream10, framesReceived: 6, framesWritten: 5 }]),
+        `ring.json counts the frames of each stream (got ${JSON.stringify(ringJson.streams)})`);
 
       // The deferred frame leaves a gap in the frame numbers. Assembly keeps every frame after it, at its arrival
       // time, and a clip shows the frame before the gap until the next frame arrived.
@@ -1404,7 +1427,7 @@ try {
         `a drive that fails is reported once and at stop, beside the frame the stream cut off (got ${failed})`);
       const lost = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
       const brokenJson = JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8'));
-      assert(lost.length === 1 && lost[0].deferred === 'drain-failed' && brokenJson.framesLost === 1 && brokenJson.truncatedTailBytes === 20,
+      assert(lost.length === 2 && lost[0].record === 'stream' && lost[1].deferred === 'drain-failed' && brokenJson.framesLost === 1 && brokenJson.truncatedTailBytes === 20,
         'the unwritten frame and the partial frame at stop are both recorded');
 
       // A stream that ends inside a frame fails the stop, because that frame is missing; the frames before it are kept.
@@ -1418,7 +1441,7 @@ try {
       const cutJson = JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8'));
       assert(cutOff === 'ffmpeg output ended 20 byte(s) into frame 2, so that frame is missing' && cutErrors.length === 0,
         `a stream that ends inside a frame fails the stop (got ${cutOff})`);
-      assert(cutPackets.length === 1 && cutPackets[0].written && cutDrive.files.get('frame-00001.png')?.data.equals(sized[0])
+      assert(cutPackets.length === 2 && cutPackets[0].record === 'stream' && cutPackets[1].written && cutDrive.files.get('frame-00001.png')?.data.equals(sized[0])
         && cutJson.framesWritten === 1 && cutJson.truncatedTailBytes === 20, 'the frame before the cut is written and the cut bytes are counted');
       // A stream refused inside a frame names that cause only.
       const refused = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: drive().writer });
@@ -1455,7 +1478,7 @@ try {
         const kept = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
         assert(/^The capture stopped taking frames after 2 frame\(s\): ffmpeg output is not a PNG stream \(bad signature/.test(stopped) && suffixErrors.length === 1,
           `${label}: a malformed suffix fails the stop after the frames before it (got ${stopped})`);
-        assert(kept.length === 2 && kept.every((p) => p.written) && slow.files.get('frame-00001.png')?.data.equals(sized[0]) && slow.files.get('frame-00002.png')?.data.equals(sized[1]),
+        assert(kept.length === 3 && kept[0].record === 'stream' && kept.slice(1).every((p) => p.written) && slow.files.get('frame-00001.png')?.data.equals(sized[0]) && slow.files.get('frame-00002.png')?.data.equals(sized[1]),
           `${label}: the frames before the malformed bytes are written and recorded (got ${JSON.stringify(kept)})`);
       }
 
@@ -1465,11 +1488,12 @@ try {
       const streaming = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: live.writer });
       for (const frame of sized.slice(0, 2)) streaming.write(frame);
       let onDisk = [];
-      for (let tries = 0; tries < 400 && onDisk.length < 2; tries += 1) {
+      for (let tries = 0; tries < 400 && onDisk.length < 3; tries += 1) {
         await new Promise((resolve) => setTimeout(resolve, 5));
-        onDisk = existsSync(join(ringDir, 'frames.jsonl')) ? readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').filter(Boolean) : [];
+        onDisk = existsSync(join(ringDir, 'frames.jsonl')) ? readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
       }
-      assert(onDisk.length === 2 && streaming.stats().packetsWaiting === 0, `written frames reach frames.jsonl before stop (got ${onDisk.length} line(s), ${streaming.stats().packetsWaiting} waiting)`);
+      assert(onDisk.map((r) => (r.record === 'stream' ? 'stream' : r.frameIndex)).join() === 'stream,1,2' && streaming.stats().packetsWaiting === 0,
+        `written frames reach frames.jsonl, after their stream header, before stop (got ${JSON.stringify(onDisk)}, ${streaming.stats().packetsWaiting} waiting)`);
       await streaming.finish();
 
       // A drive that stops keeping up cannot grow RAM: at the metadata budget the ring stops taking frames.
@@ -1485,7 +1509,7 @@ try {
       let exhausted = '';
       try { await bounded.finish(); } catch (error) { exhausted = error.message; }
       const budgeted = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-      assert(/^The capture stopped taking frames after 3 frame\(s\): 3 short packets are waiting/.test(exhausted) && budgeted.map((p) => p.frameIndex).join() === '1,2,3',
+      assert(/^The capture stopped taking frames after 3 frame\(s\): 3 short packets are waiting/.test(exhausted) && budgeted.map((p) => (p.record === 'stream' ? 'stream' : p.frameIndex)).join() === 'stream,1,2,3',
         `a used-up budget fails the stop and keeps the packets it held (got ${exhausted})`);
       // The packets in a frames.jsonl append that has not completed still count against the budget.
       const appending = drive();
@@ -1600,7 +1624,10 @@ try {
       await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
       const streamed = (n) => existsSync(join(runDir, `frame-0000${n}.png`)) && readFileSync(join(runDir, `frame-0000${n}.png`)).equals(piped[n - 1]);
       assert(streamed(1) && streamed(2), 'stopping waits for the ring to write every streamed frame to the drive');
-      const packets = readFileSync(join(runDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      const records = readFileSync(join(runDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert(records.map((r) => (r.record === 'stream' ? `stream ${r.width}x${r.height}` : r.frameIndex)).join() === 'stream 16x16,1,stream 24x24,2',
+        `a frame of a new size opens a new stream, announced before its first packet (got ${JSON.stringify(records)})`);
+      const packets = records.filter((r) => r.record !== 'stream');
       const record = JSON.parse(readFileSync(join(runDir, 'capture.json'), 'utf8'));
       const ringJson = JSON.parse(readFileSync(join(runDir, 'ring.json'), 'utf8'));
       assert(record.frameCount === 2 && ringJson.ringBytes === 16 * MiB && ringJson.framesWritten === 2 && packets.length === 2, 'the capture assembles the frames the ring wrote');
@@ -1658,17 +1685,21 @@ try {
         && cutRing.framesWritten === 1 && cutRing.truncatedTailBytes === 20 && !existsSync(join(cutDir, 'capture.json')),
         'the frame before the cut reaches the drive, and no capture is assembled from them');
 
-      // LBA-REQ-110: TDMS is on by default; the first frame of each second becomes a TDMS image for Measurement Data Viewer.
+      // LBA-REQ-110/111: TDMS is on by default; the first frame of each second of each stream becomes a TDMS image in
+      // that stream's series, for Measurement Data Viewer.
       const tdmsJson = JSON.parse(readFileSync(join(runDir, 'tdms.json'), 'utf8'));
-      const tdmsIndex = JSON.parse(readFileSync(join(runDir, 'tdms', 'index.json'), 'utf8'));
-      const seconds = new Set(packets.map((packet) => Math.floor(packet.epochMs / 1000))).size;
-      assert(tdmsJson.schema === 'labview-benchmark-actor/capture-tdms@1' && tdmsJson.framesOffered === 2 && tdmsJson.framesWritten === seconds
-        && tdmsJson.stopped === null && tdmsIndex.Frames.length === seconds,
-      `one frame per second of the capture is written as TDMS (got ${JSON.stringify(tdmsJson)})`);
+      const tdmsDir = join(runDir, 'tdms', 'stream-0-16x16');
+      const tdmsIndex = JSON.parse(readFileSync(join(tdmsDir, 'index.json'), 'utf8'));
+      assert(tdmsJson.schema === 'labview-benchmark-actor/capture-tdms@1' && tdmsJson.framesOffered === 2 && tdmsJson.framesWritten === 2
+        && tdmsJson.stopped === null && tdmsIndex.Frames.length === 1
+        && JSON.stringify(tdmsJson.streams.map((s) => [s.stream, s.width, s.height, s.frames])) === '[[0,16,16,1],[1,24,24,1]]',
+      `each stream writes its first frame as TDMS, in a series of its own (got ${JSON.stringify(tdmsJson)})`);
       assert(tdmsIndex.Frames[0].CaptureMs === Math.floor(packets[0].epochMs) && tdmsIndex.Frames[0].Width === 16 && tdmsIndex.Frames[0].Height === 16
-        && statSync(join(runDir, 'tdms', 'images-00001.tdms')).size === tdmsIndex.Splits[0].ByteSize, 'the TDMS image is the first frame, at its arrival time');
-      assert(outputLines.includes(`TDMS: review ${join(runDir, 'tdms', 'images-00001.tdms')} in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`),
-        'the Output channel names the split to open in Measurement Data Viewer');
+        && statSync(join(tdmsDir, 'images-00001.tdms')).size === tdmsIndex.Splits[0].ByteSize, 'the TDMS image is the first frame, at its arrival time');
+      for (const [n, size] of [[0, 16], [1, 24]]) {
+        const line = `TDMS: review ${join(runDir, 'tdms', `stream-${n}-${size}x${size}`, 'images-00001.tdms')} (stream ${n}, ${size}x${size}) in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`;
+        assert(outputLines.includes(line), `the Output channel names the split of stream ${n} to open in Measurement Data Viewer (got ${JSON.stringify(outputLines.filter((l) => l.startsWith('TDMS')))})`);
+      }
 
       const runs = () => new Set(readdirSync(join(root, 'captures')));
       const capture = async (chunks, { stop = true } = {}) => {

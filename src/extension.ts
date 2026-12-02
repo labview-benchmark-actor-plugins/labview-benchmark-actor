@@ -1394,7 +1394,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
           output.appendLine(`capture ring: ${error.message}`);
           void vscode.window.showErrorMessage(`Capture frames are not reaching ${dir}: ${error.message}. Stop the capture and check the drive.`);
         },
-        ...(tdmsSink ? { onFrameWritten: (packet, bytes) => tdmsSink.offer(packet, bytes) } : {}),
+        ...(tdmsSink ? { onFrameWritten: (packet, bytes, stream) => tdmsSink.offer(packet, bytes, stream) } : {}),
       });
       ring = frameRing;
       const ffmpegProcess = spawn(ffmpeg, ffmpegArgs, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -1571,17 +1571,19 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
   }
 }
 
-/** LBA-REQ-110: finish the capture's TDMS series and tell the reviewer where to open it. */
+/** LBA-REQ-110: finish the capture's TDMS series and tell the reviewer where to open each stream's series (LBA-REQ-111). */
 async function finishCaptureTdms(sink: CaptureTdmsSink, output: vscode.OutputChannel): Promise<void> {
   const tdms = await sink.finish();
   const mib = (tdms.bytesWritten / 1024 ** 2).toFixed(1);
   output.appendLine(
-    `TDMS: ${tdms.framesWritten} frame(s) (one per second), ${tdms.splits} split(s), ${mib} MiB in ${tdms.dir}; `
+    `TDMS: ${tdms.framesWritten} frame(s) (one per second per stream), ${tdms.streams.length} stream(s), ${tdms.splits} split(s), ${mib} MiB in ${tdms.dir}; `
     + `${tdms.framesSkippedBusy} skipped while the writer was busy`
     + (tdms.stopped === null ? '' : `; stopped early: ${tdms.stopped}`),
   );
-  if (tdms.framesWritten > 0) {
-    output.appendLine(`TDMS: review ${path.join(tdms.dir, 'images-00001.tdms')} in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`);
+  for (const stream of tdms.streams.filter((s) => s.frames > 0)) {
+    output.appendLine(
+      `TDMS: review ${path.join(stream.dir, 'images-00001.tdms')} (stream ${stream.stream}, ${stream.width}x${stream.height}) in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`,
+    );
   }
 }
 

@@ -7,6 +7,11 @@
  * segment would cross the cap (4 GiB - 1 byte, the FAT32 limit), so an image never spans two files, and every split
  * has a `.tdms_index` companion holding the same lead-in tagged `TDSh` and the metadata. `index.json` is the wei05
  * SeriesManifest that `wei05 pull` reads.
+ *
+ * LBA-REQ-111: a capture writes one series per stream (PNG format), in `tdms/stream-<n>-<width>x<height>`. Every split
+ * of a stream's series starts with a metadata-only stream header segment that sets Stream, Width, Height,
+ * PixelFormat and SourceFormat on group `Images`, so a viewer knows the resolution before the first image. The image
+ * segments after it are byte for byte the ones wei05 `build` writes.
  */
 import { createHash, type Hash } from 'node:crypto';
 import { closeSync, ftruncateSync, mkdirSync, openSync, rmSync, writeFileSync, writeSync } from 'node:fs';
@@ -18,7 +23,9 @@ export const TDMS_SPLIT_CAP_BYTES = 4294967295;
 export const TDMS_GROUP = 'Images';
 export const TDMS_MANIFEST_FILE = 'index.json';
 export const TDMS_LEAD_IN_BYTES = 28;
+export const TDMS_PIXEL_FORMAT = 'XRGB U32 LE (0x00RRGGBB)';
 const TDMS_TOC = (1 << 1) | (1 << 2) | (1 << 3);
+const TDMS_TOC_METADATA_ONLY = (1 << 1) | (1 << 2);
 const TDMS_VERSION = 4712;
 const NO_RAW_DATA = 0xffffffff;
 const RAW_INDEX_LENGTH = 20;
@@ -166,15 +173,48 @@ export function tdmsImageMetadata(channel: string, valueCount: number): Buffer {
   ]);
 }
 
-/** 28-byte lead-in: tag, ToC (metadata | raw data | new object list), version 4712, next-segment and raw-data offsets. */
+/** 28-byte lead-in: tag, ToC (metadata | raw data | new object list; no raw data for a header), version 4712, next-segment and raw-data offsets. */
 export function tdmsLeadIn(tag: 'TDSm' | 'TDSh', metadataLength: number, rawLength: number): Buffer {
   const b = Buffer.alloc(TDMS_LEAD_IN_BYTES);
   b.write(tag, 0, 'latin1');
-  b.writeUInt32LE(TDMS_TOC, 4);
+  b.writeUInt32LE(rawLength > 0 ? TDMS_TOC : TDMS_TOC_METADATA_ONLY, 4);
   b.writeUInt32LE(TDMS_VERSION, 8);
   b.writeBigUInt64LE(BigInt(metadataLength + rawLength), 12);
   b.writeBigUInt64LE(BigInt(metadataLength), 20);
   return b;
+}
+
+/** LBA-REQ-111: what a stream's header tells a viewer about every image in its series. */
+export interface TdmsStreamInfo {
+  stream: number;
+  width: number;
+  height: number;
+  bitDepth: number;
+  colourType: number;
+}
+
+const PNG_COLOUR_NAMES: Record<number, string> = { 0: 'gray', 2: 'RGB', 4: 'gray+alpha', 6: 'RGBA' };
+
+/** The folder of a stream's series, under the capture's `tdms` folder. */
+export function tdmsStreamDirName(info: TdmsStreamInfo): string {
+  return `stream-${info.stream}-${info.width}x${info.height}`;
+}
+
+/** The metadata of a stream header segment: root `/`, then group `/'Images'` with the stream's properties. */
+export function tdmsStreamHeaderMetadata(info: TdmsStreamInfo): Buffer {
+  const u32Property = (name: string, value: number): Buffer => Buffer.concat([lengthPrefixed(name), u32(TDS_TYPE_U32), u32(value)]);
+  const stringProperty = (name: string, value: string): Buffer => Buffer.concat([lengthPrefixed(name), u32(TDS_TYPE_STRING), lengthPrefixed(value)]);
+  const source = `PNG ${info.bitDepth}-bit ${PNG_COLOUR_NAMES[info.colourType]}`;
+  return Buffer.concat([
+    u32(2),
+    lengthPrefixed('/'), u32(NO_RAW_DATA), u32(0),
+    lengthPrefixed(`/'${TDMS_GROUP}'`), u32(NO_RAW_DATA), u32(5),
+    u32Property('Stream', info.stream),
+    u32Property('Width', info.width),
+    u32Property('Height', info.height),
+    stringProperty('PixelFormat', TDMS_PIXEL_FORMAT),
+    stringProperty('SourceFormat', source),
+  ]);
 }
 
 /** wei05 ManifestFrameEntry (PascalCase, because wei05 reads index.json with case-sensitive System.Text.Json). */
@@ -230,6 +270,8 @@ export interface TdmsSeriesOptions {
   minFreeBytes?: number;
   freeBytes?: (dir: string) => number;
   io?: TdmsFileIo;
+  /** LBA-REQ-111: start every split with this stream's header segment, and take only images of its size. */
+  stream?: TdmsStreamInfo;
 }
 
 interface OpenSplit {
@@ -238,6 +280,7 @@ interface OpenSplit {
   indexFd: number;
   length: number;
   indexLength: number;
+  frames: number;
   hash: Hash;
   startMs: number;
   endMs: number;
@@ -249,8 +292,10 @@ const sha256Hex = (data: Uint8Array): string => createHash('sha256').update(data
 export class TdmsSeriesWriter {
   readonly capBytes: number;
   readonly minFreeBytes: number;
+  readonly stream: TdmsStreamInfo | undefined;
   private readonly freeBytes: (dir: string) => number;
   private readonly io: TdmsFileIo;
+  private readonly header: { segment: Buffer; index: Buffer } | undefined;
   private split: OpenSplit | undefined;
   private splitCount = 0;
   private finished = false;
@@ -262,6 +307,14 @@ export class TdmsSeriesWriter {
     this.minFreeBytes = options.minFreeBytes ?? 0;
     this.freeBytes = options.freeBytes ?? ((target) => nodeCaptureStorageProbe.freeBytes(target));
     this.io = options.io ?? nodeTdmsFileIo;
+    this.stream = options.stream;
+    if (this.stream) {
+      const metadata = tdmsStreamHeaderMetadata(this.stream);
+      this.header = {
+        segment: Buffer.concat([tdmsLeadIn('TDSm', metadata.length, 0), metadata]),
+        index: Buffer.concat([tdmsLeadIn('TDSh', metadata.length, 0), metadata]),
+      };
+    }
     mkdirSync(dir, { recursive: true });
   }
 
@@ -272,16 +325,20 @@ export class TdmsSeriesWriter {
 
   appendImage(captureMs: number, image: XrgbImage, png: Uint8Array): TdmsFrameEntry {
     if (this.finished) throw new Error('the TDMS series is already finished');
+    if (this.stream && (image.width !== this.stream.width || image.height !== this.stream.height)) {
+      throw new Error(`frame is ${image.width}x${image.height}, but stream ${this.stream.stream} is ${this.stream.width}x${this.stream.height}`);
+    }
     const channel = `Frame_${captureMs}`;
     const metadata = tdmsImageMetadata(channel, image.width * image.height);
     const rawLength = image.xrgb.length;
     const segmentLength = TDMS_LEAD_IN_BYTES + metadata.length + rawLength;
-    if (this.split && this.split.length > 0 && this.split.length + segmentLength > this.capBytes) this.closeSplit();
+    if (this.split && this.split.frames > 0 && this.split.length + segmentLength > this.capBytes) this.closeSplit();
     if (this.minFreeBytes > 0) {
       const free = this.freeBytes(this.dir);
-      if (free - segmentLength < this.minFreeBytes) {
+      const needed = segmentLength + (this.split ? 0 : (this.header?.segment.length ?? 0));
+      if (free - needed < this.minFreeBytes) {
         throw new TdmsSpaceError(
-          `${this.dir} has ${(free / 1024 ** 3).toFixed(1)} GiB free; another ${(segmentLength / 1024 ** 2).toFixed(1)} MiB frame would go below the ${(this.minFreeBytes / 1024 ** 3).toFixed(1)} GiB minimum`,
+          `${this.dir} has ${(free / 1024 ** 3).toFixed(1)} GiB free; another ${(needed / 1024 ** 2).toFixed(1)} MiB frame would go below the ${(this.minFreeBytes / 1024 ** 3).toFixed(1)} GiB minimum`,
         );
       }
     }
@@ -307,6 +364,7 @@ export class TdmsSeriesWriter {
     split.hash.update(image.xrgb);
     split.length += segmentLength;
     split.indexLength += indexEntry.length;
+    split.frames += 1;
     if (split.startMs < 0) split.startMs = captureMs;
     split.endMs = captureMs;
     const entry: TdmsFrameEntry = {
@@ -347,16 +405,34 @@ export class TdmsSeriesWriter {
     const number = this.splitCount + 1;
     const file = path.join(this.dir, `images-${String(number).padStart(5, '0')}.tdms`);
     const fd = this.io.open(file);
-    let indexFd: number;
+    let indexFd: number | undefined;
     try {
       indexFd = this.io.open(`${file}_index`);
+      if (this.header) {
+        this.writeAll(fd, this.header.segment, 0);
+        this.writeAll(indexFd, this.header.index, 0);
+      }
     } catch (error) {
       this.io.close(fd);
+      if (indexFd !== undefined) this.io.close(indexFd);
       rmSync(file, { force: true });
+      rmSync(`${file}_index`, { force: true });
       throw error;
     }
     this.splitCount = number;
-    this.split = { path: file, fd, indexFd, length: 0, indexLength: 0, hash: createHash('sha256'), startMs: -1, endMs: -1 };
+    const hash = createHash('sha256');
+    if (this.header) hash.update(this.header.segment);
+    this.split = {
+      path: file,
+      fd,
+      indexFd,
+      length: this.header?.segment.length ?? 0,
+      indexLength: this.header?.index.length ?? 0,
+      frames: 0,
+      hash,
+      startMs: -1,
+      endMs: -1,
+    };
     return this.split;
   }
 
@@ -365,8 +441,8 @@ export class TdmsSeriesWriter {
     this.split = undefined;
     this.io.close(split.fd);
     this.io.close(split.indexFd);
-    if (split.length === 0) {
-      // Every write to this split failed and was truncated away: leave no empty files behind.
+    if (split.frames === 0) {
+      // Every write to this split failed and was truncated away: leave no split without an image behind.
       rmSync(split.path, { force: true });
       rmSync(`${split.path}_index`, { force: true });
       return;

@@ -126,6 +126,9 @@ const GOLDEN = {
   offsets: [170, 400, 630],
 };
 const SEGMENT_5x3 = 28 + 142 + 60;
+// LBA-REQ-111: a stream header segment for an 8-bit RGBA stream (a lead-in and 176 bytes of metadata, no raw data).
+const STREAM_HEADER_RGBA = 28 + 176;
+const RGBA_5x3 = { stream: 2, width: 5, height: 3, bitDepth: 8, colourType: 6 };
 // Real capture times have 13 digits, which is what makes the metadata 142 bytes.
 const T = (second) => 1_700_000_000_000 + second * 1000;
 
@@ -154,8 +157,12 @@ const readTdms = (file, { index = false } = {}) => {
       for (let props = u32(), j = 0; j < props; j += 1) {
         const name = str();
         const type = u32();
-        assert.equal(type, 0x20, 'every property in an image segment is a string');
-        object.props[name] = str();
+        if (type === 0x07) {
+          object.props[name] = u32();
+        } else {
+          assert.equal(type, 0x20, 'every property is a string or a U32');
+          object.props[name] = str();
+        }
       }
       objects.push(object);
     }
@@ -293,6 +300,56 @@ try {
     assert.deepEqual(tiny.finish().Splits.map((s) => s.ByteSize), [SEGMENT_5x3, SEGMENT_5x3], 'a frame larger than the cap still gets a split of its own');
   }
 
+  // LBA-REQ-111: a stream's series starts every split with a header segment; the images after it are wei05's bytes.
+  {
+    assert.equal(tdmsMod.tdmsLeadIn('TDSm', 176, 0).toString('hex'),
+      '5444536d' + '06000000' + '68120000' + 'b000000000000000' + 'b000000000000000',
+      'a header segment has ToC 0x06 (metadata, new object list; no raw data) and both offsets at the end of its metadata');
+    assert.equal(tdmsMod.tdmsStreamDirName(RGBA_5x3), 'stream-2-5x3');
+    const dir = freshDir();
+    const writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
+    const pngs = GOLDEN.frames.map(([seed]) => goldenPng(seed));
+    const entries = GOLDEN.frames.map(([, ms], i) => writer.append(ms, pngs[i]));
+    const manifest = writer.finish();
+    const split = join(dir, 'images-00001.tdms');
+    const bytes = readFileSync(split);
+    assert.equal(sha(bytes.subarray(STREAM_HEADER_RGBA)), GOLDEN.splitSha, 'after the stream header, the split is byte-identical to the one wei05 build wrote');
+    assert.equal(sha(readFileSync(`${split}_index`).subarray(STREAM_HEADER_RGBA)), GOLDEN.indexSha, 'and so is its .tdms_index companion');
+    assert.deepEqual(entries.map((e) => e.AbsoluteByteOffset), GOLDEN.offsets.map((offset) => offset + STREAM_HEADER_RGBA), 'image offsets count the header');
+    assert.deepEqual(manifest.Splits.map((s) => [s.ByteSize, s.Sha256Hex]), [[690 + STREAM_HEADER_RGBA, sha(bytes)]], 'the split entry covers the header too');
+    const [header, ...images] = readTdms(split);
+    assert.deepEqual([header.tag, header.toc, header.version, header.next, header.rawOffset, header.raw.length], ['TDSm', 0x06, 4712, 176, 176, 0]);
+    assert.deepEqual(header.objects, [
+      { path: '/', rawIndex: 0xffffffff, props: {} },
+      { path: "/'Images'", rawIndex: 0xffffffff, props: { Stream: 2, Width: 5, Height: 3, PixelFormat: 'XRGB U32 LE (0x00RRGGBB)', SourceFormat: 'PNG 8-bit RGBA' } },
+    ], 'the header sets the stream number, the image size and the pixel layout on group Images');
+    assert.equal(images.length, 3);
+    const [indexHeader] = readTdms(`${split}_index`, { index: true });
+    assert.deepEqual([indexHeader.tag, indexHeader.objects], ['TDSh', header.objects], 'the index starts with the same header');
+    assert.equal(tdmsMod.tdmsStreamHeaderMetadata({ stream: 0, width: 1, height: 1, bitDepth: 8, colourType: 4 }).length, 176 + 6,
+      'the source format names gray+alpha');
+
+    const other = new tdmsMod.TdmsSeriesWriter(freshDir(), { stream: RGBA_5x3 });
+    assert.throws(() => other.append(T(1), encodePng(4, 3, 6, samplers[6])), /frame is 4x3, but stream 2 is 5x3/, 'a stream takes only images of its size');
+    assert.throws(() => other.append(T(1), encodePng(5, 4, 6, samplers[6])), /frame is 5x4, but stream 2 is 5x3/);
+    assert.deepEqual(other.finish().Splits, [], 'a refused image opens no split');
+
+    const rolling = new tdmsMod.TdmsSeriesWriter(freshDir(), { stream: RGBA_5x3, capBytes: STREAM_HEADER_RGBA + 2 * SEGMENT_5x3 });
+    [1, 2, 3, 4, 5].forEach((second) => rolling.append(T(second), goldenPng(second)));
+    const rolled = rolling.finish();
+    assert.deepEqual(rolled.Splits.map((s) => s.ByteSize), [STREAM_HEADER_RGBA + 2 * SEGMENT_5x3, STREAM_HEADER_RGBA + 2 * SEGMENT_5x3, STREAM_HEADER_RGBA + SEGMENT_5x3],
+      'the cap counts the header, and every split starts with it');
+    assert.ok(rolled.Splits.every((s) => readTdms(s.SplitPath)[0].toc === 0x06), 'every split is self-describing');
+
+    let free = 1000 + STREAM_HEADER_RGBA + SEGMENT_5x3 - 1;
+    const spacious = new tdmsMod.TdmsSeriesWriter(freshDir(), { stream: RGBA_5x3, minFreeBytes: 1000, freeBytes: () => free });
+    assert.throws(() => spacious.append(T(1), goldenPng(1)), /TDMS_LOW_SPACE|would go below/, 'the first image of a split must leave room for the header too');
+    free += 1;
+    spacious.append(T(1), goldenPng(1));
+    spacious.append(T(2), goldenPng(2));
+    assert.equal(spacious.finish().Frames.length, 2, 'later images in the same split need room for themselves only');
+  }
+
   // Free space: refuse the segment that would cross the minimum, before any file is opened.
   {
     const dir = freshDir();
@@ -383,26 +440,69 @@ try {
     manifest = writer.finish();
     assert.deepEqual([manifest.Frames, manifest.Splits], [[], []]);
     assert.deepEqual(readdirSync(dir), ['index.json'], 'a split that holds no frame is removed at finish');
+
+    // Writes for a stream's new split: header to the split, header to the index, then the frame's three writes.
+    dir = freshDir();
+    ({ io } = scripted({ write: (n) => (n === 2 ? eio() : undefined) }));
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io, stream: RGBA_5x3 });
+    assert.throws(() => writer.append(T(1), goldenPng(1)), /EIO/);
+    assert.deepEqual(readdirSync(dir), [], 'a split whose stream header cannot be written is removed with its index');
+    writer.append(T(2), goldenPng(2));
+    assert.deepEqual(writer.finish().Splits.map((s) => [basename(s.SplitPath), s.ByteSize]), [['images-00001.tdms', STREAM_HEADER_RGBA + SEGMENT_5x3]],
+      'the next split keeps the number and starts with the header');
+
+    dir = freshDir();
+    ({ io, calls } = scripted({ write: (n) => (n === 4 ? eio() : undefined) }));
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io, stream: RGBA_5x3 });
+    assert.throws(() => writer.append(T(1), goldenPng(1)), /EIO/);
+    assert.deepEqual(calls.truncates, [STREAM_HEADER_RGBA, STREAM_HEADER_RGBA], 'a failed image is truncated back to the header');
+    writer.finish();
+    assert.deepEqual(readdirSync(dir), ['index.json'], 'a split that holds only a header is removed at finish');
+
+    dir = freshDir();
+    ({ io } = scripted({ write: (n) => (n === 4 ? eio() : undefined) }));
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io, stream: RGBA_5x3, capBytes: STREAM_HEADER_RGBA + SEGMENT_5x3 - 1 });
+    assert.throws(() => writer.append(T(1), goldenPng(1)), /EIO/);
+    writer.append(T(2), goldenPng(2));
+    assert.deepEqual(writer.finish().Splits.map((s) => basename(s.SplitPath)), ['images-00001.tdms'],
+      'a split that holds only its header takes the next image, even one over the cap, instead of rolling over');
   }
 
-  // ---- Worker message handler ----
+  // ---- Worker message handler: one series per stream (LBA-REQ-111) ----
+  const GRAY_4x4 = { stream: 1, width: 4, height: 4, bitDepth: 8, colourType: 0 };
+  const grayPng = encodePng(4, 4, 0, samplers[0]);
   {
     const posts = [];
     const dir = freshDir();
+    const rgba = { ...RGBA_5x3, stream: 0 };
     let handle = workerMod.createTdmsWorkerHandler({ dir }, (message) => posts.push(message));
-    handle({ type: 'frame', captureMs: 1000, png: goldenPng(1) });
+    handle({ type: 'frame', captureMs: 1000, png: goldenPng(1), stream: rgba });
     assert.deepEqual([posts[0].type, posts[0].ok, posts[0].bytes], ['frame', true, 60]);
     assert.ok(posts[0].decodeMs >= 0 && posts[0].writeMs >= 0, 'a written frame reports its decode and write times');
-    handle({ type: 'frame', captureMs: 2000, png: Buffer.from('not a png') });
-    assert.deepEqual(posts[1], { type: 'frame', captureMs: 2000, ok: false, error: 'frame is not a PNG (bad signature)' });
-    handle({ type: 'frame', captureMs: 3000, png: goldenPng(3) });
-    assert.deepEqual(posts[2], { type: 'frame', captureMs: 3000, ok: false }, 'after the first failure each frame is answered without repeating the error');
+    handle({ type: 'frame', captureMs: 1500, png: grayPng, stream: GRAY_4x4 });
+    handle({ type: 'frame', captureMs: 2000, png: goldenPng(2), stream: rgba });
+    assert.deepEqual(posts.slice(1).map((p) => [p.ok, p.bytes]), [[true, 64], [true, 60]]);
+    handle({ type: 'frame', captureMs: 2500, png: Buffer.from('not a png'), stream: { ...GRAY_4x4, stream: 2 } });
+    assert.deepEqual(posts[3], { type: 'frame', captureMs: 2500, ok: false, error: 'frame is not a PNG (bad signature)' });
+    handle({ type: 'frame', captureMs: 3000, png: goldenPng(3), stream: rgba });
+    assert.deepEqual(posts[4], { type: 'frame', captureMs: 3000, ok: false }, 'after the first failure each frame is answered without repeating the error');
     handle({ type: 'finish' });
-    assert.deepEqual(posts[3], { type: 'finished', frames: 1, splits: 1, bytes: 60, error: 'frame is not a PNG (bad signature)' });
+    assert.deepEqual(posts[5], {
+      type: 'finished', frames: 3, splits: 2, bytes: 184,
+      streams: [
+        { stream: 0, width: 5, height: 3, dir: join(dir, 'stream-0-5x3'), frames: 2, splits: 1, bytes: 120 },
+        { stream: 1, width: 4, height: 4, dir: join(dir, 'stream-1-4x4'), frames: 1, splits: 1, bytes: 64 },
+      ],
+      error: 'frame is not a PNG (bad signature)',
+    }, 'each stream has its own series; a frame that cannot be decoded opens none');
+    assert.deepEqual(readdirSync(dir).sort(), ['stream-0-5x3', 'stream-1-4x4']);
+    const grayHeader = readTdms(join(dir, 'stream-1-4x4', 'images-00001.tdms'))[0];
+    assert.deepEqual(grayHeader.objects[1].props, { Stream: 1, Width: 4, Height: 4, PixelFormat: 'XRGB U32 LE (0x00RRGGBB)', SourceFormat: 'PNG 8-bit gray' },
+      'each series announces its own stream');
 
     posts.length = 0;
     handle = workerMod.createTdmsWorkerHandler({ dir: freshDir(), minFreeBytes: Number.MAX_SAFE_INTEGER }, (message) => posts.push(message));
-    handle({ type: 'frame', captureMs: 1000, png: goldenPng(1) });
+    handle({ type: 'frame', captureMs: 1000, png: goldenPng(1), stream: rgba });
     assert.equal(posts[0].code, 'TDMS_LOW_SPACE', 'the low-space refusal keeps its code');
     assert.match(posts[0].error, /GiB free; another 0\.0 MiB frame would go below/);
 
@@ -410,24 +510,26 @@ try {
     const file = join(root, 'a-file');
     writeFileSync(file, '');
     handle = workerMod.createTdmsWorkerHandler({ dir: join(file, 'tdms') }, (message) => posts.push(message));
-    handle({ type: 'frame', captureMs: 1000, png: goldenPng(1) });
+    handle({ type: 'frame', captureMs: 1000, png: goldenPng(1), stream: rgba });
     handle({ type: 'finish' });
     assert.ok(posts[0].ok === false && typeof posts[0].code === 'string' && posts[0].error.length > 0, `a folder that cannot be created fails the first frame (got ${JSON.stringify(posts[0])})`);
-    assert.deepEqual(posts[1], { type: 'finished', frames: 0, splits: 0, bytes: 0, error: posts[0].error });
+    assert.deepEqual(posts[1], { type: 'finished', frames: 0, splits: 0, bytes: 0, streams: [], error: posts[0].error });
 
     posts.length = 0;
     const gone = freshDir();
-    handle = workerMod.createTdmsWorkerHandler({ dir: gone, capBytes: 100 }, (message) => posts.push(message));
-    rmSync(gone, { recursive: true });
+    handle = workerMod.createTdmsWorkerHandler({ dir: gone }, (message) => posts.push(message));
+    handle({ type: 'frame', captureMs: 1000, png: goldenPng(1), stream: rgba });
+    handle({ type: 'frame', captureMs: 1500, png: grayPng, stream: GRAY_4x4 });
+    rmSync(join(gone, 'stream-0-5x3'), { recursive: true });
     handle({ type: 'finish' });
-    assert.ok(posts[0].type === 'finished' && /ENOENT/.test(posts[0].error), `a manifest that cannot be written is reported at finish (got ${JSON.stringify(posts[0])})`);
+    assert.ok(posts[2].type === 'finished' && /ENOENT/.test(posts[2].error) && posts[2].streams.map((s) => s.stream).join() === '1',
+      `a manifest that cannot be written is reported at finish, and the other streams still finish (got ${JSON.stringify(posts[2])})`);
 
     posts.length = 0;
     handle = workerMod.createTdmsWorkerHandler({ dir: freshDir() }, (message) => posts.push(message));
     handle({ type: 'finish' });
-    assert.deepEqual(posts[0], { type: 'finished', frames: 0, splits: 0, bytes: 0 }, 'a clean finish carries no error');
+    assert.deepEqual(posts[0], { type: 'finished', frames: 0, splits: 0, bytes: 0, streams: [] }, 'a clean finish carries no error');
   }
-
   // ---- Main-thread sink, with a fake worker ----
   const fakeBackend = () => {
     const state = { posts: [], closed: 0, closeError: null };
@@ -440,7 +542,10 @@ try {
     };
     return { state, factory };
   };
-  const packet = (epochMs) => ({ frameIndex: 1, file: 'frame-00001.png', timingTicks64: '0', epochMs, bytes: 3, written: true });
+  const packet = (epochMs, stream = 0) => ({ frameIndex: 1, stream, file: 'frame-00001.png', timingTicks64: '0', epochMs, bytes: 3, written: true });
+  const streamHeader = (stream, width, height, colourType = 6) => ({ record: 'stream', stream, width, height, bitDepth: 8, colourType, interlace: 0, firstFrameIndex: 1, firstEpochMs: 0 });
+  const H0 = streamHeader(0, 5, 3);
+  const H1 = streamHeader(1, 4, 4, 0);
   const framePosts = (state) => state.posts.filter((p) => p.message.type === 'frame').map((p) => p.message.captureMs);
   {
     const runDir = freshDir();
@@ -450,35 +555,51 @@ try {
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, capBytes: 1000, onStop: (error) => stops.push(error.message) });
     assert.deepEqual(state.data, { dir: join(runDir, 'tdms'), minFreeBytes: 0, capBytes: 1000 });
     const source = Buffer.from([1, 2, 3]);
-    sink.offer(packet(1000.7), source);
+    sink.offer(packet(1000.7), source, H0);
     source[0] = 9;
     assert.deepEqual([...state.posts[0].message.png], [1, 2, 3], 'the worker gets a copy, not a view of the ring');
     assert.equal(state.posts[0].transfer[0], state.posts[0].message.png.buffer, 'the copy is transferred, not cloned');
-    sink.offer(packet(1999.9), source);
-    sink.offer(packet(2000), source);
-    sink.offer(packet(3000), source);
+    assert.deepEqual(state.posts[0].message.stream, { stream: 0, width: 5, height: 3, bitDepth: 8, colourType: 6 }, 'the worker gets the stream of the frame');
+    sink.offer(packet(1999.9), source, H0);
+    sink.offer(packet(2000), source, H0);
+    sink.offer(packet(3000), source, H0);
     assert.deepEqual(framePosts(state), [1000, 2000], 'the first frame of each second is selected; a third waits for none');
     state.reply({ type: 'frame', captureMs: 1000, ok: true, bytes: 60, decodeMs: 1.23456, writeMs: 0.5 });
-    sink.offer(packet(3500), source);
+    sink.offer(packet(3500), source, H0);
     assert.deepEqual(framePosts(state), [1000, 2000, 3500], 'a second skipped while the worker was busy stays open for its next frame');
     state.reply({ type: 'frame', captureMs: 2000, ok: true, bytes: 60, decodeMs: 0.1, writeMs: 2.718281 });
     state.reply({ type: 'frame', captureMs: 3500, ok: false, error: 'EIO: i/o error, write', code: 'EIO' });
-    sink.offer(packet(5000), source);
+    sink.offer(packet(5000), source, H0);
     assert.deepEqual(stops, ['EIO: i/o error, write'], 'the first failure stops TDMS once');
     state.reply({ type: 'finished', splits: 9 });
     const finishing = sink.finish();
     assert.equal(sink.finish(), finishing, 'finish is idempotent');
-    sink.offer(packet(6000), source);
+    sink.offer(packet(6000), source, H0);
     assert.deepEqual(state.posts.at(-1).message, { type: 'finish' });
-    state.reply({ type: 'finished', splits: 1, error: 'later error' });
+    const streams = [{ stream: 0, width: 5, height: 3, dir: join(runDir, 'tdms', 'stream-0-5x3'), frames: 2, splits: 1, bytes: 120 }];
+    state.reply({ type: 'finished', splits: 1, streams, error: 'later error' });
     const summary = await finishing;
     assert.deepEqual(summary, {
       schema: 'labview-benchmark-actor/capture-tdms@1', dir: join(runDir, 'tdms'),
       framesOffered: 5, framesSelected: 3, framesWritten: 2, framesSkippedBusy: 1, framesNotWritten: 1, splits: 1, bytesWritten: 120,
-      firstCaptureMs: 1000, lastCaptureMs: 2000, maxDecodeMs: 1.235, maxWriteMs: 2.718, stopped: 'EIO: i/o error, write', stoppedCode: 'EIO',
-    }, 'the summary counts what happened and keeps the first reason TDMS stopped');
+      firstCaptureMs: 1000, lastCaptureMs: 2000, maxDecodeMs: 1.235, maxWriteMs: 2.718, streams, stopped: 'EIO: i/o error, write', stoppedCode: 'EIO',
+    }, 'the summary counts what happened, lists the series of each stream and keeps the first reason TDMS stopped');
     assert.deepEqual(JSON.parse(readFileSync(join(runDir, 'tdms.json'), 'utf8')), summary, 'tdms.json is written next to ring.json');
     assert.equal(state.closed, 1, 'the worker is closed once');
+  }
+  {
+    // LBA-REQ-111: each stream keeps the first frame of each of its own seconds.
+    const { state, factory } = fakeBackend();
+    const sink = new sinkMod.CaptureTdmsSink(freshDir(), { backend: factory });
+    sink.offer(packet(1000), Buffer.alloc(1), H0);
+    sink.offer(packet(1500, 1), Buffer.alloc(1), H1);
+    state.reply({ type: 'frame', captureMs: 1000, ok: true, bytes: 60, decodeMs: 0, writeMs: 0 });
+    state.reply({ type: 'frame', captureMs: 1500, ok: true, bytes: 64, decodeMs: 0, writeMs: 0 });
+    sink.offer(packet(1900, 1), Buffer.alloc(1), H1);
+    sink.offer(packet(2100), Buffer.alloc(1), H0);
+    sink.offer(packet(2200, 1), Buffer.alloc(1), H1);
+    assert.deepEqual(state.posts.map((p) => [p.message.captureMs, p.message.stream.stream]), [[1000, 0], [1500, 1], [2100, 0], [2200, 1]],
+      'a second taken by one stream is still open for the others');
   }
   {
     const runDir = freshDir();
@@ -486,15 +607,15 @@ try {
     const { state, factory } = fakeBackend();
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
     assert.deepEqual(state.data, { dir: join(runDir, 'tdms'), minFreeBytes: 0 });
-    sink.offer(packet(1000), Buffer.alloc(1));
-    sink.offer(packet(2000), Buffer.alloc(1));
+    sink.offer(packet(1000), Buffer.alloc(1), H0);
+    sink.offer(packet(2000), Buffer.alloc(1), H0);
     state.reply({ type: 'frame', captureMs: 1000, ok: false, error: 'PNG is 4x4, 8-bit colour type 3' });
     state.reply({ type: 'frame', captureMs: 2000, ok: false });
     state.closeError = new Error('terminate failed');
     const finishing = sink.finish();
     state.reply({ type: 'finished', splits: 0, error: 'not reported' });
     const summary = await finishing;
-    assert.deepEqual([summary.stoppedCode, summary.framesNotWritten, summary.stopped], ['TDMS_WRITE', 2, 'PNG is 4x4, 8-bit colour type 3'],
+    assert.deepEqual([summary.stoppedCode, summary.framesNotWritten, summary.stopped, summary.streams], ['TDMS_WRITE', 2, 'PNG is 4x4, 8-bit colour type 3', []],
       'a failure without a code is a TDMS write failure; a close that fails is ignored');
   }
   {
@@ -515,8 +636,8 @@ try {
     const { state, factory } = fakeBackend();
     const stops = [];
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, onStop: (error) => stops.push(error.message) });
-    sink.offer(packet(1000), Buffer.alloc(1));
-    sink.offer(packet(2000), Buffer.alloc(1));
+    sink.offer(packet(1000), Buffer.alloc(1), H0);
+    sink.offer(packet(2000), Buffer.alloc(1), H0);
     state.crash(new Error('the TDMS worker exited (code 1)'));
     state.crash(new Error('second report'));
     const summary = await sink.finish();
@@ -529,7 +650,7 @@ try {
     mkdirSync(runDir);
     const { state, factory } = fakeBackend();
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
-    sink.offer(packet(1000), Buffer.alloc(1));
+    sink.offer(packet(1000), Buffer.alloc(1), H0);
     const finishing = sink.finish();
     state.crash(new Error('died while finishing'));
     const summary = await finishing;
@@ -540,7 +661,7 @@ try {
     mkdirSync(runDir);
     const { factory } = fakeBackend();
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 20 });
-    sink.offer(packet(1000), Buffer.alloc(1));
+    sink.offer(packet(1000), Buffer.alloc(1), H0);
     const summary = await sink.finish();
     assert.deepEqual([summary.stopped, summary.stoppedCode, summary.framesNotWritten], ['the TDMS worker did not finish within 0.02 s', 'TDMS_FINISH', 1],
       'a worker that never finishes is given up on');
@@ -563,12 +684,16 @@ try {
   {
     const runDir = freshDir();
     mkdirSync(runDir);
-    const sink = new sinkMod.CaptureTdmsSink(runDir, { capBytes: SEGMENT_5x3 + 1 });
-    sink.offer(packet(1700000000017), goldenPng(1));
-    sink.offer(packet(1700000001017), goldenPng(3));
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { capBytes: STREAM_HEADER_RGBA + SEGMENT_5x3 + 1 });
+    sink.offer(packet(1700000000017), goldenPng(1), H0);
+    sink.offer(packet(1700000000517, 1), grayPng, H1);
+    // Two frames are in flight at most; let the worker answer before the third.
+    for (let waited = 0; sink.inFlight > 0 && waited < 10000; waited += 10) await tick(10);
+    sink.offer(packet(1700000001017), goldenPng(3), H0);
     const summary = await sink.finish();
-    assert.deepEqual([summary.framesWritten, summary.splits, summary.bytesWritten, summary.stopped], [2, 2, 120, null], `the worker writes both frames (got ${JSON.stringify(summary)})`);
-    const manifest = JSON.parse(readFileSync(join(runDir, 'tdms', 'index.json'), 'utf8'));
+    assert.deepEqual([summary.framesWritten, summary.splits, summary.bytesWritten, summary.stopped], [3, 3, 184, null], `the worker writes all three frames (got ${JSON.stringify(summary)})`);
+    assert.deepEqual(summary.streams.map((s) => [s.stream, s.width, s.height, s.frames, s.splits, basename(s.dir)]), [[0, 5, 3, 2, 2, 'stream-0-5x3'], [1, 4, 4, 1, 1, 'stream-1-4x4']]);
+    const manifest = JSON.parse(readFileSync(join(runDir, 'tdms', 'stream-0-5x3', 'index.json'), 'utf8'));
     assert.deepEqual(manifest.Frames.map((f) => [basename(f.SplitPath), f.PixelSha256Hex]), [['images-00001.tdms', GOLDEN.pixelSha[0]], ['images-00002.tdms', GOLDEN.pixelSha[1]]]);
     assert.ok(existsSync(join(runDir, 'tdms.json')));
 
@@ -610,6 +735,51 @@ try {
     assert.deepEqual(seen.map((s) => [s.index, s.written, s.onDisk]), [[1, true, true], [2, true, true], [3, true, true]],
       'each frame is handed over after its file is written');
     assert.ok(seen.every((s, i) => s.data.equals(frames[i])), 'the bytes handed over are the frame, including one that wraps the end of the ring');
+  }
+
+  // ---- LBA-REQ-111: the ring separates frames into streams by PNG format and announces each stream once ----
+  {
+    const frameOf = (width, height, options) => Buffer.concat([SIGNATURE, ihdr(width, height, { colour: 0, ...options }), chunk('IDAT', Buffer.alloc(4)), chunk('IEND', Buffer.alloc(0))]);
+    const base = frameOf(6, 4);
+    const feed = [
+      [base, 0],
+      [frameOf(6, 4, { interlace: 1 }), 1],
+      [base, 0],
+      [frameOf(6, 4, { depth: 16 }), 2],
+      [frameOf(6, 4, { colour: 2 }), 3],
+      [frameOf(7, 4), 4],
+      [frameOf(6, 5), 5],
+      [base, 0],
+    ];
+    const handed = [];
+    let now = 0;
+    const ring = new ringMod.CaptureRing(freshDir(), 4096, {
+      clock: { now: () => { now += 1; return { ticks: BigInt(now), epochMs: 1_700_000_000_000 + now * 1000 }; } },
+      writer: { async write() {} },
+      onFrameWritten: (p, bytes, header) => handed.push([p.frameIndex, p.stream, header.stream, header.firstFrameIndex]),
+    });
+    mkdirSync(ring.dir, { recursive: true });
+    for (const [frame] of feed) {
+      ring.write(frame);
+      await tick();
+    }
+    const summary = await ring.finish();
+    assert.deepEqual(handed.map(([index, stream]) => [index, stream]), feed.map(([, stream], i) => [i + 1, stream]),
+      'a change in size, bit depth, colour type or interlace starts a new stream; a format seen before rejoins its stream');
+    assert.ok(handed.every(([, stream, headerStream]) => stream === headerStream), 'each frame is handed over with its own stream header');
+    const header = (stream, [width, height, bitDepth, colourType, interlace], firstFrameIndex) =>
+      ({ record: 'stream', stream, width, height, bitDepth, colourType, interlace, firstFrameIndex, firstEpochMs: 1_700_000_000_000 + firstFrameIndex * 1000 });
+    const formats = [[6, 4, 8, 0, 0], [6, 4, 8, 0, 1], [6, 4, 16, 0, 0], [6, 4, 8, 2, 0], [7, 4, 8, 0, 0], [6, 5, 8, 0, 0]];
+    const firsts = [1, 2, 4, 5, 6, 7];
+    const records = readFileSync(join(ring.dir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    assert.deepEqual(records.map((r) => (r.record === 'stream' ? `h${r.stream}` : r.frameIndex)), ['h0', 1, 'h1', 2, 3, 'h2', 4, 'h3', 5, 'h4', 6, 'h5', 7, 8],
+      'each stream header comes just before the first packet of its stream');
+    assert.deepEqual(records.filter((r) => r.record === 'stream'), formats.map((format, stream) => header(stream, format, firsts[stream])));
+    assert.deepEqual(summary.streams, formats.map((format, stream) => {
+      const { record: _record, ...rest } = header(stream, format, firsts[stream]);
+      return { ...rest, framesReceived: stream === 0 ? 3 : 1, framesWritten: stream === 0 ? 3 : 1 };
+    }), 'ring.json counts the frames of each stream');
+    assert.deepEqual(JSON.parse(readFileSync(join(ring.dir, 'ring.json'), 'utf8')).streams, summary.streams);
   }
 } finally {
   rmSync(root, { recursive: true, force: true });

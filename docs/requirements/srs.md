@@ -17,6 +17,14 @@ VMs coordinate over a **TCP/UDP bus** rather than a GitHub Discussion.
 Assumptions and constraints are marked as such; everything else is a normative
 requirement. This is planning material — no implementation is claimed.
 
+**System and software requirements:** this SRS holds the extension's software
+requirements. What the system around the extension shall do (the host's RAM and
+drives, ffmpeg, and the tools that read a capture) is in the
+[System Requirements Specification](./syrs.md). Its `LBA-SYS-REQ` rows name, in
+their CodeRef, the `LBA-REQ` rows that they allocate; LBA-REQ-108 to LBA-REQ-111
+are allocated from it. Older rows that still state system-level obligations move
+there under labview-benchmark-actor-plugins/labview-benchmark-actor#6.
+
 **Absorbed model (self-owned):** captured pictures are stored via the **mprr**
 ring-buffer model — its bounded-RAM dual-packet ring buffer (dual-packet policy
 from mprr ADR-0024) and frozen TDMS-compatible `1.0` replay transport — inside each
@@ -136,9 +144,10 @@ progressively.
 | LBA-REQ-105 | The system shall correlate a local capture's GPU samples, agent cues and screen frames on the capture's own time base and export the frames between two markers as a local clip, returning only metadata over MCP. | A local model needs the GPU load, its own cues and the screen between two instants on one clock, without screen pixels leaving the machine (#134). | GPU samples are taken from the nvidia-smi timestamp column at the existing cadence, or recorded unavailable with a reason; `add_capture_marker` and automatic GPU cues reuse the user-click nearest-frame grab; `export_capture_clip` and the Export Clip command write an H.264 MP4 and a receipt inside the capture. | Host-free parser, cue, clip-plan, CLI, MCP and viewer fixtures in `npm test`; a real nvidia-smi parse and a real ffmpeg clip are recorded on the PR. |
 | LBA-REQ-106 | The system shall run one local-model loop without an editor: record a desktop or test-source capture in the extension's format with CPU/RAM and GPU samples, send a prompt to a local Ollama model through the MCP bridge, mark prompt sent, first token, response done and the GPU edges, export a clip around them, and print one metadata-only receipt. | The operator needs to see what a local model does to the GPU and the screen in one command on the machine that holds the screen, Windows first, without VS Code (#134 slice 4). | `node out/mcp/localModelLoop.js` writes `run-<uuid>/capture.json` with the extension's frames, samples and markers, three loop cues and the automatic GPU cues, `clips/clip-<from>-<to>.mp4` from the earliest of prompt sent and the first GPU cue minus 1 s to response done plus 1 s, and one JSON receipt; each prerequisite failure has its own message and exit code. | Host-free argument, planning, Ollama-stream, cue-order and receipt fixtures in `npm test`; a real run with a local Ollama, nvidia-smi and ffmpeg is recorded on the PR. |
 | LBA-REQ-107 | The system shall order a capture's frames by the number in `frame-<n>.png`, never by the file name. | ffmpeg's `frame-%05d.png` is a minimum width, so frame 100,000 (8,333.25 s at 12 fps) is `frame-100000.png`; a text sort puts it before `frame-99998.png` and gives every later frame the wrong index and earlier frames negative `tMs` (#1). | A capture folder holding `frame-99998.png` to `frame-100001.png` assembles in that order with `index` 0 to 3 and rising `tMs`; other names are skipped and equal numbers fall back to the name. | Test (T-107) |
-| LBA-REQ-108 | The system shall write every capture's run folder under the configured capture storage root and refuse to start a capture when that root is missing, not writable or short of free space. | The operator records to a drive he chooses (for example a USB drive at `D:`) instead of the extension's global storage on the system drive, and a long capture can fill a drive, so the check runs before LabVIEW, ffmpeg or the sampler start (#3). | `labviewBenchmarkActor.captureStorageRoot` (absolute; empty keeps the global storage) receives `captures/run-<uuid>/`, and the correlator, clip export and MCP capture tools read the same folder; a missing configured root (never created), a file, an unwritable folder or less free space than `labviewBenchmarkActor.captureMinFreeGiB` (default 50) refuses the capture with the path and both numbers, leaving no run folder and starting no process. | Test (T-108) |
-| LBA-REQ-109 | The system shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind. | Frames are produced at 12 fps whatever the drive does; a USB drive that stalls for a moment must cost ring space, not frames or timing, and the mprr zero-copy ring (ADR-0005) is the store that absorbs it before the TDMS drain of #3. | ffmpeg pipes PNG frames into one preallocated `labviewBenchmarkActor.captureRingMiB` ring (default 256, admitted only when free RAM is at least twice the ring); each frame is stamped with its arrival time and written from the ring to its file, which keeps that time as its mtime; a frame that does not fit is kept as a short packet in `frames.jsonl` with no file; each packet reaches `frames.jsonl` as soon as its frame is written or deferred, with a bounded number waiting in RAM; stop waits for the recorder to close and for the drain, writes `ring.json`, and fails when the drive, the stream or the recorder did. | Test (T-109) |
-| LBA-REQ-110 | The system shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture. | The operator reviews captures as TDMS in Measurement Data Viewer (`wovalab.tdms-viewer`), and converting after the capture with wei05 `build` doubles the work and the wait (#3 slice 3). | With `labviewBenchmarkActor.captureTdms` on (default), a worker thread writes `tdms/images-00001.tdms`, its `.tdms_index` and `index.json` byte for byte as wei05 does; admission keeps 256 MiB of RAM for it; a busy worker skips frames instead of holding the ring; low space, an unsupported PNG or a dead worker stops TDMS with a warning and the capture goes on; stop writes `tdms.json` and names the split to open in Measurement Data Viewer. | Test (T-110) |
+| LBA-REQ-108 | The extension shall write every capture's run folder under the configured capture storage root and refuse to start a capture when that root is missing, not writable or short of free space. | The operator records to a drive he chooses (for example a USB drive at `D:`) instead of the extension's global storage on the system drive, and a long capture can fill a drive, so the check runs before LabVIEW, ffmpeg or the sampler start (#3). | `labviewBenchmarkActor.captureStorageRoot` (absolute; empty keeps the global storage) receives `captures/run-<uuid>/`, and the correlator, clip export and MCP capture tools read the same folder; a missing configured root (never created), a file, an unwritable folder or less free space than `labviewBenchmarkActor.captureMinFreeGiB` (default 50) refuses the capture with the path and both numbers, leaving no run folder and starting no process. | Test (T-108) |
+| LBA-REQ-109 | The extension shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind. | Frames are produced at 12 fps whatever the drive does; a USB drive that stalls for a moment must cost ring space, not frames or timing, and the mprr zero-copy ring (ADR-0005) is the store that absorbs it before the TDMS drain of #3. | ffmpeg pipes PNG frames into one preallocated `labviewBenchmarkActor.captureRingMiB` ring (default 256, admitted only when free RAM is at least twice the ring); each frame is stamped with its arrival time and written from the ring to its file, which keeps that time as its mtime; a frame that does not fit is kept as a short packet in `frames.jsonl` with no file; each packet reaches `frames.jsonl` as soon as its frame is written or deferred, with a bounded number waiting in RAM; stop waits for the recorder to close and for the drain, writes `ring.json`, and fails when the drive, the stream or the recorder did. | Test (T-109) |
+| LBA-REQ-110 | The extension shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture. | The operator reviews captures as TDMS in Measurement Data Viewer (`wovalab.tdms-viewer`), and converting after the capture with wei05 `build` doubles the work and the wait (#3 slice 3). | With `labviewBenchmarkActor.captureTdms` on (default), a worker thread writes each stream's `images-00001.tdms`, its `.tdms_index` and `index.json` byte for byte as wei05 does (LBA-REQ-111); admission keeps 256 MiB of RAM for it; a busy worker skips frames instead of holding the ring; low space, an unsupported PNG or a dead worker stops TDMS with a warning and the capture goes on; stop writes `tdms.json` and names the split to open in Measurement Data Viewer. | Test (T-110) |
+| LBA-REQ-111 | The extension shall separate the frames of every desktop and LabVIEW-launch capture into streams by PNG format and announce each stream with a short header before its first frame, in `frames.jsonl` and at the start of every TDMS split of that stream. | A capture can change resolution while it runs, and a viewer that depends on the resolution for display must know it before it reads an image (#3, operator steer). | Size, bit depth, colour type and interlace each start a new stream and a format seen before rejoins its stream; `frames.jsonl` holds each stream's header before its first packet and `ring.json` counts each stream; each stream has its own TDMS series in `tdms/stream-<n>-<W>x<H>/`, and every split starts with a metadata-only segment setting `Stream`, `Width`, `Height`, `PixelFormat` and `SourceFormat` on group `Images`, followed by image segments byte for byte as wei05 `build` writes them; the Output channel names each stream's split. | Test (T-111) |
 
 ---
 
@@ -3308,8 +3317,9 @@ progressively.
 
 - Status: Proven
 - Area: Actor / run-result (capture storage)
-- Statement: The system shall write every capture's run folder under the configured capture storage root and refuse to start a capture when that root is missing, not writable or short of free space.
-- Rationale: Captures have been written under the extension's global storage, which is on the system
+- Statement: The extension shall write every capture's run folder under the configured capture storage root and refuse to start a capture when that root is missing, not writable or short of free space.
+- Rationale: Allocated from LBA-SYS-REQ-001 and LBA-SYS-REQ-002 of the [SyRS](./syrs.md).
+  Captures have been written under the extension's global storage, which is on the system
   drive. The operator records to a drive he chooses (#3 slice 1; the RAM ring and TDMS drain of
   the later #3 slices write to the same root). A drive that is unplugged, read-only or nearly full has to
   be reported before LabVIEW, ffmpeg or the resource sampler start, not discovered when frames stop.
@@ -3347,8 +3357,9 @@ progressively.
 
 - Status: Proven
 - Area: Actor / run-result (capture storage)
-- Statement: The system shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind.
-- Rationale: ffmpeg wrote each frame straight to the drive, so a drive that stalls (a USB drive at `D:`,
+- Statement: The extension shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind.
+- Rationale: Allocated from LBA-SYS-REQ-003 and LBA-SYS-REQ-004 of the [SyRS](./syrs.md).
+  ffmpeg wrote each frame straight to the drive, so a drive that stalls (a USB drive at `D:`,
   antivirus, a full write cache) stalled ffmpeg and the frame times with it. The mprr design (ADR-0005,
   `experiments/mprr-ring`) puts frames in RAM first: one ring of long packets holds the bytes, and a short
   packet per frame holds its index and time, so timing survives even when bytes cannot. This is #3 slice 2;
@@ -3424,8 +3435,9 @@ progressively.
 
 - Status: Proven
 - Area: Actor / run-result (capture storage)
-- Statement: The system shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture.
-- Rationale: The operator reviews captures as TDMS in Measurement Data Viewer (VS Code extension
+- Statement: The extension shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture.
+- Rationale: Allocated from LBA-SYS-REQ-004, LBA-SYS-REQ-005, LBA-SYS-REQ-006 and LBA-SYS-REQ-008 of
+  the [SyRS](./syrs.md). The operator reviews captures as TDMS in Measurement Data Viewer (VS Code extension
   `wovalab.tdms-viewer`, 0.6.0), the canonical human review tool for wei05 TDMS. wei05 `build` could only
   convert a capture after it ended; this is #3 slice 3, which drains the slice-2 RAM ring into TDMS while the
   capture runs, on the drive set by LBA-REQ-108. A frame is stored uncompressed at 4 bytes per pixel
@@ -3445,9 +3457,10 @@ progressively.
     never defers a PNG frame.
   - The worker decodes 8-bit gray, gray with alpha, RGB and RGBA PNGs with standard compression and filters
     and no interlace into XRGB words, and `TdmsSeriesWriter` appends each as one segment holding channel
-    `/'Images'/'Frame_<CaptureMs>'` (u32 values, property `NI_ChannelName`) to `tdms/images-00001.tdms` and
-    its `.tdms_index`, byte for byte as wei05 `build` writes them, and rolls over to the next split before one
-    would pass 4,294,967,295 bytes. `tdms/index.json` lists each frame's capture time, split, byte offset,
+    `/'Images'/'Frame_<CaptureMs>'` (u32 values, property `NI_ChannelName`) to `images-00001.tdms` and its
+    `.tdms_index` in the frame's stream folder under `tdms/` (LBA-REQ-111), byte for byte as wei05 `build`
+    writes them, and rolls over to the next split before one would pass 4,294,967,295 bytes. The stream's
+    `index.json` lists each frame's capture time, split, byte offset,
     length, width, height, PNG and pixel SHA-256 and each split's size and SHA-256, as wei05 `pull` reads it.
   - Before each frame, the writer refuses one that would leave less free space than
     `labviewBenchmarkActor.captureMinFreeGiB`; a write that fails or makes no progress truncates both files
@@ -3458,13 +3471,60 @@ progressively.
   - Stop finishes TDMS after the ring (also when the ring fails) and writes `tdms.json` (schema
     `labview-benchmark-actor/capture-tdms@1`: frames offered, selected, written, skipped while busy and not
     written, splits, bytes, first and last capture time, slowest decode and write, and why and with which code
-    TDMS stopped, or null). The Output channel gives the counts and, when a frame was written, the path of
-    `images-00001.tdms` to open in Measurement Data Viewer.
+    TDMS stopped, or null). The Output channel gives the counts and, for each stream with a frame, the path of
+    its `images-00001.tdms` to open in Measurement Data Viewer.
 - Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). Thirteen mutants
   each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
   tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start.
+
+### LBA-REQ-111: Capture frames are separated into streams, each announced by a short header
+
+- Status: Proven
+- Area: Actor / run-result (capture storage)
+- Statement: The extension shall separate the frames of every desktop and LabVIEW-launch capture into streams by PNG format and announce each stream with a short header before its first frame, in `frames.jsonl` and at the start of every TDMS split of that stream.
+- Rationale: Allocated from LBA-SYS-REQ-007 and LBA-SYS-REQ-008 of the [SyRS](./syrs.md).
+  A capture can change resolution while it runs (a display mode change, a window that is
+  resized, another monitor). The operator asked that each resolution travel as its own stream with its own
+  short-packet metadata header, so tooling that depends on the resolution for display (Measurement Data
+  Viewer, wei05 `pull`) learns it from the header instead of from each image. Frames still reach RAM first
+  (LBA-REQ-109); the stream is decided from the IHDR the splitter already walks, so it costs no extra copy.
+- Acceptance Criteria:
+  - `PngStreamSplitter` reads the 13-byte IHDR at the start of every frame, whatever the read sizes, and
+    returns its width, height, bit depth, colour type and interlace with the frame's last piece. A frame
+    whose first chunk is not a 13-byte IHDR is not PNG: as for any bad byte (LBA-REQ-109), the ring stops
+    taking frames, keeps the whole frames before it and fails stop, naming the chunk, its length and its byte.
+  - The ring numbers streams from 0 in order of first appearance; a change in any of the five fields starts
+    a new stream, and a format seen before rejoins its stream. Each short packet carries `stream`.
+    `frames.jsonl` holds each stream's header (`"record": "stream"`, the stream number, the five fields,
+    `firstFrameIndex` and `firstEpochMs`) just before the first packet of that stream, appended with that
+    packet while the capture runs, and `ring.json` lists every stream with the frames it received and wrote.
+  - TDMS (LBA-REQ-110) keeps the first frame of each second of each stream, and each stream has its own
+    series in `tdms/stream-<n>-<W>x<H>/` with its own `index.json` (a wei05 series manifest). Every split of
+    a stream, and its `.tdms_index`, starts with a metadata-only header segment (ToC 0x6, no raw data) that
+    sets group `/'Images'` properties `Stream`, `Width` and `Height` (U32), `PixelFormat`
+    (`XRGB U32 LE (0x00RRGGBB)`) and `SourceFormat` (for example `PNG 8-bit RGBA`). After it, the image
+    segments are byte for byte what wei05 `build` writes, and the `index.json` offsets and split sizes count
+    the header.
+  - The split cap and the free-space check count the header of a split about to open; a stream's writer
+    refuses a frame of another size; a split whose header cannot be written is removed with its index and
+    its number is used again; a split that holds only its header takes the next frame and is removed at
+    finish if none comes.
+  - `tdms.json` lists each stream's folder, size, frames, splits and bytes. The Output channel names the
+    `images-00001.tdms` of each stream with a frame, with its stream number and size, to open in
+    Measurement Data Viewer.
+- Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-111). Twenty-five
+  mutants each fail a check: leaving any of the five fields out of the stream key, never writing a stream
+  header, counting a deferred frame as written, accepting an IHDR of the wrong length, accepting any first
+  chunk, not resetting the IHDR copy or the chunk count between frames, sharing the one-per-second
+  selection across streams, giving the header the ToC of an image segment, rolling over a split that holds
+  only its header, leaving the header out of the free-space check, not counting a split's frames, keeping a
+  split that holds only its header, ignoring a width or a height mismatch, writing the wrong stream number,
+  leaving the header out of the index, keeping a split whose header failed, leaving the header out of the
+  split hash, opening a new series for every frame, and dropping the whole frames before a bad first chunk. Checked once by hand on a synthetic two-stream
+  capture: npTDMS 1.14.0, the Measurement Data Viewer 0.6.0 reader (commit `32b6302c`) and wei05 `pull` read
+  the five properties and every image, and the pulled pixels equal the source frames.
 
 ## Traceability (requirement → architecture view / test)
 

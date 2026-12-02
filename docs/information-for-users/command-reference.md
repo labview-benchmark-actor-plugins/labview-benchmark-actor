@@ -87,20 +87,35 @@ that was cut off.
 ### TDMS for Measurement Data Viewer
 
 With `labviewBenchmarkActor.captureTdms` on (the default), the first frame of each second also goes from the
-RAM ring into a TDMS series in the run folder, written by a background thread while the capture runs:
+RAM ring into a TDMS series in the run folder, written by a background thread while the capture runs.
 
-- `tdms/images-00001.tdms` and `tdms/images-00001.tdms_index`: one channel per frame,
-  `/'Images'/'Frame_<capture ms>'`, holding its pixels as 32-bit XRGB values. A split rolls over to
-  `images-00002.tdms` before it would pass 4 GiB.
-- `tdms/index.json`: each frame's capture time, split, byte offset, width, height and SHA-256, in the layout
+Frames are grouped into **streams**: all frames of one size and PNG format form one stream, numbered from 0 in
+the order they first appear. A capture that changes resolution (a display mode change, another monitor) gets
+a new stream; a size seen before goes back to its stream. Each stream has its own folder,
+`tdms/stream-<n>-<width>x<height>/`, holding:
+
+- `images-00001.tdms` and `images-00001.tdms_index`: a short header segment, then one channel per frame,
+  `/'Images'/'Frame_<capture ms>'`, holding its pixels as 32-bit XRGB values. The header sets these
+  properties on group `Images`, so a viewer knows the stream's resolution before it reads an image:
+  `Stream`, `Width`, `Height`, `PixelFormat` (`XRGB U32 LE (0x00RRGGBB)`) and `SourceFormat` (for example
+  `PNG 8-bit RGBA`). A split rolls over to `images-00002.tdms`, which starts with the same header, before it
+  would pass 4 GiB.
+- `index.json`: each frame's capture time, split, byte offset, width, height and SHA-256, in the layout
   wei05 reads.
+
+Next to the stream folders:
+
 - `tdms.json`: frames offered, selected, written and skipped, the bytes written, the slowest decode and write,
-  and why TDMS stopped, if it did.
+  each stream's folder, size, frames, splits and bytes, and why TDMS stopped, if it did.
+- `frames.jsonl` (in the run folder) holds a stream header (`"record": "stream"` with the stream number,
+  width, height, bit depth, colour type, interlace and first frame) just before the first frame of each
+  stream, and `ring.json` counts each stream's frames.
 
 To review a capture, install Measurement Data Viewer release 0.6.0 (`wovalab.tdms-viewer`) as the
 [User Guide §3.3](./user-guide.md#33-review-tdms-files-in-measurement-data-viewer) says, with **Auto Update**
-off, and open the `images-00001.tdms` path that the Output channel prints after Stop Capture. Its tree lists
-one channel per second of the capture.
+off, and open each `images-00001.tdms` path that the Output channel prints after Stop Capture, one line per
+stream with its number and size. Its tree lists the header properties on group `Images` and one channel per
+second of that stream.
 
 TDMS frames are not compressed: a 5760x2160 frame takes about 50 MB, so an hour of capture can take about
 180 GB on top of the PNG frames. TDMS needs 256 MiB of free RAM on top of the ring, and the capture refuses

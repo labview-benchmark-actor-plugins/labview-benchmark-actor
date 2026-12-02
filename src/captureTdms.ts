@@ -1,14 +1,15 @@
 /**
  * LBA-REQ-110: the capture's TDMS sink on the extension host's main thread. The RAM ring hands it every frame it has
- * written; the sink keeps the first frame of each second (wei05 FrameSelector) and passes a copy to the TDMS worker.
+ * written; the sink keeps the first frame of each second of each stream (wei05 FrameSelector, per LBA-REQ-111 stream)
+ * and passes a copy to the TDMS worker.
  * At most TDMS_MAX_IN_FLIGHT frames wait for the worker. When it is busy the frame is skipped, so a slow TDMS drive
  * never holds ring space and never defers PNG frames. The first TDMS failure stops TDMS; the capture goes on.
  */
 import { writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { Worker } from 'node:worker_threads';
-import type { CaptureShortPacket } from './captureRing';
-import type { TdmsRequest, TdmsResponse, TdmsWorkerData } from './tdmsWorker';
+import type { CaptureShortPacket, CaptureStreamHeader } from './captureRing';
+import type { TdmsRequest, TdmsResponse, TdmsStreamResult, TdmsWorkerData } from './tdmsWorker';
 
 export const CAPTURE_TDMS_SETTING = 'labviewBenchmarkActor.captureTdms';
 export const CAPTURE_TDMS_SCHEMA = 'labview-benchmark-actor/capture-tdms@1';
@@ -57,6 +58,8 @@ export interface CaptureTdmsSummary {
   lastCaptureMs: number | null;
   maxDecodeMs: number;
   maxWriteMs: number;
+  /** LBA-REQ-111: one series per stream, in order of stream number. */
+  streams: TdmsStreamResult[];
   /** Why TDMS stopped before the capture ended, or null. */
   stopped: string | null;
   stoppedCode: string | null;
@@ -73,16 +76,22 @@ export interface CaptureTdmsOptions {
 
 const round3 = (ms: number): number => Math.round(ms * 1000) / 1000;
 
+interface FinishReply {
+  splits: number;
+  streams?: TdmsStreamResult[];
+  error?: string;
+}
+
 export class CaptureTdmsSink {
   readonly dir: string;
   private readonly backend: TdmsBackend;
   private readonly onStop?: (error: Error) => void;
   private readonly finishTimeoutMs: number;
-  private lastSecond = -Infinity;
+  private readonly lastSecond = new Map<number, number>();
   private inFlight = 0;
   private workerGone = false;
   private finishing: Promise<CaptureTdmsSummary> | undefined;
-  private settleFinish: ((reply: { splits: number; error?: string }) => void) | undefined;
+  private settleFinish: ((reply: FinishReply) => void) | undefined;
   private readonly summary: CaptureTdmsSummary;
 
   constructor(readonly runDir: string, options: CaptureTdmsOptions = {}) {
@@ -103,6 +112,7 @@ export class CaptureTdmsSink {
       lastCaptureMs: null,
       maxDecodeMs: 0,
       maxWriteMs: 0,
+      streams: [],
       stopped: null,
       stoppedCode: null,
     };
@@ -111,22 +121,23 @@ export class CaptureTdmsSink {
   }
 
   /** The ring calls this after it wrote a frame; `bytes` is only valid during the call. */
-  offer(packet: CaptureShortPacket, bytes: Uint8Array): void {
+  offer(packet: CaptureShortPacket, bytes: Uint8Array, stream: CaptureStreamHeader): void {
     if (this.finishing || this.summary.stopped !== null) return;
     this.summary.framesOffered += 1;
     const captureMs = Math.floor(packet.epochMs);
     const second = Math.floor(captureMs / 1000);
-    if (second <= this.lastSecond) return;
+    if (second <= (this.lastSecond.get(stream.stream) ?? -Infinity)) return;
     if (this.inFlight >= TDMS_MAX_IN_FLIGHT) {
       this.summary.framesSkippedBusy += 1;
       return;
     }
     const png = new Uint8Array(bytes.byteLength);
     png.set(bytes);
-    this.lastSecond = second;
+    this.lastSecond.set(stream.stream, second);
     this.inFlight += 1;
     this.summary.framesSelected += 1;
-    this.backend.post({ type: 'frame', captureMs, png }, [png.buffer]);
+    const { width, height, bitDepth, colourType } = stream;
+    this.backend.post({ type: 'frame', captureMs, png, stream: { stream: stream.stream, width, height, bitDepth, colourType } }, [png.buffer]);
   }
 
   /** Waits for the worker, writes tdms.json next to ring.json and returns the summary. Never throws. */
@@ -136,7 +147,7 @@ export class CaptureTdmsSink {
   }
 
   private async complete(): Promise<CaptureTdmsSummary> {
-    const reply = await new Promise<{ splits: number; error?: string }>((resolve) => {
+    const reply = await new Promise<FinishReply>((resolve) => {
       const timer = setTimeout(() => resolve({ splits: 0, error: `the TDMS worker did not finish within ${this.finishTimeoutMs / 1000} s` }), this.finishTimeoutMs);
       this.settleFinish = (value) => {
         clearTimeout(timer);
@@ -147,6 +158,7 @@ export class CaptureTdmsSink {
     });
     this.settleFinish = undefined;
     this.summary.splits = reply.splits;
+    this.summary.streams = reply.streams ?? [];
     this.summary.framesNotWritten += this.inFlight;
     this.inFlight = 0;
     if (reply.error && this.summary.stopped === null) {
@@ -173,7 +185,7 @@ export class CaptureTdmsSink {
 
   private receive(message: TdmsResponse): void {
     if (message.type === 'finished') {
-      this.settleFinish?.({ splits: message.splits, error: message.error });
+      this.settleFinish?.({ splits: message.splits, streams: message.streams, error: message.error });
       return;
     }
     this.inFlight -= 1;

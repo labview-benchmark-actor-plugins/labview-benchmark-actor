@@ -6,6 +6,10 @@
  * writes the oldest frame to its file while later frames keep arriving, so a slow or stalled drive uses ring space
  * instead of losing frames. A frame that does not fit in the ring is deferred: its short packet is kept and its PNG
  * is not written (mprr policy: short-packet continuity before long-packet completeness).
+ *
+ * LBA-REQ-111: frames that share one PNG format (IHDR width, height, bit depth, colour type, interlace) form a
+ * stream. Each stream gets a short header, written before its first packet, so a consumer knows every resolution
+ * before the first frame of that resolution arrives.
  */
 import { promises as fsp, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
@@ -45,11 +49,24 @@ export function admitCaptureRing(ringBytes: number, freeRamBytes: number, tdmsRe
   }
 }
 
+/** The IHDR fields that put a frame in a stream (LBA-REQ-111). */
+export interface PngFrameFormat {
+  width: number;
+  height: number;
+  bitDepth: number;
+  colourType: number;
+  interlace: number;
+}
+
 export interface PngPiece {
   bytes: Buffer;
   /** This piece holds the last byte of a frame (the end of its IEND chunk). */
   end: boolean;
+  /** Set on the last piece of a frame: the frame's IHDR fields. */
+  format?: PngFrameFormat;
 }
+
+const IHDR_LENGTH = 13;
 
 /** The stream is not PNG from some byte on. `pieces` holds the frames the same read completed before that byte. */
 export class PngStreamError extends Error {
@@ -61,9 +78,10 @@ export class PngStreamError extends Error {
 
 /**
  * Splits a byte stream of concatenated PNG files into frames by walking the chunk lengths, so the letters "IEND"
- * inside compressed image data never end a frame. Pieces are views of the input chunk, not copies. A malformed
- * byte throws a PngStreamError that still returns the frames completed before it, so what is kept does not depend
- * on where the reads were cut.
+ * inside compressed image data never end a frame. Pieces are views of the input chunk, not copies. The first chunk
+ * of every frame must be a 13-byte IHDR; its fields are returned with the frame's last piece. A malformed byte
+ * throws a PngStreamError that still returns the frames completed before it, so what is kept does not depend on
+ * where the reads were cut.
  */
 export class PngStreamSplitter {
   private phase: 'signature' | 'header' | 'body' = 'signature';
@@ -72,6 +90,10 @@ export class PngStreamSplitter {
   private remaining = 0;
   private lastChunk = false;
   private offset = 0;
+  private chunksInFrame = 0;
+  private readonly ihdr = Buffer.alloc(IHDR_LENGTH);
+  private ihdrFilled = 0;
+  private format: PngFrameFormat | undefined;
 
   push(chunk: Buffer): PngPiece[] {
     const pieces: PngPiece[] = [];
@@ -101,21 +123,42 @@ export class PngStreamSplitter {
           if (length > PNG_MAX_CHUNK_LENGTH) {
             throw new PngStreamError(`ffmpeg output is not a PNG stream (chunk length ${length} at byte ${this.offset + i - 8})`, pieces);
           }
+          const type = this.header.toString('latin1', 4, 8);
+          if (this.chunksInFrame === 0 && (type !== 'IHDR' || length !== IHDR_LENGTH)) {
+            throw new PngStreamError(`ffmpeg output is not a PNG stream (the first chunk is ${JSON.stringify(type)} of ${length} bytes, not a 13-byte IHDR, at byte ${this.offset + i - 8})`, pieces);
+          }
+          this.chunksInFrame += 1;
           this.remaining = length + 4;
-          this.lastChunk = this.header.toString('latin1', 4, 8) === 'IEND';
+          this.lastChunk = type === 'IEND';
           this.phase = 'body';
           this.filled = 0;
         }
       } else {
         const take = Math.min(this.remaining, chunk.length - i);
+        if (this.chunksInFrame === 1 && this.ihdrFilled < IHDR_LENGTH) {
+          const copied = Math.min(take, IHDR_LENGTH - this.ihdrFilled);
+          chunk.copy(this.ihdr, this.ihdrFilled, i, i + copied);
+          this.ihdrFilled += copied;
+        }
         this.remaining -= take;
         i += take;
         if (this.remaining === 0) {
           if (this.lastChunk) {
-            pieces.push({ bytes: chunk.subarray(start, i), end: true });
+            pieces.push({ bytes: chunk.subarray(start, i), end: true, format: this.format });
             start = i;
             this.phase = 'signature';
+            this.chunksInFrame = 0;
+            this.ihdrFilled = 0;
           } else {
+            if (this.chunksInFrame === 1) {
+              this.format = {
+                width: this.ihdr.readUInt32BE(0),
+                height: this.ihdr.readUInt32BE(4),
+                bitDepth: this.ihdr[8],
+                colourType: this.ihdr[9],
+                interlace: this.ihdr[12],
+              };
+            }
             this.phase = 'header';
           }
         }
@@ -160,12 +203,27 @@ export const nodeFrameFileWriter: FrameFileWriter = {
 
 export interface CaptureShortPacket {
   frameIndex: number;
+  /** LBA-REQ-111: the frame's stream (its PNG format), numbered from 0 in order of first appearance. */
+  stream: number;
   file: string | null;
   timingTicks64: string;
   epochMs: number;
   bytes: number;
   written: boolean;
   deferred?: 'ring-full' | 'drain-failed';
+}
+
+/** LBA-REQ-111: a stream's short header. frames.jsonl holds it just before the stream's first packet. */
+export interface CaptureStreamHeader extends PngFrameFormat {
+  record: 'stream';
+  stream: number;
+  firstFrameIndex: number;
+  firstEpochMs: number;
+}
+
+export interface CaptureStreamSummary extends Omit<CaptureStreamHeader, 'record'> {
+  framesReceived: number;
+  framesWritten: number;
 }
 
 export interface CaptureRingStats {
@@ -190,6 +248,7 @@ export interface CaptureRingSummary extends Omit<CaptureRingStats, 'usedBytes' |
   maxFrameWriteMs: number;
   firstFrameEpochMs: number | null;
   lastFrameEpochMs: number | null;
+  streams: CaptureStreamSummary[];
 }
 
 /** The fewest short packets that may wait in RAM for frames.jsonl: about 23 minutes at 12 fps of a stalled drive. */
@@ -227,10 +286,11 @@ export interface CaptureRingOptions {
    */
   metadataBudget?: number;
   /**
-   * Called after each frame's file is written, before its ring bytes are released (LBA-REQ-110 TDMS). `bytes` is a
-   * view of the ring and is only valid during the call; an exception thrown here is ignored.
+   * Called after each frame's file is written, before its ring bytes are released (LBA-REQ-110 TDMS), with the
+   * header of the frame's stream (LBA-REQ-111). `bytes` is a view of the ring and is only valid during the call; an
+   * exception thrown here is ignored.
    */
-  onFrameWritten?: (packet: CaptureShortPacket, bytes: Uint8Array) => void;
+  onFrameWritten?: (packet: CaptureShortPacket, bytes: Uint8Array, stream: CaptureStreamHeader) => void;
 }
 
 /** A stop ask (ffmpeg `q`, or SIGINT) gets this long before the recorder is killed. */
@@ -319,7 +379,7 @@ export class CaptureRing {
   private readonly openLog: (file: string) => Promise<CaptureLogFile>;
   private readonly onError?: (error: Error) => void;
   private readonly metadataBudget: number;
-  private readonly onFrameWritten?: (packet: CaptureShortPacket, bytes: Uint8Array) => void;
+  private readonly onFrameWritten?: (packet: CaptureShortPacket, bytes: Uint8Array, stream: CaptureStreamHeader) => void;
   private head = 0;
   private tail = 0;
   private frameStart = 0;
@@ -337,6 +397,11 @@ export class CaptureRing {
   private logging = false;
   private logIdle: Promise<void> = Promise.resolve();
   private logBroken = false;
+  private readonly streams: CaptureStreamHeader[] = [];
+  private readonly streamSummaries: CaptureStreamSummary[] = [];
+  private readonly streamOfFormat = new Map<string, number>();
+  // Streams whose header frames.jsonl has received; the next one due is always this number.
+  private streamsAnnounced = 0;
   private running = false;
   private idle: Promise<void> = Promise.resolve();
   private failure: Error | undefined;
@@ -380,7 +445,7 @@ export class CaptureRing {
     for (const piece of pieces) {
       if (this.closed) break;
       this.append(piece.bytes);
-      if (piece.end) this.publish();
+      if (piece.end) this.publish(piece.format as PngFrameFormat);
     }
     if (malformed !== undefined) this.stopIntake(malformed);
   }
@@ -401,8 +466,9 @@ export class CaptureRing {
 
   /**
    * Call after ffmpeg has closed: waits until every frame in the ring is on the drive, finishes frames.jsonl (one
-   * short packet per frame) and writes ring.json (this summary). Throws if a frame or frames.jsonl could not be
-   * written, the stream was not PNG or ended inside a frame, or the metadata budget was used up.
+   * short packet per frame, each stream's header just before its first packet) and writes ring.json (this
+   * summary). Throws if a frame or frames.jsonl could not be written, the stream was not PNG or ended inside a frame,
+   * or the metadata budget was used up.
    */
   async finish(): Promise<CaptureRingSummary> {
     this.closed = true;
@@ -433,6 +499,7 @@ export class CaptureRing {
       maxFrameWriteMs: Math.round(this.maxFrameWriteMs * 1000) / 1000,
       firstFrameEpochMs: this.firstWrittenEpochMs,
       lastFrameEpochMs: this.lastWrittenEpochMs,
+      streams: this.streamSummaries.map((stream) => ({ ...stream })),
     };
     try {
       writeFileSync(path.join(this.dir, CAPTURE_RING_FILE), `${JSON.stringify(summary, null, 2)}\n`);
@@ -470,12 +537,24 @@ export class CaptureRing {
     this.peakUsedBytes = Math.max(this.peakUsedBytes, this.head - this.tail);
   }
 
-  private publish(): void {
+  private publish(format: PngFrameFormat): void {
     const { ticks, epochMs } = this.clock.now();
     const frameIndex = this.nextIndex;
     this.nextIndex += 1;
+    const key = `${format.width}x${format.height}/${format.bitDepth}/${format.colourType}/${format.interlace}`;
+    let stream = this.streamOfFormat.get(key);
+    if (stream === undefined) {
+      stream = this.streams.length;
+      this.streamOfFormat.set(key, stream);
+      const header: CaptureStreamHeader = { record: 'stream', stream, ...format, firstFrameIndex: frameIndex, firstEpochMs: epochMs };
+      this.streams.push(header);
+      const { record: _record, ...summary } = header;
+      this.streamSummaries.push({ ...summary, framesReceived: 0, framesWritten: 0 });
+    }
+    this.streamSummaries[stream].framesReceived += 1;
     const packet: CaptureShortPacket = {
       frameIndex,
+      stream,
       file: this.dropping ? null : frameFileName(frameIndex),
       timingTicks64: ticks.toString(),
       epochMs,
@@ -504,12 +583,21 @@ export class CaptureRing {
     return this.waiting.length - this.waitingHead + this.logLines.length + this.logInFlight;
   }
 
-  /** Hands every packet whose fate is known, in frame order, to the frames.jsonl writer and forgets it. */
+  /**
+   * Hands every packet whose fate is known, in frame order, to the frames.jsonl writer and forgets it. A stream's
+   * header goes just before its first packet: streams are numbered in order of first appearance and packets settle
+   * in frame order, so the next header due is always stream `streamsAnnounced`.
+   */
   private settle(): void {
     while (this.waitingHead < this.waiting.length) {
       const packet = this.waiting[this.waitingHead] as CaptureShortPacket;
       if (!packet.written && packet.deferred === undefined) break;
-      if (!this.logBroken) this.logLines.push(`${JSON.stringify(packet)}\n`);
+      let line = `${JSON.stringify(packet)}\n`;
+      if (packet.stream === this.streamsAnnounced) {
+        line = `${JSON.stringify(this.streams[packet.stream])}\n${line}`;
+        this.streamsAnnounced += 1;
+      }
+      if (!this.logBroken) this.logLines.push(line);
       this.waiting[this.waitingHead] = undefined;
       this.waitingHead += 1;
     }
@@ -583,8 +671,9 @@ export class CaptureRing {
         this.bytesWritten += frame.end - frame.start;
         this.firstWrittenEpochMs ??= frame.packet.epochMs;
         this.lastWrittenEpochMs = frame.packet.epochMs;
+        this.streamSummaries[frame.packet.stream].framesWritten += 1;
         try {
-          this.onFrameWritten?.(frame.packet, bytes);
+          this.onFrameWritten?.(frame.packet, bytes, this.streams[frame.packet.stream]);
         } catch {
           /* a consumer of written frames must never stop the drain */
         }
