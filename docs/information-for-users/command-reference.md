@@ -62,6 +62,8 @@ Two files in the run folder describe the ring:
   100 ns ticks) and size. A frame that arrived while the ring was full has `"file": null` and
   `"deferred": "ring-full"`: its time is kept, its picture is not, and there is no `frame-<n>.png` for its number.
   The capture and its clips skip that number: the frame before it stays on screen until the next frame arrived.
+  `capture.json` then reports the capture as not authoritative (`dualPacket.outcome` is
+  `degraded-long-deferred`) and lists that frame as a `missing-long-payload`.
   The file grows while the capture runs: a frame's line is added as soon as the frame is on the drive (or
   deferred), in frame order.
 - `ring.json`: the ring size, its peak use, frames received, written, deferred and lost, the drive's write

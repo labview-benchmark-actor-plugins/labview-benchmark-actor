@@ -1351,6 +1351,35 @@ try {
         const gapClip = require(join(repoRoot, 'out', 'captureClip.js')).planClip(gapRecord, gapDir, { fromFrame: 0, toFrame: 4 });
         assert(gapClip.images.length === 5 && gapClip.durationsMs.slice(0, 4).join() === '83,167,83,84',
           `a clip across the gap holds frame 2 until frame 4 arrived (got ${gapClip.durationsMs.join()})`);
+        assert(gapRecord.dualPacket.authoritative === true && gapRecord.dualPacket.frameCount === 5,
+          'without frames.jsonl nothing says a frame is missing, so every frame on disk is authoritative');
+
+        // With the ring's frames.jsonl beside the frames, the dual-packet receipt counts the deferred frame's short
+        // packet as a missing long payload (mprr: short continuity before long completeness), while frames[] and its
+        // positional index stay as they were.
+        copyFileSync(join(ringDir, 'frames.jsonl'), join(gapDir, 'frames.jsonl'));
+        const { framesWithoutPayload } = require(join(repoRoot, 'out', 'captureAssemble.js'));
+        assert(framesWithoutPayload(gapDir).join() === '3', `frames.jsonl names frame 3 as the one without a PNG (got ${framesWithoutPayload(gapDir).join()})`);
+        const ringRecord = ext.assembleCaptureFromDir(gapDir, gapBuilder);
+        const receipt = ringRecord.dualPacket;
+        assert(ringRecord.frameCount === 5 && ringRecord.frames.map((f) => f.index).join() === '0,1,2,3,4'
+          && ringRecord.frames.map((f) => f.tMs).join() === '0,83,250,333,417',
+          `frames[] still holds the five frames with an image at their positions (got ${JSON.stringify(ringRecord.frames.map((f) => [f.index, f.tMs]))})`);
+        assert(receipt.authoritative === false && receipt.outcome === 'degraded-long-deferred' && receipt.frameCount === 6 && receipt.authoritativeFrames === 5
+          && receipt.frames.map((f) => f.frameIndex).join() === '0,1,2,3,4,5'
+          && receipt.frames[2].longBytes === 0 && receipt.frames[2].driftClass === 'missing-long-payload'
+          && receipt.frames[3].longBytes === sized[3].length && receipt.frames[3].outcome === 'authoritative',
+          `the receipt covers all six short packets and marks frame 3 missing (got ${JSON.stringify(receipt)})`);
+        writeFileSync(join(gapDir, 'frames.jsonl'), [
+          '{"record":"stream","stream":0}',
+          '{"frameIndex":1,"file":"frame-00001.png","written":true}',
+          '',
+          '{"frameIndex":2,"file":null,"written":false,"deferred":"drain-failed"}',
+          '{"frameIndex":0,"file":null}',
+          '{"frameIndex":7,"file":nu',
+        ].join('\n'));
+        assert(framesWithoutPayload(gapDir).join() === '2',
+          `only whole short packets of numbered frames without a PNG count; headers, written frames and a cut-off tail do not (got ${framesWithoutPayload(gapDir).join()})`);
       } finally {
         rmSync(gapDir, { recursive: true, force: true });
       }

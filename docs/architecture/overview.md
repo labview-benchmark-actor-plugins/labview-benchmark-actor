@@ -151,7 +151,8 @@ multi-VM / Codespace topology.
   preallocated `captureRingMiB` ring (admitted only when twice its size is free), each frame gets a short
   packet with its arrival time, and a drain writes the oldest frame to the run folder and releases its bytes
   only after the write. A frame that does not fit keeps its short packet in `frames.jsonl` but leaves a gap
-  in the frame files, which assembly and clips skip at the real frame times; `frames.jsonl` receives
+  in the frame files, which assembly and clips skip at the real frame times, while the dual-packet receipt
+  in `capture.json` counts it as a missing long payload; `frames.jsonl` receives
   each packet in frame order as soon as its frame is written or deferred (a bounded number wait in RAM);
   `ring.json` records the ring's peak use and drain rate. Stop waits for the recorder to close before it
   finishes the ring, and fails when ffmpeg ended with an error instead of quitting (LBA-REQ-109).

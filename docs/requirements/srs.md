@@ -3351,7 +3351,10 @@ progressively.
   antivirus, a full write cache) stalled ffmpeg and the frame times with it. The mprr design (ADR-0005,
   `experiments/mprr-ring`) puts frames in RAM first: one ring of long packets holds the bytes, and a short
   packet per frame holds its index and time, so timing survives even when bytes cannot. This is #3 slice 2;
-  slice 3 drains the same ring into TDMS.
+  slice 3 drains the same ring into TDMS. The mprr contract pinned by ADR-0086 governs the `capture.json`
+  record and its dual-packet receipt; its ring constants and 24-byte binary short packet belong to mprr's
+  timing ring, not to this one, which `captureRingMiB` and the RAM check size and whose short packets are
+  JSON lines.
 - Acceptance Criteria:
   - Capture Desktop and Capture LabVIEW Launch (Windows and X11) run ffmpeg with
     `-f image2pipe -c:v png pipe:1` (`ffmpegPipeCaptureArgsForPlatform`, src/capturePlatform.ts), so frames
@@ -3376,6 +3379,10 @@ progressively.
     packet stays in `frames.jsonl` with `"file": null, "deferred": "ring-full"`, and numbering goes on, so
     the gap is ordered by LBA-REQ-107. Assembly keeps every frame after the gap at its arrival time, and a
     clip across the gap shows the frame before it until the next frame arrived.
+  - `capture.json` still lists one frame per PNG, with `index` its position, but its dual-packet receipt
+    (`dualPacket`) covers every short packet in `frames.jsonl`, in frame order: a frame whose packet has
+    `"file": null` is a `missing-long-payload`, so the receipt says `authoritative: false` and
+    `degraded-long-deferred` instead of claiming every frame arrived.
   - Each short packet is appended to `frames.jsonl` in frame order as soon as its frame is written or
     deferred, so the file grows during the capture and RAM holds only the packets that wait behind a frame
     still being written. At most `captureMetadataBudget` packets (one per 4 KiB of ring, at least 16384)
@@ -3393,14 +3400,18 @@ progressively.
     use, frames received, written, deferred and lost, bytes written, truncated tail bytes, drain MB/s and the
     slowest frame write). A drive write that fails is shown once while capturing, and stop fails with the
     number of frames written and the number left in RAM.
-- Verification: `node test/extension-activation.mjs` (T-109). Twenty-one mutants each fail a check: releasing
+- Verification: `node test/extension-activation.mjs`, `node test/branch-coverage.mjs` and
+  `node experiments/mprr-capture-ring/verify-launch-capture.mjs` (T-109). Twenty-nine mutants each fail a check: releasing
   a frame's bytes before its write, not rolling back a deferred frame, not stamping the mtime, stopping
   without waiting for the drain, not copying the wrapped part of a frame, skipping the RAM admission, not
   finishing the ring at stop, leaving ffmpeg writing files, dropping the frames before a bad byte, letting a
   bad stream stop the drain, writing `frames.jsonl` only at stop, dropping the metadata budget, not waiting
   after a kill, never sending `SIGKILL`, stopping without waiting for the recorder to close, not counting an
   append under way, ignoring ffmpeg's exit, dropping its stderr, reporting a killed recorder again,
-  assembling only the frames before a gap, and timing a clip by the frame rate instead of the arrival times.
+  assembling only the frames before a gap, timing a clip by the frame rate instead of the arrival times, and,
+  in the dual-packet receipt, leaving out the frames without a PNG, reading none from `frames.jsonl`,
+  counting written frames or frame 0 from it, numbering by frame number instead of position, not sorting,
+  and counting a frame twice or as both written and missing.
 
 ## Traceability (requirement → architecture view / test)
 
