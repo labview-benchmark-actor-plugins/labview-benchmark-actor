@@ -3378,23 +3378,27 @@ progressively.
   - Each short packet is appended to `frames.jsonl` in frame order as soon as its frame is written or
     deferred, so the file grows during the capture and RAM holds only the packets that wait behind a frame
     still being written. At most `captureMetadataBudget` packets (one per 4 KiB of ring, at least 16384)
-    may wait; when the drive falls that far behind, the ring stops taking frames, the frames already in RAM
+    may wait, counting those in an append to `frames.jsonl` that has not completed; when the drive falls that far behind, the ring stops taking frames, the frames already in RAM
     are still written, and stop fails saying so.
   - Stop asks the recorder to quit and waits for it to close, so every byte it wrote to its stdout is in the
     ring. A recorder still open after 4 s is killed, and after 4 s more killed with `SIGKILL`; one still open
     after that fails stop, after the frames already in the ring are written, saying the last frames may be
-    missing.
+    missing. An ffmpeg that ends any way but by quitting with exit code 0 when asked (a nonzero exit code or a
+    signal, before or after Stop) fails stop the same way, with its exit code or signal and the last lines of
+    its stderr; one that Stop had to kill is only noted in the Output channel. When the ring fails too, stop
+    names both causes.
   - Stop then waits until the drain has written every frame in the ring, finishes `frames.jsonl` (one short
     packet per frame) and writes `ring.json` (schema `labview-benchmark-actor/capture-ring@1`, ring size, peak
     use, frames received, written, deferred and lost, bytes written, truncated tail bytes, drain MB/s and the
     slowest frame write). A drive write that fails is shown once while capturing, and stop fails with the
     number of frames written and the number left in RAM.
-- Verification: `node test/extension-activation.mjs` (T-109). Fifteen mutants each fail a check: releasing
+- Verification: `node test/extension-activation.mjs` (T-109). Nineteen mutants each fail a check: releasing
   a frame's bytes before its write, not rolling back a deferred frame, not stamping the mtime, stopping
   without waiting for the drain, not copying the wrapped part of a frame, skipping the RAM admission, not
   finishing the ring at stop, leaving ffmpeg writing files, dropping the frames before a bad byte, letting a
   bad stream stop the drain, writing `frames.jsonl` only at stop, dropping the metadata budget, not waiting
-  after a kill, never sending `SIGKILL`, and stopping without waiting for the recorder to close.
+  after a kill, never sending `SIGKILL`, stopping without waiting for the recorder to close, not counting an
+  append under way, ignoring ffmpeg's exit, dropping its stderr, and reporting a killed recorder again.
 
 ## Traceability (requirement → architecture view / test)
 

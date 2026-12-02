@@ -206,6 +206,8 @@ let spawnMode = { code: 0 };
 const spawnCalls = [];
 // LBA-REQ-109: what a recorder started with `-f image2pipe` writes to its stdout (PNG bytes, in these reads).
 let pipeChunks = [];
+// How a piped recorder ends (its exit code) and what it writes to stderr.
+let pipeExit = { code: 0, stderr: [] };
 let execFileHandler = () => {
   throw Object.assign(new Error('spawn lbabus ENOENT'), { code: 'ENOENT' });
 };
@@ -231,13 +233,13 @@ const childProcessMock = {
     const piped = Array.isArray(_args) && _args.includes('image2pipe');
     const mkStream = (chunks) => ({ on(event, cb) { if (event === 'data') { for (const chunk of chunks) cb(chunk); } return this; } });
     const handlers = {};
-    const emitClose = () => { if (handlers.close) handlers.close(spawnMode.code); };
+    const emitClose = () => { if (handlers.close) handlers.close(piped ? pipeExit.code : spawnMode.code, null); };
     // LBA-REQ-109: a piped recorder writes its frames only when asked to quit, just before it closes, so a Stop
     // that finished the ring without waiting for the close would lose them.
     let flushPiped = () => {};
     const pipedStream = (chunks) => ({ on(event, cb) { if (event === 'data') flushPiped = () => { for (const chunk of chunks) cb(chunk); }; return this; } });
     const proc = {
-      stdout: piped ? pipedStream(pipeChunks) : mkStream([Buffer.from(streamOutput)]), stderr: mkStream(piped ? [] : [Buffer.from(streamOutput)]),
+      stdout: piped ? pipedStream(pipeChunks) : mkStream([Buffer.from(streamOutput)]), stderr: mkStream(piped ? pipeExit.stderr : [Buffer.from(streamOutput)]),
       stdin: { write() { setImmediate(() => { flushPiped(); emitClose(); }); } }, killed: false,
       on(event, cb) { handlers[event] = cb; return this; },
       once(event, cb) { handlers[event] = cb; return this; },
@@ -1407,6 +1409,25 @@ try {
       const budgeted = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
       assert(/^The capture stopped taking frames after 3 frame\(s\): 3 short packets are waiting/.test(exhausted) && budgeted.map((p) => p.frameIndex).join() === '1,2,3',
         `a used-up budget fails the stop and keeps the packets it held (got ${exhausted})`);
+      // The packets in a frames.jsonl append that has not completed still count against the budget.
+      const appending = drive();
+      let releaseAppend;
+      const appendGate = new Promise((resolve) => { releaseAppend = resolve; });
+      let appends = 0;
+      const slowLog = new ringMod.CaptureRing(ringDir, 4096, {
+        clock: clock(), writer: appending.writer, metadataBudget: 3, onError: () => {},
+        openLog: async () => ({ async appendFile() { appends += 1; if (appends === 1) await appendGate; }, async close() {} }),
+      });
+      const settled = async (count) => { for (let tries = 0; tries < 400 && slowLog.stats().framesWritten < Math.min(count, slowLog.stats().framesReceived); tries += 1) await new Promise((resolve) => setTimeout(resolve, 5)); };
+      for (const [n, frame] of sized.slice(0, 5).entries()) {
+        slowLog.write(frame);
+        await settled(n + 1);
+      }
+      const inFlight = slowLog.stats();
+      assert(inFlight.framesReceived === 3 && inFlight.packetsWaiting === 3, `a stalled append keeps its packets counted (got ${JSON.stringify(inFlight)})`);
+      releaseAppend();
+      try { await slowLog.finish(); } catch { /* the used-up budget fails the stop */ }
+
       assert(ringMod.captureMetadataBudget(16 * MiB) === 16384 && ringMod.captureMetadataBudget(8192 * MiB) === 2 * MiB,
         'the default budget is one packet per 4 KiB of ring, and at least 16384');
 
@@ -1428,6 +1449,10 @@ try {
       try { await ringMod.stopRecorder(stuck, stuck.closed, 5); } catch (error) { neverClosed = error.message; }
       assert(/did not close within 0\.015 s of Stop, even when killed/.test(neverClosed) && stuck.kills.join() === 'TERM,SIGKILL',
         `a recorder that never closes fails the stop (got ${neverClosed})`);
+      assert(ringMod.recorderExitFailure('ffmpeg', { code: 0, signal: null }, 'quit') === undefined
+        && ringMod.recorderExitFailure('ffmpeg', { code: null, signal: 'SIGTERM' }, 'killed') === undefined
+        && /^ffmpeg ended with signal SIGSEGV instead of quitting when Stop asked, so the recording is incomplete$/.test(ringMod.recorderExitFailure('ffmpeg', { code: null, signal: 'SIGSEGV', stderrTail: ' \n' }, 'quit')?.message ?? ''),
+        'only a recorder that quits with exit code 0 when asked, or that Stop killed, ended as asked');
 
       const frameFile = join(ringDir, 'frame-00001.png');
       await ringMod.nodeFrameFileWriter.write(frameFile, sized[0], 1_700_000_123_456.5);
@@ -1493,9 +1518,26 @@ try {
       const ringJson = JSON.parse(readFileSync(join(runDir, 'ring.json'), 'utf8'));
       assert(record.frameCount === 2 && ringJson.ringBytes === 16 * MiB && ringJson.framesWritten === 2 && packets.length === 2, 'the capture assembles the frames the ring wrote');
       assert(packets.every((packet) => Math.abs(statSync(join(runDir, packet.file)).mtimeMs - packet.epochMs) < 1), 'each streamed frame carries its arrival time as its mtime');
+
+      // An ffmpeg that fails after sending frames fails the stop with its exit code and stderr, after its frames are on the drive.
+      const runsBefore = readdirSync(join(root, 'captures'));
+      pipeChunks = reads(Buffer.concat(piped), 9);
+      pipeExit = { code: 1, stderr: [Buffer.from('[gdigrab @ 0x1] Failed to capture image (error 6)\n')] };
+      await desktopCommand.handler();
+      pipeChunks = [];
+      const failedDir = join(root, 'captures', readdirSync(join(root, 'captures')).find((name) => !runsBefore.includes(name)));
+      const errorsBeforeStop = errorMessages.length;
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      pipeExit = { code: 0, stderr: [] };
+      const stopErrors = errorMessages.slice(errorsBeforeStop);
+      assert(stopErrors.some((message) => /ffmpeg ended with exit code 1 instead of quitting when Stop asked, so the recording is incomplete \(ffmpeg said: \[gdigrab @ 0x1\] Failed to capture image \(error 6\)\)/.test(message)),
+        `a failed ffmpeg fails the stop with its exit code and stderr (got ${JSON.stringify(stopErrors)})`);
+      assert(readFileSync(join(failedDir, 'frame-00002.png')).equals(piped[1]) && JSON.parse(readFileSync(join(failedDir, 'ring.json'), 'utf8')).framesWritten === 2
+        && !existsSync(join(failedDir, 'capture.json')), 'the frames a failed ffmpeg sent reach the drive, and no capture is assembled from them');
     } finally {
       os.freemem = realFreemem;
       pipeChunks = [];
+      pipeExit = { code: 0, stderr: [] };
       delete configStore.captureStorageRoot;
       delete configStore.ffmpegPath;
       delete configStore.desktopCaptureIntervalSeconds;

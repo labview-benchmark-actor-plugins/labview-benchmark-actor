@@ -14,7 +14,7 @@ import { appendCaptureMarker, MarkerImageGrabFn, resolveCaptureDir } from './cap
 import { GpuSampler, nvidiaSmiRunner, startGpuSampler } from './gpuSamples';
 import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
 import { CaptureStorage, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
-import { admitCaptureRing, CaptureRing, captureRingBytes, DEFAULT_CAPTURE_RING_MIB, stopRecorder } from './captureRing';
+import { admitCaptureRing, CaptureRing, captureRingBytes, DEFAULT_CAPTURE_RING_MIB, type RecorderExit, recorderExitFailure, stopRecorder } from './captureRing';
 import { ffmpegRunnable, resolveFfmpegCommand } from './captureHost';
 import { registerHumanTasks } from './humanTasks';
 import { resolveLbabusExecutable } from './lbabusPath';
@@ -985,8 +985,8 @@ interface ActiveCapture {
   plane: ActiveCapturePlane;
   dir: string;
   recorder: ChildProcess;
-  /** Settles on the recorder's 'close' event (its stdout fully read), listened to from spawn. */
-  recorderClosed: Promise<void>;
+  /** Settles on the recorder's 'close' event (its stdout fully read), listened to from spawn, with how it ended. */
+  recorderClosed: Promise<RecorderExit>;
   recorderKind: 'frame-sequence' | 'gnome-video';
   ffmpegCommand: string;
   framePattern: string;
@@ -1016,14 +1016,14 @@ function writeCaptureSessionState(cap: ActiveCapture, state: ActiveCaptureState,
   }
 }
 
-async function startGnomeScreencast(videoTemplate: string, output: vscode.OutputChannel): Promise<{ recorder: ChildProcess; videoFile: string; closed: Promise<void> }> {
+async function startGnomeScreencast(videoTemplate: string, output: vscode.OutputChannel): Promise<{ recorder: ChildProcess; videoFile: string; closed: Promise<RecorderExit> }> {
   const recorder = spawn('gjs', ['-c', gnomeScreencastScript(), videoTemplate], {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   recorder.stderr?.on('data', (data: Buffer) => output.append(data.toString()));
-  let markClosed: () => void = () => undefined;
-  const closed = new Promise<void>((resolve) => { markClosed = resolve; });
+  let markClosed: (exit: RecorderExit) => void = () => undefined;
+  const closed = new Promise<RecorderExit>((resolve) => { markClosed = resolve; });
   return new Promise((resolve, reject) => {
     let stdout = '';
     let settled = false;
@@ -1040,8 +1040,8 @@ async function startGnomeScreencast(videoTemplate: string, output: vscode.Output
       }
     };
     recorder.on('error', (error) => finish(error));
-    recorder.on('close', (code) => {
-      markClosed();
+    recorder.on('close', (code, signal) => {
+      markClosed({ code, signal });
       finish(new Error(`GNOME Shell screencast exited before capture began (exit ${code})`));
     });
     recorder.stdout?.on('data', (data: Buffer) => {
@@ -1360,7 +1360,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
 
   // 1) Capture the operator-visible desktop: direct ffmpeg on Windows/Xorg, GNOME Shell recorder on Wayland.
   let recorder: ChildProcess;
-  let recorderClosed: Promise<void>;
+  let recorderClosed: Promise<RecorderExit>;
   let recorderKind: ActiveCapture['recorderKind'] = 'frame-sequence';
   let videoFile: string | undefined;
   let ring: CaptureRing | undefined;
@@ -1386,10 +1386,10 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
       // Read stderr so ffmpeg never blocks on a full pipe; keep the end for an unexpected exit.
       let stderrTail = '';
       ffmpegProcess.stderr?.on('data', (data: Buffer) => { stderrTail = (stderrTail + data.toString()).slice(-4000); });
-      recorderClosed = new Promise<void>((resolve) => {
-        ffmpegProcess.on('close', (code) => {
+      recorderClosed = new Promise<RecorderExit>((resolve) => {
+        ffmpegProcess.on('close', (code, signal) => {
           if (code !== 0 && activeCapture?.recorder === ffmpegProcess) output.appendLine(`ffmpeg exited (code ${code}) during the capture:\n${stderrTail}`);
-          resolve();
+          resolve({ code, signal, stderrTail });
         });
       });
     }
@@ -1486,9 +1486,11 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
   }
   let recorderStopFailure: unknown;
   try {
-    if ((await stopRecorder(cap.recorder, cap.recorderClosed)) === 'killed') {
+    const outcome = await stopRecorder(cap.recorder, cap.recorderClosed);
+    if (outcome === 'killed') {
       output.appendLine('The screen recorder did not quit when asked and was killed; frames it had not written yet are missing.');
     }
+    if (cap.recorderKind === 'frame-sequence') recorderStopFailure = recorderExitFailure('ffmpeg', await cap.recorderClosed, outcome);
   } catch (error) {
     recorderStopFailure = error;
   }
@@ -1517,16 +1519,24 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
 
   const stoppedAt = new Date().toISOString();
   try {
+    let ringFailure: unknown;
     if (cap.ring) {
-      const ring = await cap.ring.finish();
-      const mib = (bytes: number): string => (bytes / 1024 ** 2).toFixed(1);
-      output.appendLine(
-        `capture ring: ${ring.framesWritten} of ${ring.framesReceived} frame(s) written, ${ring.framesDeferred} deferred (ring full); `
-        + `peak ${mib(ring.peakUsedBytes)} of ${mib(ring.ringBytes)} MiB; drain ${ring.drainMBps ?? 0} MB/s, slowest frame ${ring.maxFrameWriteMs} ms`,
-      );
+      try {
+        const ring = await cap.ring.finish();
+        const mib = (bytes: number): string => (bytes / 1024 ** 2).toFixed(1);
+        output.appendLine(
+          `capture ring: ${ring.framesWritten} of ${ring.framesReceived} frame(s) written, ${ring.framesDeferred} deferred (ring full); `
+          + `peak ${mib(ring.peakUsedBytes)} of ${mib(ring.ringBytes)} MiB; drain ${ring.drainMBps ?? 0} MB/s, slowest frame ${ring.maxFrameWriteMs} ms`,
+        );
+      } catch (error) {
+        ringFailure = error;
+      }
     }
-    // The frames that did arrive are on the drive; a recorder that never closed still fails the stop.
-    if (recorderStopFailure !== undefined) throw recorderStopFailure;
+    // The frames that did arrive are on the drive; a recorder that failed or never closed still fails the stop,
+    // and names its own cause beside a ring failure it may have caused.
+    const failures = [recorderStopFailure, ringFailure].filter((failure) => failure !== undefined);
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new Error(failures.map((failure) => (failure instanceof Error ? failure.message : String(failure))).join('; '));
     const record = await assembleCapture(context, cap.dir);
     // Handoff beacon FIRST: the rich stop status (which resolves the agent's await poll) also tells us the
     // peak-write frame, so the correlator opens THERE -- the human + agent land on the evidence, not frame 0.

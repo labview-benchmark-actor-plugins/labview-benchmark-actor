@@ -8,7 +8,6 @@
  * is not written (mprr policy: short-packet continuity before long-packet completeness).
  */
 import { promises as fsp, writeFileSync } from 'node:fs';
-import type { FileHandle } from 'node:fs/promises';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
@@ -201,9 +200,17 @@ export function captureMetadataBudget(ringBytes: number): number {
   return Math.max(MIN_CAPTURE_METADATA_BUDGET, Math.floor(ringBytes / 4096));
 }
 
+/** The open frames.jsonl: appends and a close (a node FileHandle by default). */
+export interface CaptureLogFile {
+  appendFile(text: string): Promise<void>;
+  close(): Promise<void>;
+}
+
 export interface CaptureRingOptions {
   clock?: CaptureClock;
   writer?: FrameFileWriter;
+  /** Opens frames.jsonl for writing (default: a new file through node:fs/promises). */
+  openLog?: (file: string) => Promise<CaptureLogFile>;
   /**
    * Called once, for the first problem: a frame or frames.jsonl cannot be written, the stream is not PNG, or the
    * metadata budget is used up.
@@ -251,6 +258,24 @@ export async function stopRecorder(recorder: StoppableRecorder, closed: Promise<
   throw new Error(`the screen recorder did not close within ${(3 * graceMs) / 1000} s of Stop, even when killed, so the last frames it wrote may be missing`);
 }
 
+/** How a recorder process ended: the exit code and signal of its 'close' event, and the end of its stderr. */
+export interface RecorderExit {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stderrTail?: string;
+}
+
+/**
+ * The failure of a recorder that ended any way but by quitting with exit code 0, as Stop asks it to: a nonzero
+ * code or a signal, whether before Stop or after the ask. A recorder that Stop had to kill (`outcome` 'killed') is
+ * not reported again here.
+ */
+export function recorderExitFailure(name: string, exit: RecorderExit, outcome: 'quit' | 'killed'): Error | undefined {
+  if (outcome === 'killed' || (exit.code === 0 && !exit.signal)) return undefined;
+  const how = exit.code !== null ? `exit code ${exit.code}` : `signal ${exit.signal}`;
+  const said = (exit.stderrTail ?? '').trim().split(/\r?\n/).slice(-3).join(' | ');
+  return new Error(`${name} ended with ${how} instead of quitting when Stop asked, so the recording is incomplete${said ? ` (${name} said: ${said})` : ''}`);
+}
 interface PendingFrame {
   packet: CaptureShortPacket;
   start: number;
@@ -275,6 +300,7 @@ export class CaptureRing {
   private readonly splitter = new PngStreamSplitter();
   private readonly clock: CaptureClock;
   private readonly writer: FrameFileWriter;
+  private readonly openLog: (file: string) => Promise<CaptureLogFile>;
   private readonly onError?: (error: Error) => void;
   private readonly metadataBudget: number;
   private head = 0;
@@ -288,7 +314,9 @@ export class CaptureRing {
   private waiting: (CaptureShortPacket | undefined)[] = [];
   private waitingHead = 0;
   private logLines: string[] = [];
-  private logHandle: FileHandle | undefined;
+  // Packets in the append that is under way: still in RAM until it completes.
+  private logInFlight = 0;
+  private logHandle: CaptureLogFile | undefined;
   private logging = false;
   private logIdle: Promise<void> = Promise.resolve();
   private logBroken = false;
@@ -314,6 +342,7 @@ export class CaptureRing {
     this.buf = Buffer.alloc(capacityBytes);
     this.clock = options.clock ?? monotonicCaptureClock();
     this.writer = options.writer ?? nodeFrameFileWriter;
+    this.openLog = options.openLog ?? ((file) => fsp.open(file, 'w'));
     this.onError = options.onError;
     this.metadataBudget = options.metadataBudget ?? captureMetadataBudget(capacityBytes);
   }
@@ -452,7 +481,7 @@ export class CaptureRing {
   }
 
   private packetsWaiting(): number {
-    return this.waiting.length - this.waitingHead + this.logLines.length;
+    return this.waiting.length - this.waitingHead + this.logLines.length + this.logInFlight;
   }
 
   /** Hands every packet whose fate is known, in frame order, to the frames.jsonl writer and forgets it. */
@@ -481,15 +510,18 @@ export class CaptureRing {
     try {
       while (this.logLines.length > 0) {
         const text = this.logLines.join('');
+        this.logInFlight = this.logLines.length;
         this.logLines = [];
-        this.logHandle ??= await fsp.open(path.join(this.dir, CAPTURE_FRAMES_FILE), 'w');
+        this.logHandle ??= await this.openLog(path.join(this.dir, CAPTURE_FRAMES_FILE));
         await this.logHandle.appendFile(text);
+        this.logInFlight = 0;
       }
     } catch (error) {
       this.logBroken = true;
       this.logLines = [];
       this.fail(error);
     } finally {
+      this.logInFlight = 0;
       this.logging = false;
     }
   }
@@ -498,7 +530,7 @@ export class CaptureRing {
     while (this.logging) await this.logIdle;
     try {
       // A capture with no frames still gets an empty frames.jsonl.
-      if (!this.logBroken) this.logHandle ??= await fsp.open(path.join(this.dir, CAPTURE_FRAMES_FILE), 'w');
+      if (!this.logBroken) this.logHandle ??= await this.openLog(path.join(this.dir, CAPTURE_FRAMES_FILE));
       await this.logHandle?.close();
     } catch (error) {
       this.fail(error);

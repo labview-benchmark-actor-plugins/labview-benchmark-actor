@@ -75,7 +75,9 @@ already in RAM are still written, and stopping reports how many frames were take
 
 **Stop Capture** asks ffmpeg to quit and waits for it to close, so the last frames it sent are kept. If it
 has not closed after 4 s it is killed (the Output channel says so); if it still has not closed after 12 s,
-stopping fails after saving the frames already received.
+stopping fails after saving the frames already received. If ffmpeg ends with an error (a nonzero exit code or
+a crash) instead of quitting when asked, stopping also fails after saving its frames, and shows its exit code
+and the last lines it printed.
 
 ## Handoff Beacon (agent&#8596;human)
 
