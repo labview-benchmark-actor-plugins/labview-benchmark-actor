@@ -136,6 +136,7 @@ progressively.
 | LBA-REQ-105 | The system shall correlate a local capture's GPU samples, agent cues and screen frames on the capture's own time base and export the frames between two markers as a local clip, returning only metadata over MCP. | A local model needs the GPU load, its own cues and the screen between two instants on one clock, without screen pixels leaving the machine (#134). | GPU samples are taken from the nvidia-smi timestamp column at the existing cadence, or recorded unavailable with a reason; `add_capture_marker` and automatic GPU cues reuse the user-click nearest-frame grab; `export_capture_clip` and the Export Clip command write an H.264 MP4 and a receipt inside the capture. | Host-free parser, cue, clip-plan, CLI, MCP and viewer fixtures in `npm test`; a real nvidia-smi parse and a real ffmpeg clip are recorded on the PR. |
 | LBA-REQ-106 | The system shall run one local-model loop without an editor: record a desktop or test-source capture in the extension's format with CPU/RAM and GPU samples, send a prompt to a local Ollama model through the MCP bridge, mark prompt sent, first token, response done and the GPU edges, export a clip around them, and print one metadata-only receipt. | The operator needs to see what a local model does to the GPU and the screen in one command on the machine that holds the screen, Windows first, without VS Code (#134 slice 4). | `node out/mcp/localModelLoop.js` writes `run-<uuid>/capture.json` with the extension's frames, samples and markers, three loop cues and the automatic GPU cues, `clips/clip-<from>-<to>.mp4` from the earliest of prompt sent and the first GPU cue minus 1 s to response done plus 1 s, and one JSON receipt; each prerequisite failure has its own message and exit code. | Host-free argument, planning, Ollama-stream, cue-order and receipt fixtures in `npm test`; a real run with a local Ollama, nvidia-smi and ffmpeg is recorded on the PR. |
 | LBA-REQ-107 | The system shall order a capture's frames by the number in `frame-<n>.png`, never by the file name. | ffmpeg's `frame-%05d.png` is a minimum width, so frame 100,000 (8,333.25 s at 12 fps) is `frame-100000.png`; a text sort puts it before `frame-99998.png` and gives every later frame the wrong index and earlier frames negative `tMs` (#1). | A capture folder holding `frame-99998.png` to `frame-100001.png` assembles in that order with `index` 0 to 3 and rising `tMs`; other names are skipped and equal numbers fall back to the name. | Test (T-107) |
+| LBA-REQ-108 | The system shall write every capture's run folder under the configured capture storage root and refuse to start a capture when that root is missing, not writable or short of free space. | The operator records to a drive he chooses (for example a USB drive at `D:`) instead of the extension's global storage on the system drive, and a long capture can fill a drive, so the check runs before LabVIEW, ffmpeg or the sampler start (#3). | `labviewBenchmarkActor.captureStorageRoot` (absolute; empty keeps the global storage) receives `captures/run-<uuid>/`, and the correlator, clip export and MCP capture tools read the same folder; a missing configured root (never created), a file, an unwritable folder or less free space than `labviewBenchmarkActor.captureMinFreeGiB` (default 50) refuses the capture with the path and both numbers, leaving no run folder and starting no process. | Test (T-108) |
 
 ---
 
@@ -3300,6 +3301,34 @@ progressively.
   fails with `frame-100000.png@0, frame-100001.png@1000, frame-99998.png@-2000, frame-99999.png@-1000`,
   and with the text sort restored in the Wayland finalize step the frame times come out
   `0.0, 83.3, -166.7, -83.3` ms.
+
+### LBA-REQ-108: Captures go to a configured drive that is checked first
+
+- Status: Proven
+- Area: Actor / run-result (capture storage)
+- Statement: The system shall write every capture's run folder under the configured capture storage root and refuse to start a capture when that root is missing, not writable or short of free space.
+- Rationale: Captures have been written under the extension's global storage, which is on the system
+  drive. The operator records to a drive he chooses (#3 slice 1; the RAM ring and TDMS drain of
+  the later #3 slices write to the same root). A drive that is unplugged, read-only or nearly full has to
+  be reported before LabVIEW, ffmpeg or the resource sampler start, not discovered when frames stop.
+- Acceptance Criteria:
+  - `labviewBenchmarkActor.captureStorageRoot` is an absolute path; empty keeps today's
+    `<globalStorage>/captures`, and a bare drive such as `D:` means that drive's root. A relative path is
+    refused with the setting's name.
+  - Each run folder is `<root>/captures/run-<uuid>/` (the mprr VM capture uses `mprr-<ms>/` beside it).
+    Open Benchmark Frame Correlator, Export Clip Between Markers and the MCP capture tools
+    (`LBA_CAPTURE_ROOT`) read the same `captures` folder.
+  - Before LabVIEW is resolved or any process starts, `preflightCaptureStorage` (src/captureStorage.ts)
+    refuses when the configured root does not exist (it is never created, so an unplugged drive is
+    reported), is not a directory, cannot take a new file (a file is created and removed, because
+    `access(W_OK)` ignores Windows ACLs), or has fewer free bytes (`statfs` `bavail × bsize`) than
+    `labviewBenchmarkActor.captureMinFreeGiB` × 2^30 (default 50; 0 turns only the space check off).
+    The error names the path and both numbers, no run folder is created and no process starts.
+  - The default global storage is still created on first use, as before.
+- Verification: `node test/extension-activation.mjs` and `node test/mcp-server.mjs` (T-108). Seven
+  mutants each fail a check: ignoring the setting, skipping the space check, creating a missing configured
+  root, writing the run folder to global storage, reading the latest clip from global storage, dropping the
+  guard from Capture Desktop, and moving the guard after LabVIEW is resolved.
 
 ## Traceability (requirement → architecture view / test)
 

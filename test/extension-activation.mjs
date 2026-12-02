@@ -8,9 +8,9 @@
 // Usage: npm test   (== npm run compile && node test/extension-activation.mjs)
 
 import Module, { createRequire } from 'node:module';
-import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, rmSync, statSync, copyFileSync, chmodSync, utimesSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, statSync, copyFileSync, chmodSync, utimesSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -52,7 +52,8 @@ const sentCommands = [];
 const inputQueue = [];
 const errorResponseQueue = [];
 const openedExternal = [];
-const configStore = {};
+// The host's free disk space must not decide unrelated capture tests; the LBA-REQ-108 tests set their own minimum.
+const configStore = { captureMinFreeGiB: 0 };
 const taskProviders = [];
 let agentsContentProvider = null;
 const mockVscode = {
@@ -1047,6 +1048,132 @@ try {
       await registered.find((command) => command.id === 'labviewBenchmarkActor.captureDesktop').handler();
       assert(errorMessages.slice(before).some((message) => /desktop capture currently requires Windows/.test(message)), 'standalone desktop capture does not silently select a different platform');
     } finally { restorePlatform(); }
+  }
+
+  // LBA-REQ-108 (#3 slice 1): captureStorageRoot holds every run folder, and the storage guard runs before any
+  // capture process starts.
+  {
+    const storageMod = require(join(repoRoot, 'out', 'captureStorage.js'));
+    const GiB = 1024 ** 3;
+    const gs = join(tmpdir(), 'lba-gs');
+    const unset = storageMod.resolveCaptureStorage('  ', gs);
+    assert(unset.root === gs && unset.capturesDir === join(gs, 'captures') && unset.configured === false, 'an empty captureStorageRoot keeps captures in the extension global storage');
+    const someRoot = join(tmpdir(), 'lba-root');
+    const set = storageMod.resolveCaptureStorage(` ${someRoot} `, gs);
+    assert(set.root === someRoot && set.capturesDir === join(someRoot, 'captures') && set.configured === true, 'a configured root holds the captures folder');
+    let relative = '';
+    try { storageMod.resolveCaptureStorage('lba-captures', gs); } catch (error) { relative = error.message; }
+    assert(/labviewBenchmarkActor\.captureStorageRoot must be an absolute path/.test(relative), `a relative root is refused (got ${relative})`);
+    if (sep === '\\') assert(storageMod.resolveCaptureStorage('D:', gs, 'win32').root === 'D:\\', 'a bare drive letter is read as that drive\'s root');
+    for (const bad of [-1, '50', Number.NaN, Infinity, null]) {
+      let message = '';
+      try { storageMod.captureMinFreeBytes(bad); } catch (error) { message = error.message; }
+      assert(/captureMinFreeGiB must be a number of GiB, 0 or more/.test(message), `captureMinFreeGiB ${String(bad)} is refused`);
+    }
+    assert(storageMod.captureMinFreeBytes(0) === 0 && storageMod.captureMinFreeBytes(50) === 50 * GiB, 'captureMinFreeGiB is read in GiB');
+    const preflight = (storage, minFreeGiB, fake) => {
+      const calls = [];
+      const probe = {
+        kind: (dir) => { calls.push(['kind', dir]); return fake.kind ?? 'dir'; },
+        ensureDir: (dir) => { calls.push(['ensureDir', dir]); },
+        probeWrite: (dir) => { calls.push(['probeWrite', dir]); if (fake.writeError) throw fake.writeError; },
+        freeBytes: (dir) => { calls.push(['freeBytes', dir]); return fake.free ?? 100 * GiB; },
+      };
+      try {
+        return { check: storageMod.preflightCaptureStorage(storage, minFreeGiB, probe), message: '', ops: calls.map(([op]) => op) };
+      } catch (error) {
+        return { check: undefined, message: error.message, ops: calls.map(([op]) => op) };
+      }
+    };
+    let result = preflight(set, 50, { kind: 'missing' });
+    assert(/does not exist/.test(result.message) && !result.ops.includes('ensureDir') && !result.ops.includes('probeWrite'), 'a missing configured root is refused and never created');
+    result = preflight(unset, 50, {});
+    assert(result.message === '' && result.ops[0] === 'ensureDir', 'the default global storage is created as before');
+    result = preflight(set, 50, { kind: 'other' });
+    assert(/is not a directory/.test(result.message) && !result.ops.includes('probeWrite'), 'a file given as the root is refused');
+    result = preflight(set, 50, { writeError: Object.assign(new Error('denied'), { code: 'EACCES' }) });
+    assert(/is not writable \(EACCES\)/.test(result.message) && !result.ops.includes('freeBytes'), 'an unwritable root is refused');
+    result = preflight(set, 50, { free: 49.9 * GiB });
+    assert(/has 49\.9 GiB free, less than labviewBenchmarkActor\.captureMinFreeGiB \(50\.0 GiB\)/.test(result.message), `a root below the minimum is refused with both numbers (got ${result.message})`);
+    assert(/less than/.test(preflight(set, 50, { free: 50 * GiB - 1 }).message), 'one byte under the minimum is refused');
+    result = preflight(set, 50, { free: 50 * GiB });
+    assert(result.check && result.check.freeBytes === 50 * GiB && result.check.minFreeBytes === 50 * GiB, 'exactly the minimum is admitted');
+
+    const realRoot = mkdtempSync(join(tmpdir(), 'lba-storage-root-'));
+    const restorePlatform = setPlatform('win32');
+    const gsCaptures = join(gsRoot, 'captures');
+    const gsRunsBefore = existsSync(gsCaptures) ? readdirSync(gsCaptures).length : 0;
+    try {
+      const probe = storageMod.nodeCaptureStorageProbe;
+      probe.probeWrite(realRoot);
+      assert(readdirSync(realRoot).length === 0, 'the write probe leaves nothing behind');
+      assert(probe.freeBytes(realRoot) > 0, 'statfs reports the root\'s free space');
+      writeFileSync(join(realRoot, 'not-a-dir'), '');
+      assert(probe.kind(realRoot) === 'dir' && probe.kind(join(realRoot, 'not-a-dir')) === 'other' && probe.kind(join(realRoot, 'absent')) === 'missing', 'the probe tells folders, files and missing paths apart');
+      rmSync(join(realRoot, 'not-a-dir'));
+
+      const desktopCommand = registered.find((command) => command.id === 'labviewBenchmarkActor.captureDesktop');
+      const launchCommand = registered.find((command) => command.id === 'labviewBenchmarkActor.captureLaunch');
+      configStore.ffmpegPath = process.execPath;
+      configStore.desktopCaptureIntervalSeconds = 60;
+      const refused = async (command, pattern, label) => {
+        const errorsBefore = errorMessages.length;
+        const spawnsBefore = spawnCalls.length;
+        await command.handler();
+        const errors = errorMessages.slice(errorsBefore);
+        assert(errors.some((message) => pattern.test(message)), `${label} (got ${JSON.stringify(errors)})`);
+        assert(spawnCalls.length === spawnsBefore, `${label}: no process is started`);
+      };
+      const unplugged = join(realRoot, 'unplugged');
+      configStore.captureStorageRoot = unplugged;
+      await refused(desktopCommand, /^Capture Desktop failed: Capture storage root .*unplugged does not exist/, 'a missing root refuses the desktop capture');
+      assert(!existsSync(unplugged), 'a missing root is not created');
+      configStore.captureStorageRoot = 'relative-captures';
+      await refused(desktopCommand, /must be an absolute path/, 'a relative root refuses the desktop capture');
+      configStore.captureStorageRoot = realRoot;
+      configStore.captureMinFreeGiB = 1e6;
+      await refused(desktopCommand, /less than labviewBenchmarkActor\.captureMinFreeGiB \(1000000\.0 GiB\)/, 'a root below captureMinFreeGiB refuses the desktop capture');
+      configStore.labviewPath = join(realRoot, 'no-labview', 'LabVIEW.exe');
+      await refused(launchCommand, /^Capture LabVIEW Launch failed: .*less than labviewBenchmarkActor\.captureMinFreeGiB/, 'the storage guard runs before LabVIEW is resolved');
+      assert(!existsSync(join(realRoot, 'captures')), 'a refused capture leaves no run folder');
+
+      configStore.captureMinFreeGiB = 0;
+      const spawnsBefore = spawnCalls.length;
+      await desktopCommand.handler();
+      const runs = existsSync(join(realRoot, 'captures')) ? readdirSync(join(realRoot, 'captures')) : [];
+      assert(runs.length === 1 && /^run-/.test(runs[0]) && spawnCalls.slice(spawnsBefore).some((call) => call.args?.includes('gdigrab')), 'the configured root receives the run folder');
+      assert((existsSync(gsCaptures) ? readdirSync(gsCaptures).length : 0) === gsRunsBefore, 'a configured root keeps the run out of global storage');
+      const runDir = join(realRoot, 'captures', runs[0]);
+      const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgAI/ScL9WQAAAABJRU5ErkJggg==', 'base64');
+      const { crc32 } = require('node:zlib');
+      for (let offset = 8; offset + 12 <= image.length;) {
+        const length = image.readUInt32BE(offset);
+        image.writeUInt32BE(crc32(image.subarray(offset + 4, offset + 8 + length)), offset + 8 + length);
+        offset += 12 + length;
+      }
+      writeFileSync(join(runDir, 'frame-00001.png'), image);
+      writeFileSync(join(runDir, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      assert(existsSync(join(runDir, 'capture.json')), 'a capture under the configured root finalizes in place');
+      const pendingInputs = inputQueue.splice(0);
+      const clipErrors = errorMessages.length;
+      inputQueue.push('');
+      try {
+        await registered.find((command) => command.id === 'labviewBenchmarkActor.exportClip').handler();
+      } finally {
+        inputQueue.splice(0);
+        inputQueue.push(...pendingInputs);
+      }
+      assert(errorMessages.slice(clipErrors).some((message) => message.includes(runs[0].slice('run-'.length)) && /has 0 marker\(s\)/.test(message)), 'Export Clip reads the latest capture from the configured root');
+    } finally {
+      delete configStore.captureStorageRoot;
+      delete configStore.labviewPath;
+      delete configStore.ffmpegPath;
+      delete configStore.desktopCaptureIntervalSeconds;
+      configStore.captureMinFreeGiB = 0;
+      restorePlatform();
+      rmSync(realRoot, { recursive: true, force: true });
+    }
   }
 
   // captureLaunch Windows body: with no resolvable LabVIEW it short-circuits at resolveLabview with the

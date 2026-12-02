@@ -311,6 +311,12 @@ assert(envCapture.LBA_CAPTURE_ROOT === '/private/global-storage/captures', 'busE
 assert(envCapture.LBA_FFMPEG_PATH === undefined, 'busEnvFromConfig omits LBA_FFMPEG_PATH when the ffmpegPath setting is empty');
 const envFfmpeg = providerMod.busEnvFromConfig({ netHosts: '', netLog: '' }, '', '/opt/ffmpeg/bin/ffmpeg');
 assert(envFfmpeg.LBA_FFMPEG_PATH === '/opt/ffmpeg/bin/ffmpeg' && envFfmpeg.LBA_CAPTURE_ROOT === undefined, 'busEnvFromConfig passes the configured ffmpegPath to the MCP server for export_capture_clip');
+// LBA-REQ-108: the MCP capture tools read the same captures folder as the capture commands.
+const storageRoot = join(root, 'capture-drive');
+const gsDir = join(root, 'global-storage');
+assert(providerMod.mcpCaptureRoot('', gsDir) === join(gsDir, 'captures'), 'mcpCaptureRoot keeps global storage when captureStorageRoot is empty');
+assert(providerMod.mcpCaptureRoot(storageRoot, gsDir) === join(storageRoot, 'captures') && providerMod.mcpCaptureRoot(storageRoot, undefined) === join(storageRoot, 'captures'), 'mcpCaptureRoot follows captureStorageRoot');
+assert(providerMod.mcpCaptureRoot('relative', gsDir) === '' && providerMod.mcpCaptureRoot('', undefined) === '', 'mcpCaptureRoot gives no root for an invalid setting or a host without global storage');
 const fDefault = providerMod.buildBenchmarkActorMcpServerDefinitionFields({ extensionPath: '/x', execPath: '/node', version: '1.2.3' });
 assert(fDefault.args[0] === providerMod.resolveBenchmarkActorMcpServerScriptPath('/x') && fDefault.version === '1.2.3', 'buildFields resolves the default script path + carries the version');
 const capturedDirect = [];

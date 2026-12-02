@@ -12,6 +12,7 @@ import { exportCaptureClip, parseClipArgs } from './captureClip';
 import { appendCaptureMarker, MarkerImageGrabFn, resolveCaptureDir } from './captureMarkers';
 import { GpuSampler, nvidiaSmiRunner, startGpuSampler } from './gpuSamples';
 import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
+import { CaptureStorage, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
 import { ffmpegRunnable, resolveFfmpegCommand } from './captureHost';
 import { registerHumanTasks } from './humanTasks';
 import { resolveLbabusExecutable } from './lbabusPath';
@@ -1043,8 +1044,24 @@ async function startGnomeScreencast(videoTemplate: string, output: vscode.Output
 function captureCfg<T>(key: string, dflt: T): T {
   return vscode.workspace.getConfiguration('labviewBenchmarkActor').get<T>(key, dflt);
 }
+function captureStorage(context: vscode.ExtensionContext): CaptureStorage {
+  return resolveCaptureStorage(captureCfg<unknown>('captureStorageRoot', ''), context.globalStorageUri.fsPath);
+}
 function capturesRoot(context: vscode.ExtensionContext): string {
-  return path.join(context.globalStorageUri.fsPath, 'captures');
+  return captureStorage(context).capturesDir;
+}
+/** LBA-REQ-108: check the capture storage before any capture process starts. Returns the captures folder, or
+ *  undefined after reporting why the capture cannot start there. */
+function preflightCapturesRoot(context: vscode.ExtensionContext, output: vscode.OutputChannel, label: string): string | undefined {
+  try {
+    const storage = captureStorage(context);
+    const check = preflightCaptureStorage(storage, captureCfg<unknown>('captureMinFreeGiB', DEFAULT_CAPTURE_MIN_FREE_GIB));
+    output.appendLine(`capture storage: ${storage.capturesDir} (${(check.freeBytes / 1024 ** 3).toFixed(1)} GiB free, minimum ${(check.minFreeBytes / 1024 ** 3).toFixed(1)} GiB)`);
+    return storage.capturesDir;
+  } catch (err) {
+    reportUiError(output, label, err);
+    return undefined;
+  }
 }
 function resolveLabview(): string | null {
   const configured = captureCfg<string>('labviewPath', '').trim();
@@ -1138,7 +1155,9 @@ async function captureLaunchMprrCommand(context: vscode.ExtensionContext, output
   const vncPassword = captureCfg<string>('mprrVncPassword', '').trim();
   const iterations = captureCfg<number>('mprrIterations', 5);
   const targetVm = captureCfg<string>('mprrTargetVm', '').trim();
-  const dir = path.join(capturesRoot(context), `mprr-${Date.now()}`);
+  const mprrCapturesDir = preflightCapturesRoot(context, output, 'Capture LabVIEW Launch (mprr)');
+  if (!mprrCapturesDir) return;
+  const dir = path.join(mprrCapturesDir, `mprr-${Date.now()}`);
   try {
     mkdirSync(dir, { recursive: true });
   } catch (err) {
@@ -1222,6 +1241,8 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     }
     return;
   }
+  const capturesDir = preflightCapturesRoot(context, output, desktop ? 'Capture Desktop' : 'Capture LabVIEW Launch');
+  if (!capturesDir) return;
   const labview = desktop ? null : resolveLabview();
   if (!desktop && !labview) {
     void vscode.window.showErrorMessage(
@@ -1284,7 +1305,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     }
   }
   const runId = newCaptureRunId();
-  const dir = path.join(capturesRoot(context), `run-${runId}`);
+  const dir = path.join(capturesDir, `run-${runId}`);
   const framePattern = path.join(dir, 'frame-%05d.png');
   try {
     mkdirSync(dir, { recursive: true });

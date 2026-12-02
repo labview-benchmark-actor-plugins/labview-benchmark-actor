@@ -266,6 +266,17 @@
           "maximum": 120,
           "description": "Frame interval for standalone Windows desktop capture."
         },
+        "labviewBenchmarkActor.captureStorageRoot": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Folder (absolute path, for example `D:\\lba-captures` or `D:`) whose `captures\\run-<uuid>` subfolders hold every capture. Leave empty to keep captures in the extension's global storage. A capture refuses to start when this folder is missing (it is never created, so an unplugged drive is reported), is not writable, or has less free space than `#labviewBenchmarkActor.captureMinFreeGiB#`. The correlator and clip export read the same folder; reload the window after changing it so the MCP capture tools follow."
+        },
+        "labviewBenchmarkActor.captureMinFreeGiB": {
+          "type": "number",
+          "default": 50,
+          "minimum": 0,
+          "markdownDescription": "Free space (GiB) the capture storage (`#labviewBenchmarkActor.captureStorageRoot#`, or the extension's global storage) must have before a capture starts. `0` turns the free-space check off; the folder must still exist and be writable."
+        },
         "labviewBenchmarkActor.gpuCueThresholdPct": {
           "type": "integer",
           "default": 10,
