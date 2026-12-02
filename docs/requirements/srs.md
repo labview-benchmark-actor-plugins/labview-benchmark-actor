@@ -3475,26 +3475,33 @@ progressively.
   - Before each frame, the writer refuses one that would leave less free space than
     `labviewBenchmarkActor.captureMinFreeGiB`, counting the segment, its index entry, the frame's journal line
     and, for a split about to open, the stream header in both files. The journal line that closes a split and
-    the `index.json` written at finish come out of that reserve. A frame counts only after the segment and its index entry are
+    the `index.json` written at finish come out of that reserve. A frame that waited for the PNG frames before
+    a write chunk or an fsync has the free space checked again against what it has left to write, since the PNG
+    frames may have used the drive meanwhile, and is rolled back as `TDMS_LOW_SPACE` when that no longer fits. A frame counts only after the segment and its index entry are
     fsynced and its pixels are read back and match their SHA-256 (a mismatch is `TDMS_VERIFY`). A write, fsync
     or read-back that fails truncates both files back to the last whole segment, trying each file on its own.
     A split that cannot be cut back is torn: it takes no more frames, it and its frames stay out of
     `index.json`, it is removed at finish, and the next split takes its number. A split with no frames is
     removed. The read-back uses a chunk allocated for that frame, so a writer holds no buffer between frames.
+    A split with frames that closes is recorded even when closing it or its index fails, since each of its
+    frames was fsynced and read back: both files are closed on their own, a rollover whose close fails
+    refuses the frame that rolled over (TDMS stops), and a close that fails at finish is reported while
+    `index.json` still lists the split.
   - Once a frame counts, the writer appends its `index.json` entry and the lengths of both files as a line of
     `index.journal.jsonl` in the series folder, and a frame whose line cannot be written is rolled back like a
     failed write; a split that closes adds its `index.json` entry. Finish writes `index.json`, then removes the
     journal. A series with no whole `index.json` (its worker died) is recovered from its journal
     (`recoverTdmsSeries`): the replay stops at the first line that is not a whole JSON record of a known kind;
     a split number taken again drops the frames journaled for the earlier file; a closed split is kept only at
-    its journaled size; an open split is kept only when both files are at least their journaled length and
+    its journaled size with its `.tdms_index` at the length journaled for its last frame; an open split is kept only when both files are at least their journaled length and
     each frame's pixels read back with their journaled SHA-256, and is then cut back to its last journaled
     frame. Split files not kept are removed, `index.json` is written and the journal is removed. Only a split
     file that is missing, of another size or that fails these checks is left out: any other failure to read the
     journal, `index.json` or a split, or to change a file (EIO, EACCES), fails recovery and leaves the files for
     a later one, and an `index.json` that cannot be read is never taken for a missing one. Recovery touches and
     publishes only files in the series folder, whatever folder the journal names, and it checks whether it was
-    stopped before each cut, removal and write, so a stopped recovery leaves the journal for a later one.
+    stopped before each read after the journal (each `stat`, read-back open and read-back chunk) and each cut,
+    removal and write, so a stopped recovery reads no further and leaves the journal for a later one.
   - The first frame TDMS cannot take, a full drive or a worker that dies stops TDMS once, with a warning that
     the PNG capture goes on; the capture itself is unaffected. A recorder that cannot start, whether `spawn`
     throws or ffmpeg emits `error` (a missing ffmpeg), still finishes the worker and replaces the run's
@@ -3508,15 +3515,18 @@ progressively.
     first and last capture time, slowest decode and write, each stream in stream order with the frames, bytes,
     first and last capture time and first split its `index.json` holds, and why and with which code TDMS stopped, or
     null). The frames written, bytes, splits and capture times are those the streams' `index.json` files hold.
-    When the worker dies, Stop recovers the series of every stream it sent frames to from their journals. A
-    worker that has not finished within 120 s is given up on: Stop does not wait for it to close, its later
+    When the worker dies, Stop recovers the series of every stream it sent frames to from their journals, once
+    the worker's shutdown confirms that it exited. The worker has 120 s to finish and exit: Stop waits for its
+    shutdown only until then, also after a reply. A worker that has not finished, or whose shutdown has not
+    confirmed that it exited, within 120 s is given up on: Stop does not wait for it to close, its later
     replies change nothing, and only the `index.json` files it has published count, while the other series
-    and their journals are left as they are. Reading or recovering the series also stops after 120 s, and
-    `tdms.json` is written without blocking the extension host within the same deadline (`TDMS_SUMMARY` when
+    and their journals are left as they are. Reading or recovering the series also stops after 120 s: no
+    other stream is started then, and a recovery under way stops before its next read or change. `tdms.json`
+    is written without blocking the extension host within the same deadline (`TDMS_SUMMARY` when
     it is not), so Stop waits at most 240 s for TDMS. The Output channel gives the counts and, for each stream
     with a frame, the path of the first split its `index.json` lists, to open in Measurement Data Viewer.
-- Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). Ninety-five
-  mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+- Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). A hundred and
+  eleven mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
   tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start; and, from the PR #7
@@ -3547,7 +3557,13 @@ progressively.
   cutting a split or its index, removing a stray, writing `index.json` or removing the journal without its
   stop check, naming `images-00001.tdms` instead of the first split kept in `tdms.json` or the Output,
   writing `tdms.json` past the deadline, a Capture while the last one stops, the stopping guard never set or
-  never cleared, and a second Stop's message.
+  never cleared, and a second Stop's message; and, from its fifth round, recovering a dead worker whose
+  shutdown never ends or fails, starting another stream's recovery after the deadline, no free-space check
+  after a wait, checking a frame's full size after a wait instead of what it has left, the worker not saying
+  it waited, closing a split's index only when the split's close succeeds, dropping a split whose close
+  fails, ignoring a close failure at rollover or at finish (in the writer or in the worker), keeping a closed
+  split whose index is not at its journaled length, and a `stat`, read-back open or read-back chunk with no
+  stop check before it or no stop handed to the read-back.
 
 ### LBA-REQ-111: Capture frames are separated into streams, each announced by a short header
 

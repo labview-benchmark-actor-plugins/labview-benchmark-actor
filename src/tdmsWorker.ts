@@ -25,10 +25,16 @@ export const TDMS_BACKLOG_WAIT_MS = 1000;
 
 /**
  * Waits for as long as the sink says PNG frames are waiting for the drive. The sink follows the ring as frames arrive
- * and as they reach the drive, and wakes the worker when they have caught up; finishing clears the word too.
+ * and as they reach the drive, and wakes the worker when they have caught up; finishing clears the word too. Returns
+ * whether it waited, since the PNG frames may have used the drive's free space meanwhile.
  */
-export function waitWhilePngBacklog(backlog: Int32Array | undefined, recheckMs = TDMS_BACKLOG_WAIT_MS): void {
-  while (backlog && Atomics.load(backlog, 0) !== 0) Atomics.wait(backlog, 0, 1, recheckMs);
+export function waitWhilePngBacklog(backlog: Int32Array | undefined, recheckMs = TDMS_BACKLOG_WAIT_MS): boolean {
+  let waited = false;
+  while (backlog && Atomics.load(backlog, 0) !== 0) {
+    waited = true;
+    Atomics.wait(backlog, 0, 1, recheckMs);
+  }
+  return waited;
 }
 
 export type TdmsRequest =
@@ -77,6 +83,7 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
         try {
           // What index.json holds: a torn split's frames were written but are left out of it.
           streams.push(tdmsStreamResult(writer.stream as TdmsStreamInfo, writer.dir, writer.finish()));
+          error ??= writer.closeFailure;
         } catch (finishError) {
           error ??= describe(finishError).error;
         }

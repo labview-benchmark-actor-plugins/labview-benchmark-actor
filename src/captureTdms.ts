@@ -214,14 +214,13 @@ export class CaptureTdmsSink {
   }
 
   private async complete(): Promise<CaptureTdmsSummary> {
-    // Stop waits for TDMS at most twice the finish timeout: once for the worker and once to read or recover its
-    // series; tdms.json is written within what is left of it.
-    const deadline = Date.now() + 2 * this.finishTimeoutMs;
+    // Stop waits for TDMS at most twice the finish timeout: once for the worker to finish and exit, and once to read or
+    // recover its series; tdms.json is written within what is left of it.
+    const workerDeadline = Date.now() + this.finishTimeoutMs;
+    const deadline = workerDeadline + this.finishTimeoutMs;
     this.signalBacklog(false);
-    let timedOut = false;
     const reply = await new Promise<FinishReply>((resolve) => {
       const timer = setTimeout(() => {
-        timedOut = true;
         resolve({ error: `the TDMS worker did not finish within ${this.finishTimeoutMs / 1000} s` });
       }, this.finishTimeoutMs);
       this.settleFinish = (value) => {
@@ -239,21 +238,12 @@ export class CaptureTdmsSink {
       this.summary.stopped = reply.error;
       this.summary.stoppedCode = 'TDMS_FINISH';
     }
-    if (timedOut) {
-      // A worker stuck on its drive may not end when told to: Stop does not wait for it.
-      void Promise.resolve()
-        .then(() => this.backend.close())
-        .catch(() => undefined);
-    } else {
-      try {
-        await this.backend.close();
-      } catch {
-        /* the worker is gone either way */
-      }
-    }
-    // A worker that died never wrote its index.json files: recover them from their journals. One past its deadline
-    // may still be writing, so only the index.json files it has published are read.
-    const streams = reply.streams ?? (await this.salvage(this.workerGone));
+    // A worker stuck on its drive may not end when told to: its shutdown gets what is left of the worker's time, and
+    // Stop does not wait for it beyond that.
+    const exited = await this.closeBackend(workerDeadline);
+    // A worker that died never wrote its index.json files: recover them from their journals, once it is known to have
+    // exited. One that may still be writing has only the index.json files it has published read.
+    const streams = reply.streams ?? (await this.salvage(this.workerGone && exited));
     // Count what the series hold: a torn split's frames were written, then left out of index.json, and a frame the
     // worker wrote but could not acknowledge before it died is in its recovered series.
     const held = streams.reduce((sum, stream) => sum + stream.frames, 0);
@@ -310,15 +300,34 @@ export class CaptureTdmsSink {
   }
 
   /**
+   * Ends the worker, waiting until `by` at most; true once it has exited. A close that fails or is still running at
+   * `by` does not show that the worker stopped writing.
+   */
+  private async closeBackend(by: number): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    const closed = Promise.resolve()
+      .then(() => this.backend.close())
+      .then(() => true, () => false);
+    const late = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), Math.max(0, by - Date.now()));
+    });
+    const exited = await Promise.race([closed, late]);
+    clearTimeout(timer);
+    return exited;
+  }
+
+  /**
    * The series of each stream the worker was sent frames of, in stream order: recovered from its journal when the
    * worker is gone, else only an index.json already written. Takes no longer than the finish timeout; a series that
-   * cannot be read is left out, and one with no folder had no frame written.
+   * cannot be read is left out, and one with no folder had no frame written. Once the time is up no other stream is
+   * started and recovery stops before its next read or change on the drive.
    */
   private async salvage(recover: boolean): Promise<TdmsStreamResult[]> {
     const found: TdmsStreamResult[] = [];
     let aborted = false;
     const work = (async () => {
       for (const info of [...this.posted.values()].sort((a, b) => a.stream - b.stream)) {
+        if (aborted) return;
         const dir = path.join(this.dir, tdmsStreamDirName(info));
         try {
           const manifest = recover ? await recoverTdmsSeries(dir, () => aborted) : await readTdmsManifest(dir);
