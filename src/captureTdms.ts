@@ -126,6 +126,15 @@ export class CaptureTdmsSink {
   private finishing: Promise<CaptureTdmsSummary> | undefined;
   private settleFinish: ((reply: FinishReply) => void) | undefined;
   private readonly summary: CaptureTdmsSummary;
+  private summaryFailure: string | undefined;
+
+  /**
+   * Why tdms.json could not be written, once finish has settled; undefined when it was. Set even when TDMS had already
+   * stopped for another reason, which `stopped` keeps, so Stop can report both.
+   */
+  get summaryError(): string | undefined {
+    return this.summaryFailure;
+  }
 
   constructor(readonly runDir: string, options: CaptureTdmsOptions = {}) {
     this.dir = path.join(runDir, CAPTURE_TDMS_DIR);
@@ -272,7 +281,8 @@ export class CaptureTdmsSink {
 
   /**
    * Writes tdms.json without blocking the extension host, and waits for it only until `deadline`: a drive that stalls
-   * leaves the summary's reason as TDMS_SUMMARY, and a write that lands later holds the summary without it.
+   * leaves the summary's reason as TDMS_SUMMARY, and a write that lands later holds the summary without it. A failure
+   * is kept in summaryError whether or not TDMS had stopped already.
    */
   private async writeSummary(deadline: number): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
@@ -283,8 +293,10 @@ export class CaptureTdmsSink {
     });
     const failure = await Promise.race([written, late]);
     clearTimeout(timer);
-    if (failure !== undefined && this.summary.stopped === null) {
-      this.summary.stopped = `${CAPTURE_TDMS_FILE} could not be written: ${failure}`;
+    if (failure === undefined) return;
+    this.summaryFailure = `${CAPTURE_TDMS_FILE} could not be written: ${failure}`;
+    if (this.summary.stopped === null) {
+      this.summary.stopped = this.summaryFailure;
       this.summary.stoppedCode = 'TDMS_SUMMARY';
     }
   }

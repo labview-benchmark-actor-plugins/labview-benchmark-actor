@@ -1128,6 +1128,35 @@ try {
       const infosBeforeSecondStop = infoMessages.length;
       await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
       assert(infoMessages.slice(infosBeforeSecondStop).includes('No LabVIEW capture is running.'), 'a second Stop finds no capture left running');
+
+      // A gpu.json that cannot be written when the capture starts (here a folder made where it goes before nvidia-smi
+      // answers) is reported then, not left as an unhandled rejection until Stop: the capture goes on without GPU
+      // samples, and Stop ends it as above.
+      const savedGpuHandler = execFileHandler;
+      const beforeGpuStart = new Set(readdirSync(captureRoot));
+      const linesBeforeGpuStart = outputLines.length;
+      const gpuStartLine = /^GPU series: gpu\.json could not be written \(EISDIR.*\); the capture goes on without GPU samples$/;
+      execFileHandler = (file, args) => {
+        if (file === 'nvidia-smi') {
+          const starting = readdirSync(captureRoot).find((name) => !beforeGpuStart.has(name));
+          mkdirSync(join(captureRoot, starting, 'gpu.json'), { recursive: true });
+        }
+        return savedGpuHandler(file, args);
+      };
+      let gpuStartRun;
+      try {
+        await desktopCommand.handler();
+        gpuStartRun = join(captureRoot, readdirSync(captureRoot).find((name) => !beforeGpuStart.has(name)));
+        for (let waited = 0; !outputLines.slice(linesBeforeGpuStart).some((line) => gpuStartLine.test(line)) && waited < 5000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
+      } finally {
+        execFileHandler = savedGpuHandler;
+      }
+      assert(outputLines.slice(linesBeforeGpuStart).some((line) => gpuStartLine.test(line)),
+        `a gpu.json that cannot be written at start is reported while the capture runs (got ${JSON.stringify(outputLines.slice(linesBeforeGpuStart))})`);
+      writeFileSync(join(gpuStartRun, 'frame-00001.png'), image);
+      writeFileSync(join(gpuStartRun, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      assert(JSON.parse(readFileSync(join(gpuStartRun, 'capture.json'), 'utf8')).frameCount === 1, 'the capture still stops and is assembled');
     } finally {
       delete configStore.labviewPath;
       delete configStore.ffmpegPath;
@@ -1817,6 +1846,18 @@ try {
         && JSON.parse(readFileSync(join(stopped, 'capture.json'), 'utf8')).frameCount === 2,
       `the PNG capture keeps both frames after TDMS stops (got ${JSON.stringify(stoppedJson)})`);
 
+      // A tdms.json that cannot be written after TDMS stopped for another reason (here the palette frame) is reported
+      // on a line of its own, and the reason TDMS stopped is kept.
+      const linesBeforeSummary = outputLines.length;
+      const summaryRun = await capture([palette, png(9, 16)], { stop: false });
+      mkdirSync(join(summaryRun, 'tdms.json'));
+      writeFileSync(join(summaryRun, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      const summaryLines = outputLines.slice(linesBeforeSummary);
+      assert(summaryLines.some((line) => /^TDMS: 0 frame\(s\) .*; stopped early: PNG is 16x16, 8-bit colour type 3/.test(line))
+        && summaryLines.some((line) => /^TDMS: tdms\.json could not be written: EISDIR/.test(line)),
+      `both why TDMS stopped and why tdms.json could not be written are in the Output channel (got ${JSON.stringify(summaryLines.filter((line) => line.startsWith('TDMS')))})`);
+
       // A series whose index.json cannot be written at Stop is named in the Output channel and in tdms.json, and its
       // journal stays for recovery. The recorder sends its frames when asked to stop, so the series folder is made
       // first, with a folder where index.json goes.
@@ -1826,7 +1867,9 @@ try {
       mkdirSync(join(unpublishedStream, 'index.json'), { recursive: true });
       writeFileSync(join(unpublishedRun, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
       await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
-      const unpublishedLine = outputLines.find((line) => line.startsWith(`TDMS: index.json could not be written in ${unpublishedStream} (EISDIR`));
+      // Renaming the new index.json over a folder fails with EISDIR on Linux and EPERM on Windows.
+      const unpublishedLine = outputLines.find((line) => line.startsWith(`TDMS: index.json could not be written in ${unpublishedStream} (`)
+        && /^\((EISDIR|EPERM)\b/.test(line.slice(`TDMS: index.json could not be written in ${unpublishedStream} `.length)));
       const unpublishedJson = JSON.parse(readFileSync(join(unpublishedRun, 'tdms.json'), 'utf8'));
       assert(unpublishedLine?.endsWith('); its index.journal.jsonl stays there for recovery.') && unpublishedJson.unpublished[0]?.dir === unpublishedStream
         && existsSync(unpublishedJournal),
@@ -1949,6 +1992,40 @@ try {
         'the first capture runs and stops as usual');
       const afterHeld = await capture([png(9, 16)]);
       assert(existsSync(join(afterHeld, 'frame-00001.png')), 'once it has started, the guard no longer refuses captures');
+
+      // LBA-REQ-110: a Stop while a capture is starting (its recorder spawned, the capture not yet handed over) is not
+      // lost: it is recorded, and the capture stops as soon as it has started, with nothing left running.
+      let release;
+      spawnMode.holdPiped = (go) => { release = go; };
+      const runsBeforeEarlyStop = runs();
+      const infosBeforeEarlyStop = infoMessages.length;
+      const linesBeforeEarlyStop = outputLines.length;
+      let starting;
+      let earlyDir;
+      try {
+        pipeChunks = [png(9, 16)];
+        starting = desktopCommand.handler();
+        for (let waited = 0; release === undefined && waited < 5000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
+        assert(typeof release === 'function', 'the capture reaches its recorder spawn');
+        earlyDir = join(root, 'captures', [...runs()].find((name) => !runsBeforeEarlyStop.has(name)));
+        writeFileSync(join(earlyDir, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+        await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+        assert(infoMessages.slice(infosBeforeEarlyStop).includes('The LabVIEW capture is still starting. It stops as soon as it has started.')
+          && !infoMessages.slice(infosBeforeEarlyStop).includes('No LabVIEW capture is running.'),
+        `a Stop while the capture is starting says it is recorded (got ${JSON.stringify(infoMessages.slice(infosBeforeEarlyStop))})`);
+      } finally {
+        delete spawnMode.holdPiped;
+        release?.();
+        await starting;
+        pipeChunks = [];
+      }
+      assert(outputLines.slice(linesBeforeEarlyStop).includes('capture: Stop was asked for while the capture was starting; stopping it now')
+        && JSON.parse(readFileSync(join(earlyDir, 'capture.json'), 'utf8')).frameCount === 1
+        && !infoMessages.slice(infosBeforeEarlyStop).some((message) => message.startsWith('Recording the desktop')),
+      `the capture stops once it has started, with its frame, and offers no Stop (got ${JSON.stringify([outputLines.slice(linesBeforeEarlyStop), infoMessages.slice(infosBeforeEarlyStop)])})`);
+      const infosAfterEarlyStop = infoMessages.length;
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      assert(infoMessages.slice(infosAfterEarlyStop).includes('No LabVIEW capture is running.'), 'nothing is left running after it');
 
       // A TDMS worker that cannot start leaves the PNG capture as it is.
       workerThrows = true;

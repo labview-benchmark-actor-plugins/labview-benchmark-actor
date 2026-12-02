@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, promises as fsp, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, promises as fsp, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -715,12 +715,38 @@ try {
     const writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
     writer.append(T(1), goldenPng(1));
     mkdirSync(join(dir, 'index.json'));
-    assert.throws(() => writer.finish(), { code: 'EISDIR' }, 'finish throws when index.json cannot be written');
+    // Renaming the new index.json over a folder fails with EISDIR on Linux and EPERM on Windows.
+    assert.throws(() => writer.finish(), { code: /^(EISDIR|EPERM)$/ }, 'finish throws when index.json cannot be written');
     assert.ok(existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), 'and keeps the journal');
+    assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith('index.json.')), [], 'and removes the file it wrote index.json to');
     rmSync(join(dir, 'index.json'), { recursive: true });
     const recovered = await tdmsMod.recoverTdmsSeries(dir);
     assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), recovered.Splits.map((s) => basename(s.SplitPath)), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))],
       [[T(1)], ['images-00001.tdms'], false], 'recovery publishes the series from the kept journal');
+  }
+
+  // LBA-REQ-110: index.json is written to a new file and renamed into place, never through what is at its name: an
+  // index.json that is a hard or symbolic link to a file outside the series is replaced, and that file is not written.
+  for (const [kind, link] of [['hard', (target, at) => linkSync(target, at)], ['symbolic', (target, at) => symlinkSync(target, at, 'file')]]) {
+    const dir = freshDir();
+    const writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
+    writer.append(T(1), goldenPng(1));
+    const outside = `${dir}-outside.json`;
+    writeFileSync(outside, 'not the series');
+    try {
+      link(outside, join(dir, 'index.json'));
+    } catch (error) {
+      if (kind === 'symbolic' && error.code === 'EPERM') {
+        console.log('capture-tdms: symbolic links cannot be made here; the symbolic index.json case of finish is skipped');
+        continue;
+      }
+      throw error;
+    }
+    writer.finish();
+    assert.equal(readFileSync(outside, 'utf8'), 'not the series', `finish does not write through a ${kind} link at index.json`);
+    const index = join(dir, 'index.json');
+    assert.deepEqual([lstatSync(index).isFile(), statSync(index).nlink, JSON.parse(readFileSync(index, 'utf8')).Frames.length, readdirSync(dir).filter((name) => name.startsWith('index.json.')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))],
+      [true, 1, 1, [], false], `the ${kind} link is replaced by the series' own index.json, and the journal goes`);
   }
 
   // A writer that dies keeps its files open, as a worker thread's descriptors outlive it; `release` closes them.
@@ -907,6 +933,30 @@ try {
       if (!linked) console.log(`capture-tdms: symbolic links cannot be made here; the ${kind} link cases are skipped`);
     }
 
+    // An index.json that is not a whole manifest and is a link, hard or symbolic, to a file outside the series is
+    // replaced by the index.json recovery writes (to a new file renamed over it), and the file it names is not written.
+    // A temporary index.json left by a writer that died while finishing is removed.
+    for (const [kind, link] of [['hard', (target, at) => linkSync(target, at)], ['symbolic', (target, at) => symlinkSync(target, at, 'file')]]) {
+      dir = unfinished();
+      const outside = `${dir}-index.json`;
+      writeFileSync(outside, 'not a manifest');
+      try {
+        link(outside, join(dir, 'index.json'));
+      } catch (error) {
+        if (kind === 'symbolic' && error.code === 'EPERM') {
+          console.log('capture-tdms: symbolic links cannot be made here; the symbolic index.json case of recovery is skipped');
+          continue;
+        }
+        throw error;
+      }
+      writeFileSync(join(dir, 'index.json.4242.0123456789ab.tmp'), '{"Frames":');
+      recovered = await tdmsMod.recoverTdmsSeries(dir);
+      assert.equal(readFileSync(outside, 'utf8'), 'not a manifest', `recovery does not write through a ${kind} link at index.json`);
+      const index = join(dir, 'index.json');
+      assert.deepEqual([lstatSync(index).isFile(), statSync(index).nlink, JSON.parse(readFileSync(index, 'utf8')).Frames.length, readdirSync(dir).filter((name) => name.startsWith('index.json.')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))],
+        [true, 1, recovered.Frames.length, [], false], `the ${kind} link is replaced by the recovered index.json, the stale temporary file is removed, and the journal goes`);
+    }
+
     // An open split replaced between its check and its opening is not the file checked: it is left out with its
     // frames, even when the file put in its place holds the same bytes.
     dir = unfinished();
@@ -927,6 +977,33 @@ try {
       }
       assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), recovered.Splits.map((s) => basename(s.SplitPath)), existsSync(target)],
         [[T(1), T(2), T(3), T(4)], ['images-00001.tdms', 'images-00002.tdms'], false], 'an open split replaced while it was opened is left out with its frames');
+    }
+
+    // A stop that comes while an open split is being opened closes the handle the open returns, without checking the
+    // file through it, and changes no file.
+    dir = unfinished();
+    {
+      const target = join(dir, 'images-00003.tdms');
+      const realOpen = fsp.open;
+      const seen = { stat: 0, close: 0 };
+      let stopping = false;
+      fsp.open = async (file, ...rest) => {
+        const handle = await realOpen.call(fsp, file, ...rest);
+        if (String(file) === target) {
+          stopping = true;
+          const { stat, close } = { stat: handle.stat.bind(handle), close: handle.close.bind(handle) };
+          handle.stat = (...args) => ((seen.stat += 1), stat(...args));
+          handle.close = (...args) => ((seen.close += 1), close(...args));
+        }
+        return handle;
+      };
+      const before = filesOf(dir);
+      try {
+        await assert.rejects(tdmsMod.recoverTdmsSeries(dir, () => stopping), /recovery stopped/);
+      } finally {
+        fsp.open = realOpen;
+      }
+      assert.deepEqual([seen, filesOf(dir)], [{ stat: 0, close: 1 }, before], 'a stop while a split was being opened closes its handle unchecked, and no file is changed');
     }
 
     // An open split, or its index, shorter than journaled is left out with its frames.
@@ -1064,10 +1141,11 @@ try {
     // its own check, and a stop at the last check keeps the journal next to the index.json written.
     const traced = async (d, stopAt = Infinity) => {
       const log = [];
-      const real = { readdir: fsp.readdir, readFile: fsp.readFile, lstat: fsp.lstat, open: fsp.open, rm: fsp.rm, writeFile: fsp.writeFile };
+      const real = { readdir: fsp.readdir, readFile: fsp.readFile, lstat: fsp.lstat, open: fsp.open, rm: fsp.rm, writeFile: fsp.writeFile, rename: fsp.rename };
       for (const method of Object.keys(real)) {
         fsp[method] = (target, ...rest) => {
-          const name = String(target) === d ? '.' : basename(String(target));
+          // index.json is written to a file of a new name each time.
+          const name = String(target) === d ? '.' : basename(String(target)).replace(/^index\.json\.\d+\.[0-9a-f]{12}\.tmp$/, 'index.json.tmp');
           const ours = String(target).startsWith(d);
           if (ours) log.push(`${method} ${name}`);
           const result = real[method].call(fsp, target, ...rest);
@@ -1076,6 +1154,8 @@ try {
             ? result.then((handle) => {
               const truncate = handle.truncate.bind(handle);
               handle.truncate = (...args) => (log.push(`truncate ${name}`), truncate(...args));
+              const stat = handle.stat.bind(handle);
+              handle.stat = (...args) => (log.push(`stat ${name}`), stat(...args));
               return handle;
             })
             : result;
@@ -1093,10 +1173,11 @@ try {
     assert.deepEqual(whole.log, [
       'check', 'readdir .', 'check', 'readFile index.json', 'check', `readFile ${tdmsMod.TDMS_JOURNAL_FILE}`,
       'check', 'lstat images-00001.tdms', 'check', 'lstat images-00001.tdms_index', 'check', 'lstat images-00002.tdms', 'check', 'lstat images-00002.tdms_index',
-      'check', 'lstat images-00003.tdms', 'check', 'open images-00003.tdms', 'check', 'lstat images-00003.tdms_index', 'check', 'open images-00003.tdms_index',
+      'check', 'lstat images-00003.tdms', 'check', 'open images-00003.tdms', 'check', 'stat images-00003.tdms',
+      'check', 'lstat images-00003.tdms_index', 'check', 'open images-00003.tdms_index', 'check', 'stat images-00003.tdms_index',
       'check', 'check', 'truncate images-00003.tdms', 'check', 'truncate images-00003.tdms_index', 'check', 'rm images-00004.tdms',
-      'check', 'writeFile index.json', 'check', `rm ${tdmsMod.TDMS_JOURNAL_FILE}`,
-    ], 'every read and change on the drive is preceded by its own stop check, the one read-back chunk too, and index.json is written before the journal goes');
+      'check', 'open index.json.tmp', 'check', 'rename index.json.tmp', 'check', `rm ${tdmsMod.TDMS_JOURNAL_FILE}`,
+    ], 'every read and change on the drive is preceded by its own stop check, the one read-back chunk too, and index.json is written to a new file and renamed into place before the journal goes');
     // A stop at each of the first three checks ends recovery before the folder, index.json or the journal is read.
     for (const stopAt of [1, 2, 3]) {
       dir = unfinished();
@@ -1109,10 +1190,15 @@ try {
     const lastStop = await traced(dir, whole.log.filter((entry) => entry === 'check').length);
     assert.match(lastStop.result.message, /recovery stopped/);
     assert.ok(existsSync(join(dir, 'index.json')) && existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), 'a stop before the journal is removed keeps it next to index.json');
+    // A stop before index.json is renamed into place removes the file it was written to: no index.json, and the journal stays.
+    dir = unfinished();
+    const renameStop = await traced(dir, whole.log.slice(0, whole.log.indexOf('rename index.json.tmp')).filter((entry) => entry === 'check').length);
+    assert.deepEqual([renameStop.result.message, renameStop.log.slice(-3), readdirSync(dir).filter((name) => name.startsWith('index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))],
+      ['recovery stopped', ['open index.json.tmp', 'check', 'rm index.json.tmp'], [], true], 'a stop before index.json is renamed into place removes the file it was written to, leaves no index.json and keeps the journal');
     dir = unfinished();
     const kept = filesOf(dir);
-    const chunkStop = await traced(dir, whole.log.slice(0, whole.log.indexOf('open images-00003.tdms_index') + 2).filter((entry) => entry === 'check').length);
-    assert.deepEqual([chunkStop.result.message, chunkStop.log.at(-2), filesOf(dir)], ['recovery stopped', 'open images-00003.tdms_index', kept],
+    const chunkStop = await traced(dir, whole.log.slice(0, whole.log.indexOf('stat images-00003.tdms_index') + 2).filter((entry) => entry === 'check').length);
+    assert.deepEqual([chunkStop.result.message, chunkStop.log.at(-2), filesOf(dir)], ['recovery stopped', 'stat images-00003.tdms_index', kept],
       'a stop before a read-back chunk ends recovery there, and no file is changed');
 
     // A series moved to another folder (a run copied off the capture drive) is recovered where it is now; the folder
@@ -1564,12 +1650,14 @@ try {
     const finishing = sink.finish();
     state.reply({ type: 'finished', splits: 0 });
     const summary = await finishing;
-    assert.deepEqual([summary.stoppedCode, /tdms\.json could not be written/.test(summary.stopped)], ['TDMS_SUMMARY', true]);
+    assert.deepEqual([summary.stoppedCode, /tdms\.json could not be written/.test(summary.stopped), sink.summaryError === summary.stopped], ['TDMS_SUMMARY', true, true]);
 
     const crashed = fakeBackend();
     const keeps = new sinkMod.CaptureTdmsSink(join(root, 'no-such-run'), { backend: crashed.factory });
     crashed.state.crash(new Error('gone'));
     assert.equal((await keeps.finish()).stoppedCode, 'TDMS_WORKER', 'a summary that cannot be written keeps the earlier reason');
+    // LBA-REQ-110: and why tdms.json could not be written is kept beside it, for Stop to report too.
+    assert.match(keeps.summaryError ?? '', /^tdms\.json could not be written: ENOENT/, 'the summary failure is kept when TDMS had already stopped');
   }
   {
     // LBA-REQ-110: tdms.json is written without blocking the extension host, and a drive that never finishes the write

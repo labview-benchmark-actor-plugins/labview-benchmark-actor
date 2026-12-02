@@ -1229,6 +1229,11 @@ async function captureLaunchMprrCommand(context: vscode.ExtensionContext, output
 /** Set while a Capture command is starting, before activeCapture is set, so a second one cannot start beside it. */
 let captureStarting = false;
 /**
+ * Set when Stop is asked for while a capture is starting (its recorder may already be recording): the capture is
+ * stopped as soon as it is handed over, and a start that fails has nothing left to stop.
+ */
+let captureStopRequested = false;
+/**
  * Set while Stop finalizes a capture, after activeCapture is cleared, so a new capture cannot compete with its
  * recorder, ring and TDMS worker for RAM and the drive, and a repeated Stop does not finalize it twice.
  */
@@ -1244,10 +1249,17 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     return;
   }
   captureStarting = true;
+  captureStopRequested = false;
   try {
     await startCaptureLaunch(context, output, workload);
   } finally {
     captureStarting = false;
+  }
+  const stopNow = captureStopRequested;
+  captureStopRequested = false;
+  if (stopNow && activeCapture) {
+    output.appendLine('capture: Stop was asked for while the capture was starting; stopping it now');
+    await stopCaptureCommand(context, output);
   }
 }
 
@@ -1505,6 +1517,10 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
     // 2b) GPU sampler: one-shot nvidia-smi per sample at the same cadence, stamped by nvidia-smi's own timestamp
     // on the same epoch-ms axis; no nvidia-smi => gpu.json says why (never zeros).
     gpuSampler = startGpuSampler({ dir, run: nvidiaSmiRunner() });
+    // A gpu.json that cannot be written at start rejects `ready` long before Stop awaits it: say so now. Stop reports it
+    // again, as gpu.json not finished.
+    gpuSampler.ready.catch((error: unknown) => output.appendLine(
+      `GPU series: gpu.json could not be written (${error instanceof Error ? error.message : String(error)}); the capture goes on without GPU samples`));
 
     // 3) launch LabVIEW itself.
     if (labview) {
@@ -1568,6 +1584,8 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   }
   writeCaptureSessionState(captureOwner, 'capturing', undefined, output);
   output.appendLine(`capture started: ${dir} (${captureOwner.source} 12fps + CPU/RAM/disk; LabVIEW launching)${ring ? ` through a ${ringBytes / 1024 ** 2} MiB RAM ring` : ''}`);
+  // A Stop asked for while starting stops it next (captureLaunchCommand): there is nothing to offer a Stop for.
+  if (captureStopRequested) return;
   void vscode.window
     .showInformationMessage(
       desktop ? `Recording the desktop every ${frameIntervalSeconds} seconds.` : 'Capturing the visible LabVIEW launch at 12 fps. Interact with LabVIEW to create benchmark variations, then click "Stop LabVIEW Capture" in the status bar.',
@@ -1581,6 +1599,11 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
 async function stopCaptureCommand(context: vscode.ExtensionContext, output: vscode.OutputChannel): Promise<void> {
   const cap = activeCapture;
   if (!cap) {
+    if (captureStarting) {
+      captureStopRequested = true;
+      void vscode.window.showInformationMessage('The LabVIEW capture is still starting. It stops as soon as it has started.');
+      return;
+    }
     void vscode.window.showInformationMessage(captureFinalizing ? 'The LabVIEW capture is already stopping.' : 'No LabVIEW capture is running.');
     return;
   }
@@ -1706,6 +1729,8 @@ async function finishCaptureTdms(sink: CaptureTdmsSink, output: vscode.OutputCha
   for (const failure of tdms.unpublished) {
     output.appendLine(`TDMS: index.json could not be written in ${failure.dir} (${failure.error}); its index.journal.jsonl stays there for recovery.`);
   }
+  // A tdms.json that could not be written after TDMS had stopped for another reason is not in `stopped`: say so too.
+  if (sink.summaryError !== undefined && tdms.stopped !== sink.summaryError) output.appendLine(`TDMS: ${sink.summaryError}`);
 }
 
 async function assembleCapture(context: vscode.ExtensionContext, dir: string): Promise<LaunchCaptureRecord> {

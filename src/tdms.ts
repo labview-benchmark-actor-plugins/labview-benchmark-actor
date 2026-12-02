@@ -18,8 +18,8 @@
  * Until index.json is written, `index.journal.jsonl` holds each frame entry once it has read back, and each closed
  * split, so a writer that dies before it finishes (its worker crashed) can be recovered by recoverTdmsSeries.
  */
-import { createHash, type Hash } from 'node:crypto';
-import { type BigIntStats, closeSync, constants as fsConstants, fsyncSync, ftruncateSync, mkdirSync, openSync, promises as fsp, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { createHash, type Hash, randomBytes } from 'node:crypto';
+import { type BigIntStats, closeSync, constants as fsConstants, fsyncSync, ftruncateSync, mkdirSync, openSync, promises as fsp, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import * as path from 'node:path';
 import { inflateSync } from 'node:zlib';
@@ -513,7 +513,8 @@ export class TdmsSeriesWriter {
   }
 
   /**
-   * Closes the open split and writes index.json; returns the manifest. The journal goes once index.json is written; if
+   * Closes the open split and writes index.json (to a new file renamed over it, never through a link at its name);
+   * returns the manifest. The journal goes once index.json is in place; if
    * index.json cannot be written, the journal is closed and kept for recovery, and the error is thrown. A close that
    * fails is kept in `closeFailure`: the split is still in index.json, as its frames were synced.
    */
@@ -525,7 +526,7 @@ export class TdmsSeriesWriter {
     const manifest: TdmsSeriesManifest = { NorthStarPath: '', Frames: this.frames, Splits: this.splits, Hits: [] };
     let unwritten: unknown;
     try {
-      writeFileSync(path.join(this.dir, TDMS_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
+      writeManifestSync(this.dir, manifest);
     } catch (error) {
       unwritten = error;
     }
@@ -717,6 +718,38 @@ export class TdmsSeriesWriter {
 
 const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
 
+const manifestText = (manifest: TdmsSeriesManifest): string => `${JSON.stringify(manifest, null, 2)}\n`;
+
+/** A new name in `dir` for the file index.json is written to before it is renamed over index.json. */
+const manifestTempPath = (dir: string): string => path.join(dir, `${TDMS_MANIFEST_FILE}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+
+/**
+ * Writes index.json as a whole and never through what is at its name: the manifest goes to a file created in `dir`
+ * (exclusively, so not through a link), synced, and renamed over index.json, so an index.json that is a hard or
+ * symbolic link is replaced, and the file it names is not written. A failure leaves index.json as it was and removes
+ * the temporary file.
+ */
+function writeManifestSync(dir: string, manifest: TdmsSeriesManifest): void {
+  const temp = manifestTempPath(dir);
+  const fd = openSync(temp, 'wx');
+  try {
+    try {
+      writeFileSync(fd, manifestText(manifest));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, path.join(dir, TDMS_MANIFEST_FILE));
+  } catch (error) {
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      /* index.json is unchanged; only the temporary file is left */
+    }
+    throw error;
+  }
+}
+
 /**
  * The index.json in `dir`, or undefined when there is none or it is not a whole manifest. Any other failure to read
  * it (EIO, EACCES) is thrown, so a published series is never taken for one that has none.
@@ -780,6 +813,8 @@ async function readBackSplit(
 }
 
 const SPLIT_FILE = /^images-\d+\.tdms(?:_index)?$/;
+/** The names manifestTempPath gives. */
+const MANIFEST_TEMP_FILE = /^index\.json\.\d+\.[0-9a-f]{12}\.tmp$/;
 const SPLIT_NAME = /^images-\d+\.tdms$/;
 
 /**
@@ -813,6 +848,8 @@ async function openOwnFile(file: string, stop: () => void): Promise<{ handle: Fi
     throw error;
   }
   try {
+    // A stop while the open was pending closes the handle without checking the file.
+    stop();
     const opened = await handle.stat({ bigint: true });
     if (!ownFile(opened) || opened.ino !== checked.ino) throw new TdmsVerifyError(`${name} changed while it was opened`);
     return { handle, size: Number(opened.size) };
@@ -829,7 +866,9 @@ async function openOwnFile(file: string, stop: () => void): Promise<{ handle: Fi
  * if it is shorter or a frame's pixels do not read back with their journaled SHA-256; a frame at an offset below its
  * split's journaled length means the split's number was taken
  * again, so the earlier frames of that number are left out. Split files left out are removed, index.json is written
- * with the paths of the files in `dir` and the journal removed. Only a missing file, a size other than journaled or
+ * with the paths of the files in `dir` (to a new file renamed over it, never through a link at its name) and the
+ * journal removed once it is in place; a temporary index.json file that a writer which died while finishing left is
+ * removed. Only a missing file, a size other than journaled or
  * pixels that do not match leave a split out: any other failure to read or change a file (EIO, EACCES) is thrown,
  * and so is a journal or index.json that cannot be read, before the split files are removed. Reading is asynchronous
  * and chunked; `aborted` is checked before each read, the journal and index.json included, and each change on the drive, and stops
@@ -947,7 +986,7 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   }
   splits.sort((a, b) => (a.SplitPath < b.SplitPath ? -1 : 1));
   const kept = new Set(splits.map((split) => split.SplitPath));
-  for (const name of names.filter((n) => SPLIT_FILE.test(n))) {
+  for (const name of names.filter((n) => SPLIT_FILE.test(n) || MANIFEST_TEMP_FILE.test(n))) {
     if (!kept.has(name.replace(/_index$/, ''))) await change(() => fsp.rm(path.join(dir, name), { force: true }));
   }
   const manifest: TdmsSeriesManifest = {
@@ -956,7 +995,22 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     Splits: splits.map((split) => ({ ...split, SplitPath: local(split.SplitPath) })),
     Hits: [],
   };
-  await change(() => fsp.writeFile(path.join(dir, TDMS_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`));
+  const temp = manifestTempPath(dir);
+  try {
+    await change(async () => {
+      const handle = await fsp.open(temp, 'wx');
+      try {
+        await handle.writeFile(manifestText(manifest));
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+    });
+    await change(() => fsp.rename(temp, path.join(dir, TDMS_MANIFEST_FILE)));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await fsp.rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
   await change(() => fsp.rm(path.join(dir, TDMS_JOURNAL_FILE), { force: true }));
   return manifest;
 }

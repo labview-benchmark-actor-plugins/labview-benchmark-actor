@@ -3496,7 +3496,10 @@ progressively.
   - Once a frame counts, the writer appends its `index.json` entry and the lengths of both files as a line of
     `index.journal.jsonl` in the series folder, and a frame whose line cannot be written is rolled back like a
     failed write; a split that closes adds its `index.json` entry. Finish writes `index.json`, then removes the
-    journal; when `index.json` cannot be written, the journal stays for a later recovery and Stop lists the
+    journal. `index.json` is always written whole to a new file created in the series folder (never through a
+    link), synced and renamed over `index.json`, so an `index.json` that is a hard or symbolic link is replaced
+    and the file it names is never written, and a write that fails leaves `index.json` as it was and removes its
+    temporary file; when `index.json` cannot be written, the journal stays for a later recovery and Stop lists the
     stream's folder and error in `tdms.json` (`unpublished`, also when TDMS had already stopped) and the
     Output channel. A series with no whole `index.json` (its worker died) is recovered from its journal
     (`recoverTdmsSeries`): the replay stops at the first line that is not a whole JSON record of a known kind
@@ -3505,7 +3508,8 @@ progressively.
     a split number taken again drops the frames journaled for the earlier file; a closed split is kept only at
     its journaled size with its `.tdms_index` at the length journaled for its last frame; an open split is kept only when both files are at least their journaled length and
     each frame's pixels read back with their journaled SHA-256, and is then cut back to its last journaled
-    frame. Split files not kept are removed, `index.json` is written and the journal is removed. Only a split
+    frame. Split files not kept and temporary `index.json` files an earlier write left are removed, `index.json`
+    is written and the journal is removed. Only a split
     file that is missing, of another size or that fails these checks is left out: any other failure to read the
     journal, `index.json` or a split, or to change a file (EIO, EACCES), fails recovery and leaves the files for
     a later one, and an `index.json` that cannot be read is never taken for a missing one. Recovery touches and
@@ -3516,8 +3520,8 @@ progressively.
     and cut through handles on the files checked (opened without following a link where the platform can, and
     checked to be the file seen): a split file that is a link or has another name is left out with its frames,
     and only its name in the series folder is removed, never the file it names. Recovery checks whether it was
-    stopped before each read (listing the folder, reading `index.json` and the journal, each `lstat`, open and
-    read-back chunk) and each cut,
+    stopped before each read (listing the folder, reading `index.json` and the journal, each `lstat`, open, check
+    of an opened split and read-back chunk) and each cut,
     removal and write, so a stopped recovery reads no further and leaves the journal for a later one.
   - The first frame TDMS cannot take, a full drive or a worker that dies stops TDMS once, with a warning that
     the PNG capture goes on; the capture itself is unaffected. A recorder that cannot start, whether `spawn`
@@ -3525,12 +3529,16 @@ progressively.
     capturing beacon with a failed one (`capture-status.json`), and a worker that cannot start warns and leaves
     the PNG capture as it is. A step that fails after the recorder started (the resource sampler, whose `spawn`
     throws or which emits `error` before it starts, the GPU sampler or the status bar item) stops the recorder, finishes the ring and the worker with every frame it sent and fails
-    the start the same way, so no capture is left running that Stop cannot reach. An `error` the resource
+    the start the same way, so no capture is left running that Stop cannot reach. A GPU sampler that cannot
+    write `gpu.json` when it starts is logged in the Output channel and the capture goes on without GPU
+    samples. An `error` the resource
     sampler emits later, one a LabVIEW that cannot be run emits after `spawn` returns, and an `EPIPE` on
     ffmpeg's stdin when Stop asks an ffmpeg that stopped reading to quit are logged in the Output channel and
     never end the extension host; Stop then waits for ffmpeg to close as before. A second Capture command while one is starting or running is refused with a
     warning, so two captures never share the ring's RAM or a TDMS worker; so is a Capture while the last one
     is still stopping, with a warning of its own, and a second Stop then says the capture is already stopping.
+    A Stop while the capture is starting says so and stops the capture as soon as it has started, without
+    offering a Stop for it.
   - Stop finishes TDMS after the ring (also when the ring fails, and also when the GPU series cannot be
     finished, which is a warning) and writes `tdms.json` (schema
     `labview-benchmark-actor/capture-tdms@1`: frames offered, selected, written, skipped while busy, skipped
@@ -3548,11 +3556,12 @@ progressively.
     and their journals are left as they are. Reading or recovering the series also stops after 120 s: no
     other stream is started then, and a recovery under way stops before its next read or change. `tdms.json`
     is written without blocking the extension host within the same deadline (`TDMS_SUMMARY` when
-    it is not), so Stop waits at most 240 s for TDMS. These deadlines run on a monotonic clock, so a wall clock set
+    it is not, and a `tdms.json` that cannot be written is named in the Output channel also when TDMS had
+    already stopped for another reason), so Stop waits at most 240 s for TDMS. These deadlines run on a monotonic clock, so a wall clock set
     back while Stop waits does not extend them. The Output channel gives the counts and, for each stream
     with a frame, the path of the first split its `index.json` lists, to open in Measurement Data Viewer.
 - Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). A hundred and
-  fifty-seven mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+  seventy-one mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
   tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start; and, from the PR #7
@@ -3606,7 +3615,12 @@ progressively.
   not stopping the recorder, not finishing the ring or not failing the start then, and not finishing TDMS
   when a start fails; and, from its eighth round, Stop's deadlines on the wall clock, no listener for an
   `EPIPE` on ffmpeg's stdin or for a LabVIEW launch `error`, not waiting for the resource sampler to start,
-  and letting its start `error` pass.
+  and letting its start `error` pass; and, from its ninth round, writing `index.json` in place at finish or
+  in recovery, keeping the temporary file after a failed write at finish or in recovery, keeping a temporary
+  file an earlier write left, renaming `index.json` into place without its stop check, no stop check before
+  checking an opened split, keeping a `tdms.json` failure only as the reason TDMS stopped or not naming it in
+  the Output, an unhandled failure to write `gpu.json` at start, losing a Stop asked for while starting, not
+  recording it or not honouring it, and offering a Stop for a capture already asked to stop.
 
 ### LBA-REQ-111: Capture frames are separated into streams, each announced by a short header
 

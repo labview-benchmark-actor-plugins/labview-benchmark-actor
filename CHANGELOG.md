@@ -74,7 +74,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   starting or still stopping is refused, and a capture that fails to start, even after ffmpeg started or when
   the resource sampler cannot start, stops what it started and leaves a failed `capture-status.json`. A LabVIEW
   that cannot be run, or an ffmpeg that stopped reading when Stop asks it to quit, is logged in the Output
-  and no longer ends the extension host. `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
+  and no longer ends the extension host. `index.json` is written to a new file and renamed into place, so it is
+  never written through a link. A Stop while a capture is starting stops it once it has started, and a `gpu.json`
+  or `tdms.json` that cannot be written is named in the Output.
+  `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's
   frames. Each stream gets its own TDMS series in `tdms/stream-<n>-<width>x<height>/`, one frame per second
