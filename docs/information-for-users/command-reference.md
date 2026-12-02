@@ -33,13 +33,16 @@
 Every capture writes `captures\run-<uuid>\` under `labviewBenchmarkActor.captureStorageRoot`. Leave it
 empty to keep captures in the extension's global storage (the folders listed under the local-model loop
 below); set an absolute path such as `D:\lba-captures`, or `D:` for the root of drive D:, to record on
-another drive. The correlator, Export Clip Between Markers and the MCP capture tools read the same folder;
-reload the window after changing it so the MCP tools follow.
+another drive. On Windows the path must name its drive or a share (`\\server\share\lba-captures`);
+`\lba-captures` is refused because it would follow the current drive. The correlator, Export Clip Between
+Markers and the MCP capture tools read the same folder; reload the window after changing it so the MCP
+tools follow.
 
-Before LabVIEW is located or any process starts, a capture checks the root and refuses with the path and
-the numbers when:
+Before LabVIEW is located or any process starts (the mprr VM capture included), a capture checks the root
+and refuses with the path and the numbers when:
 
 - the configured folder does not exist (it is never created, so an unplugged drive is reported);
+- it cannot be read, for example without permission (the message gives the error code, such as `EACCES`);
 - it is a file, or a new file cannot be created in it;
 - it has less free space than `labviewBenchmarkActor.captureMinFreeGiB` (default 50 GiB; `0` turns the
   space check off, including on a drive that cannot report its free space);

@@ -10,7 +10,7 @@
 import Module, { createRequire } from 'node:module';
 import { existsSync, readFileSync, readdirSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, statSync, copyFileSync, chmodSync, utimesSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { dirname, join, sep } from 'node:path';
+import { dirname, join, posix, sep, win32 } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -1064,7 +1064,17 @@ try {
     let relative = '';
     try { storageMod.resolveCaptureStorage('lba-captures', gs); } catch (error) { relative = error.message; }
     assert(/labviewBenchmarkActor\.captureStorageRoot must be an absolute path/.test(relative), `a relative root is refused (got ${relative})`);
-    if (sep === '\\') assert(storageMod.resolveCaptureStorage('D:', gs, 'win32').root === 'D:\\', 'a bare drive letter is read as that drive\'s root');
+    assert(storageMod.resolveCaptureStorage('D:', gs, win32).root === 'D:\\', 'a bare drive letter is read as that drive\'s root');
+    for (const named of ['D:\\lba-captures', 'd:/lba-captures', '\\\\server\\share\\lba', '//server/share/lba', '\\\\?\\D:\\lba']) {
+      assert(storageMod.resolveCaptureStorage(named, gs, win32).root === named, `${named} names its drive or share and is accepted on Windows`);
+    }
+    for (const driveless of ['\\lba-captures', '/lba-captures', '\\\\server']) {
+      let message = '';
+      try { storageMod.resolveCaptureStorage(driveless, gs, win32); } catch (error) { message = error.message; }
+      assert(/captureStorageRoot must name its drive/.test(message) && message.includes('would follow the current drive'), `${driveless} omits the drive and is refused on Windows (got ${message})`);
+    }
+    assert(/must be an absolute path/.test((() => { try { storageMod.resolveCaptureStorage('D:lba-captures', gs, win32); return ''; } catch (error) { return error.message; } })()), 'a drive-relative path is refused on Windows');
+    assert(storageMod.resolveCaptureStorage('/lba-captures', gs, posix).root === '/lba-captures', 'a rooted path is a full path outside Windows');
     assert(storageMod.resolveCaptureStorage(undefined, gs).configured === false, 'an unset captureStorageRoot keeps the global storage');
     for (const bad of [null, 5, false, ['D:\\'], {}]) {
       let message = '';
@@ -1080,7 +1090,7 @@ try {
     const preflight = (storage, minFreeGiB, fake) => {
       const calls = [];
       const probe = {
-        kind: (dir) => { calls.push(['kind', dir]); return fake.kind ?? 'dir'; },
+        kind: (dir) => { calls.push(['kind', dir]); if (fake.kindError) throw fake.kindError; return fake.kind ?? 'dir'; },
         ensureDir: (dir) => { calls.push(['ensureDir', dir]); },
         probeWrite: (dir) => { calls.push(['probeWrite', dir]); if (fake.writeError) throw fake.writeError; },
         freeBytes: (dir) => { calls.push(['freeBytes', dir]); if (fake.freeError) throw fake.freeError; return fake.free ?? 100 * GiB; },
@@ -1097,6 +1107,8 @@ try {
     assert(result.message === '' && result.ops[0] === 'ensureDir', 'the default global storage is created as before');
     result = preflight(set, 50, { kind: 'other' });
     assert(/is not a directory/.test(result.message) && !result.ops.includes('probeWrite'), 'a file given as the root is refused');
+    result = preflight(set, 50, { kindError: Object.assign(new Error('denied'), { code: 'EACCES' }) });
+    assert(/cannot be checked \(EACCES\)/.test(result.message) && !/does not exist/.test(result.message) && !result.ops.includes('probeWrite'), `a root that cannot be read is reported with its error, not as missing (got ${result.message})`);
     result = preflight(set, 50, { writeError: Object.assign(new Error('denied'), { code: 'EACCES' }) });
     assert(/is not writable \(EACCES\)/.test(result.message) && !result.ops.includes('freeBytes'), 'an unwritable root is refused');
     result = preflight(set, 50, { free: 49.9 * GiB });
@@ -1123,6 +1135,9 @@ try {
       assert(probe.freeBytes(realRoot) > 0, 'statfs reports the root\'s free space');
       writeFileSync(join(realRoot, 'not-a-dir'), '');
       assert(probe.kind(realRoot) === 'dir' && probe.kind(join(realRoot, 'not-a-dir')) === 'other' && probe.kind(join(realRoot, 'absent')) === 'missing', 'the probe tells folders, files and missing paths apart');
+      let unreadable = '';
+      try { probe.kind(join(realRoot, 'bad\0name')); } catch (error) { unreadable = error.code ?? error.message; }
+      assert(unreadable !== '' && unreadable !== 'ENOENT', `the probe passes on failures other than a missing path (got ${unreadable})`);
       rmSync(join(realRoot, 'not-a-dir'));
 
       const desktopCommand = registered.find((command) => command.id === 'labviewBenchmarkActor.captureDesktop');
@@ -1509,6 +1524,40 @@ try {
       'captureLaunchMprr guards on no workspace folder'
     );
     mockVscode.workspace.workspaceFolders = savedFoldersMprr;
+
+    // LBA-REQ-108: the mprr command runs the same storage guard and writes LBA_OUT under the configured root.
+    const mprrRoot = mkdtempSync(join(tmpdir(), 'lba-mprr-root-'));
+    try {
+      const runnerStarts = () => spawnCalls.filter((call) => call.file === 'node').length;
+      const refusedMprr = async (pattern, label) => {
+        const errorsBefore = errorMessages.length;
+        const startsBefore = runnerStarts();
+        await mprr();
+        const errors = errorMessages.slice(errorsBefore);
+        assert(errors.some((message) => pattern.test(message)), `${label} (got ${JSON.stringify(errors)})`);
+        assert(runnerStarts() === startsBefore, `${label}: the mprr runner is not started`);
+      };
+      configStore.captureStorageRoot = join(mprrRoot, 'unplugged');
+      await refusedMprr(/^Capture LabVIEW Launch \(mprr\) failed: Capture storage root .*unplugged does not exist/, 'a missing root refuses the mprr capture');
+      assert(!existsSync(join(mprrRoot, 'unplugged')), 'the mprr capture does not create a missing root');
+      configStore.captureStorageRoot = mprrRoot;
+      configStore.captureMinFreeGiB = 1e6;
+      await refusedMprr(/less than labviewBenchmarkActor\.captureMinFreeGiB \(1000000\.0 GiB\)/, 'a root below captureMinFreeGiB refuses the mprr capture');
+      assert(!existsSync(join(mprrRoot, 'captures')), 'a refused mprr capture leaves no output folder');
+      configStore.captureMinFreeGiB = 0;
+      spawnMode = { code: 0 };
+      const callsBefore = spawnCalls.length;
+      await mprr();
+      const outTrend = spawnCalls.slice(callsBefore).find((call) => call.file === 'node')?.opts?.env?.LBA_OUT ?? '';
+      assert(
+        outTrend.startsWith(join(mprrRoot, 'captures') + sep) && /mprr-\d+[\\/]trend\.json$/.test(outTrend) && existsSync(outTrend),
+        `the configured root receives the mprr LBA_OUT trend (got ${outTrend})`
+      );
+    } finally {
+      delete configStore.captureStorageRoot;
+      configStore.captureMinFreeGiB = 0;
+      rmSync(mprrRoot, { recursive: true, force: true });
+    }
     delete configStore.mprrSshPort;
     delete configStore.mprrVncPort;
     delete configStore.mprrTargetVm;

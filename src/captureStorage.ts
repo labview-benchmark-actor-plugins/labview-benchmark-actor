@@ -23,6 +23,7 @@ export interface CaptureStorageCheck {
 }
 
 export interface CaptureStorageProbe {
+  /** 'missing' only when the path does not exist; any other failure (such as EACCES) is thrown. */
   kind(dir: string): 'dir' | 'missing' | 'other';
   ensureDir(dir: string): void;
   /** Creates and removes one file in `dir`; throws when the directory cannot be written. */
@@ -34,8 +35,9 @@ export const nodeCaptureStorageProbe: CaptureStorageProbe = {
   kind(dir) {
     try {
       return statSync(dir).isDirectory() ? 'dir' : 'other';
-    } catch {
-      return 'missing';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return 'missing';
+      throw error;
     }
   },
   ensureDir(dir) {
@@ -53,22 +55,31 @@ export const nodeCaptureStorageProbe: CaptureStorageProbe = {
   },
 };
 
-/** Empty (or unset) means today's location (`<globalStorage>/captures`); otherwise an absolute path. A bare drive such as
- *  `D:` is drive-relative on Windows, so it is read as that drive's root. Any other type is refused, so a malformed setting
- *  never sends captures to the system drive. */
-export function resolveCaptureStorage(configured: unknown, globalStorageDir: string, platform: NodeJS.Platform = process.platform): CaptureStorage {
+/** Empty (or unset) means today's location (`<globalStorage>/captures`); otherwise an absolute path. `paths` is the
+ *  host's path rules (Node picks them from the real OS). On Windows a bare drive such as `D:` is read as that drive's
+ *  root, and a rooted path without a drive (`\lba-captures`) is refused because it would follow the current drive. Any
+ *  other type is refused, so a malformed setting never sends captures to the system drive. */
+export function resolveCaptureStorage(configured: unknown, globalStorageDir: string, paths: path.PlatformPath = path): CaptureStorage {
   if (configured !== undefined && typeof configured !== 'string') {
     throw new Error(`${CAPTURE_STORAGE_ROOT_SETTING} must be a path in quotes, or empty for the extension's global storage (got ${JSON.stringify(configured)}).`);
   }
   let text = (configured ?? '').trim();
   if (!text) {
-    return { root: globalStorageDir, capturesDir: path.join(globalStorageDir, 'captures'), configured: false };
+    return { root: globalStorageDir, capturesDir: paths.join(globalStorageDir, 'captures'), configured: false };
   }
-  if (platform === 'win32' && /^[A-Za-z]:$/.test(text)) text += '\\';
-  if (!path.isAbsolute(text)) {
+  const windows = paths.sep === '\\';
+  if (windows && /^[A-Za-z]:$/.test(text)) text += '\\';
+  if (!paths.isAbsolute(text)) {
     throw new Error(`${CAPTURE_STORAGE_ROOT_SETTING} must be an absolute path such as D:\\lba-captures (got "${text}").`);
   }
-  return { root: text, capturesDir: path.join(text, 'captures'), configured: true };
+  if (windows && !/^[A-Za-z]:[\\/]/.test(text) && !/^[\\/]{2}[^\\/]+[\\/]+[^\\/]+/.test(text)) {
+    throw new Error(`${CAPTURE_STORAGE_ROOT_SETTING} must name its drive, such as D:\\lba-captures, or a share, such as \\\\server\\share\\lba-captures; "${text}" would follow the current drive.`);
+  }
+  return { root: text, capturesDir: paths.join(text, 'captures'), configured: true };
+}
+
+function errorCode(error: unknown): string {
+  return (error as NodeJS.ErrnoException)?.code ?? (error instanceof Error ? error.message : String(error));
 }
 
 export function captureMinFreeBytes(value: unknown): number {
@@ -92,7 +103,12 @@ export function preflightCaptureStorage(
   const minFreeBytes = captureMinFreeBytes(minFreeGiB);
   const where = storage.configured ? `Capture storage root ${storage.root}` : `The extension's capture storage ${storage.root}`;
   if (!storage.configured) probe.ensureDir(storage.root);
-  const kind = probe.kind(storage.root);
+  let kind: ReturnType<CaptureStorageProbe['kind']>;
+  try {
+    kind = probe.kind(storage.root);
+  } catch (error) {
+    throw new Error(`${where} cannot be checked (${errorCode(error)}). Make sure you can open that folder, or choose another in ${CAPTURE_STORAGE_ROOT_SETTING}.`);
+  }
   if (kind === 'missing') {
     throw new Error(`${where} does not exist. Create it, reconnect its drive, or clear ${CAPTURE_STORAGE_ROOT_SETTING} to use the extension's global storage.`);
   }
@@ -102,8 +118,7 @@ export function preflightCaptureStorage(
   try {
     probe.probeWrite(storage.root);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code ?? (error instanceof Error ? error.message : String(error));
-    throw new Error(`${where} is not writable (${code}). Choose a folder you can write to in ${CAPTURE_STORAGE_ROOT_SETTING}.`);
+    throw new Error(`${where} is not writable (${errorCode(error)}). Choose a folder you can write to in ${CAPTURE_STORAGE_ROOT_SETTING}.`);
   }
   if (minFreeBytes === 0) {
     // The space check is off, so a drive that cannot report its free space is still usable.
