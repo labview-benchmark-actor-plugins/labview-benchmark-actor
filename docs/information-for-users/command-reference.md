@@ -110,15 +110,17 @@ Next to the stream folders:
 - `tdms.json`: frames offered, selected, written and skipped (`framesSkippedBusy` while the background thread
   was busy, `framesSkippedBacklog` while PNG frames waited for the drive, `framesSkippedRam` to stay within
   TDMS's RAM), the bytes written, the slowest decode and write, each stream's folder, size, frames, splits,
-  bytes and first and last capture time (`firstCaptureMs`, `lastCaptureMs`), and why TDMS stopped, if it did.
+  bytes, first and last capture time (`firstCaptureMs`, `lastCaptureMs`) and the first split its
+  `index.json` lists (`firstSplitPath`), and why TDMS stopped, if it did.
 - `frames.jsonl` (in the run folder) holds a stream header (`"record": "stream"` with the stream number,
   width, height, bit depth, colour type, interlace and first frame) just before the first frame of each
   stream, and `ring.json` counts each stream's frames.
 
 To review a capture, install Measurement Data Viewer release 0.6.0 (`wovalab.tdms-viewer`) as the
 [User Guide §3.3](./user-guide.md#33-review-tdms-files-in-measurement-data-viewer) says, with **Auto Update**
-off, and open each `images-00001.tdms` path that the Output channel prints after Stop Capture, one line per
-stream with its number and size. Its tree lists the header properties on group `Images` and one channel per
+off, and open the split path that the Output channel prints for each stream after Stop Capture, one line per
+stream with its number and size. That is `images-00001.tdms`, unless a rebuild after a failure left the first
+split out. Its tree lists the header properties on group `Images` and one channel per
 second of that stream.
 
 TDMS frames are not compressed: a 5760x2160 frame takes about 50 MB, so an hour of capture can take about
@@ -130,8 +132,11 @@ it counts. If the drive would go below
 `labviewBenchmarkActor.captureMinFreeGiB`, or a frame cannot be converted, TDMS stops with a warning and the
 PNG capture goes on. If the background thread dies, Stop rebuilds each stream's `index.json` from its
 `index.journal.jsonl`, keeping every frame that was read back and cutting off a frame it was still writing.
-Stop waits at most 120 s for the background thread and 120 s more to read or rebuild the streams; a thread
-that is still writing after that is left alone, and only the streams with an `index.json` count. Turn
+If the drive fails a read or a change during that rebuild, it stops and keeps every file for a later one.
+Stop waits at most 120 s for the background thread and 120 s more to read or rebuild the streams and write
+`tdms.json`; a thread that is still writing after that is left alone, and only the streams with an
+`index.json` count. Until Stop has finished, Capture is refused with "The last LabVIEW capture is still
+stopping" and a second Stop says the capture is already stopping. Turn
 `captureTdms` off to record PNG frames only.
 
 ## Handoff Beacon (agent&#8596;human)

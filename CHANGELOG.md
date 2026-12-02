@@ -57,14 +57,16 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   `authoritative: false` instead of claiming every frame arrived (LBA-REQ-109, #3).
 - The same captures write the first frame of each second as TDMS (`images-00001.tdms`, its
   `.tdms_index` and `index.json`, byte for byte in the wei05 layout) on a background thread, for review in
-  Measurement Data Viewer; the Output channel prints the file to open. TDMS needs 256 MiB more free RAM and
+  Measurement Data Viewer; the Output channel prints the first split of each series to open. TDMS needs 256 MiB more free RAM and
   keeps its frames in flight within it, skips frames rather than slowing the capture, and holds back its own
   drive writes while PNG frames wait for the drive. Each frame is fsynced and read back before it counts, and a
   split that cannot be cut back after a failed write is left out of `index.json`. Each frame read back is
-  journaled, so a background thread that dies leaves series that Stop rebuilds with every frame it read back.
+  journaled, so a background thread that dies leaves series that Stop rebuilds with every frame it read back;
+  a file the rebuild cannot read or change (EIO, EACCES) stops it with every file kept for a later one.
   TDMS stops with a warning, keeping the PNG capture, before the drive goes below `captureMinFreeGiB`, and
-  Stop waits at most 240 s for it (120 s for the thread, 120 s to read or rebuild its series). A Capture
-  command while another capture is starting is refused, and a capture that fails to start leaves a failed
+  Stop waits at most 240 s for it (120 s for the thread, 120 s to read or rebuild its series and write
+  `tdms.json`). A Capture command while another capture is starting or still stopping is refused, and a
+  capture that fails to start leaves a failed
   `capture-status.json`. `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's

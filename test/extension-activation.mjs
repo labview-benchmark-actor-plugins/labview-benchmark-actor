@@ -1861,6 +1861,56 @@ try {
       `TDMS skips the frames offered while the PNG frames wait for the drive (got ${JSON.stringify(behindJson)})`);
       assert(outputLines.some((line) => line.startsWith('TDMS: 0 frame(s)') && line.endsWith('0 skipped while the writer was busy, 2 while PNG frames waited for the drive, 0 to stay within its RAM')),
         `the Output channel counts the frames TDMS gave way on (got ${JSON.stringify(outputLines.filter((l) => l.startsWith('TDMS: 0')))})`);
+
+      // LBA-REQ-110: Stop takes the capture off the status bar at once, but while it is still finishing (here its TDMS)
+      // a Capture is refused, not run beside it on the same drive, and a second Stop says it is already stopping.
+      // The Output then names the first split each series lists, which is not images-00001 once recovery left it out.
+      const realFinish = sinkProto.finish;
+      let releaseFinish;
+      sinkProto.finish = async function held() {
+        const summary = await realFinish.call(this);
+        await new Promise((resolve) => { releaseFinish = resolve; });
+        return { ...summary, streams: summary.streams.map((s) => ({ ...s, firstSplitPath: join(s.dir, 'images-00002.tdms') })) };
+      };
+      let finalizing;
+      let stopping;
+      const warningsBeforeFinalizing = warnMessages.length;
+      const infosBeforeFinalizing = infoMessages.length;
+      try {
+        finalizing = await capture([png(9, 16)], { stop: false });
+        writeFileSync(join(finalizing, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+        stopping = registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+        for (let waited = 0; releaseFinish === undefined && waited < 5000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
+        assert(typeof releaseFinish === 'function', 'Stop reaches the TDMS finish');
+        const runsWhileFinalizing = runs();
+        const spawnsWhileFinalizing = spawnCalls.length;
+        // A Capture that is not refused would wait for frames that never come: fail within 5 s instead of hanging.
+        const LATE = Symbol('late');
+        const within = async (pending, what) => {
+          let timer;
+          const result = await Promise.race([pending, new Promise((resolve) => { timer = setTimeout(resolve, 5000, LATE); })]);
+          clearTimeout(timer);
+          assert(result !== LATE, `${what} returns within 5 s; a capture started beside the one that is stopping waits for frames that never come`);
+        };
+        await within(desktopCommand.handler(), 'a Capture while the last one is stopping');
+        await within(registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler(), 'a second Stop');
+        assert(warnMessages.slice(warningsBeforeFinalizing).includes('The last LabVIEW capture is still stopping. Capture again once it has stopped.')
+          && runs().size === runsWhileFinalizing.size && spawnCalls.length === spawnsWhileFinalizing,
+        `a Capture while the last one is stopping is refused and starts nothing (got ${JSON.stringify(warnMessages.slice(warningsBeforeFinalizing))})`);
+        assert(infoMessages.slice(infosBeforeFinalizing).includes('The LabVIEW capture is already stopping.'),
+          `a second Stop while the first is finishing says so (got ${JSON.stringify(infoMessages.slice(infosBeforeFinalizing))})`);
+      } finally {
+        releaseFinish?.();
+        await stopping;
+        sinkProto.finish = realFinish;
+      }
+      const secondSplit = `TDMS: review ${join(finalizing, 'tdms', 'stream-0-16x16', 'images-00002.tdms')} (stream 0, 16x16) in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`;
+      assert(outputLines.includes(secondSplit), `the Output names the first split the series lists (got ${JSON.stringify(outputLines.filter((l) => l.startsWith('TDMS: review')).slice(-2))})`);
+      const afterFinalizing = await capture([png(9, 16)]);
+      assert(existsSync(join(afterFinalizing, 'frame-00001.png')), 'once the last capture has stopped, Capture starts again');
+      const idleInfos = infoMessages.length;
+      await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+      assert(infoMessages.slice(idleInfos).includes('No LabVIEW capture is running.'), 'with nothing stopping, Stop says no capture is running');
     } finally {
       os.freemem = realFreemem;
       pipeChunks = [];

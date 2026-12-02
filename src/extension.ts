@@ -1228,8 +1228,17 @@ async function captureLaunchMprrCommand(context: vscode.ExtensionContext, output
 
 /** Set while a Capture command is starting, before activeCapture is set, so a second one cannot start beside it. */
 let captureStarting = false;
+/**
+ * Set while Stop finalizes a capture, after activeCapture is cleared, so a new capture cannot compete with its
+ * recorder, ring and TDMS worker for RAM and the drive, and a repeated Stop does not finalize it twice.
+ */
+let captureFinalizing = false;
 
 async function captureLaunchCommand(context: vscode.ExtensionContext, output: vscode.OutputChannel, workload: CaptureWorkload = 'labview-launch'): Promise<void> {
+  if (captureFinalizing) {
+    void vscode.window.showWarningMessage('The last LabVIEW capture is still stopping. Capture again once it has stopped.');
+    return;
+  }
   if (activeCapture || captureStarting) {
     void vscode.window.showWarningMessage('A LabVIEW capture is already running. Stop it first.');
     return;
@@ -1521,11 +1530,20 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
 async function stopCaptureCommand(context: vscode.ExtensionContext, output: vscode.OutputChannel): Promise<void> {
   const cap = activeCapture;
   if (!cap) {
-    void vscode.window.showInformationMessage('No LabVIEW capture is running.');
+    void vscode.window.showInformationMessage(captureFinalizing ? 'The LabVIEW capture is already stopping.' : 'No LabVIEW capture is running.');
     return;
   }
-  writeCaptureSessionState(cap, 'finalizing', undefined, output);
   activeCapture = undefined;
+  captureFinalizing = true;
+  try {
+    await finalizeCapture(context, output, cap);
+  } finally {
+    captureFinalizing = false;
+  }
+}
+
+async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.OutputChannel, cap: ActiveCapture): Promise<void> {
+  writeCaptureSessionState(cap, 'finalizing', undefined, output);
   cap.status.dispose();
   try {
     cap.sampler.kill();
@@ -1620,9 +1638,10 @@ async function finishCaptureTdms(sink: CaptureTdmsSink, output: vscode.OutputCha
     + `${tdms.framesSkippedRam} to stay within its RAM`
     + (tdms.stopped === null ? '' : `; stopped early: ${tdms.stopped}`),
   );
-  for (const stream of tdms.streams.filter((s) => s.frames > 0)) {
+  // The path index.json lists first: a series recovered without its first split names the split it kept.
+  for (const stream of tdms.streams.filter((s) => s.frames > 0 && s.firstSplitPath !== null)) {
     output.appendLine(
-      `TDMS: review ${path.join(stream.dir, 'images-00001.tdms')} (stream ${stream.stream}, ${stream.width}x${stream.height}) in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`,
+      `TDMS: review ${stream.firstSplitPath} (stream ${stream.stream}, ${stream.width}x${stream.height}) in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`,
     );
   }
 }

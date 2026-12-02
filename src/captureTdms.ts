@@ -7,7 +7,7 @@
  * between write chunks then), or when it would take the frames in flight past the RAM kept for TDMS
  * (TDMS_RAM_RESERVE_BYTES, LBA-SYS-REQ-004). The first TDMS failure stops TDMS; the capture goes on.
  */
-import { writeFileSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import * as path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { CaptureShortPacket, CaptureStreamHeader } from './captureRing';
@@ -214,6 +214,9 @@ export class CaptureTdmsSink {
   }
 
   private async complete(): Promise<CaptureTdmsSummary> {
+    // Stop waits for TDMS at most twice the finish timeout: once for the worker and once to read or recover its
+    // series; tdms.json is written within what is left of it.
+    const deadline = Date.now() + 2 * this.finishTimeoutMs;
     this.signalBacklog(false);
     let timedOut = false;
     const reply = await new Promise<FinishReply>((resolve) => {
@@ -264,15 +267,27 @@ export class CaptureTdmsSink {
     this.summary.lastCaptureMs = bounded.length > 0 ? Math.max(...bounded.map((stream) => stream.lastCaptureMs as number)) : null;
     this.summary.maxDecodeMs = round3(this.summary.maxDecodeMs);
     this.summary.maxWriteMs = round3(this.summary.maxWriteMs);
-    try {
-      writeFileSync(path.join(this.runDir, CAPTURE_TDMS_FILE), `${JSON.stringify(this.summary, null, 2)}\n`);
-    } catch (error) {
-      if (this.summary.stopped === null) {
-        this.summary.stopped = `${CAPTURE_TDMS_FILE} could not be written: ${(error as Error).message}`;
-        this.summary.stoppedCode = 'TDMS_SUMMARY';
-      }
-    }
+    await this.writeSummary(deadline);
     return this.summary;
+  }
+
+  /**
+   * Writes tdms.json without blocking the extension host, and waits for it only until `deadline`: a drive that stalls
+   * leaves the summary's reason as TDMS_SUMMARY, and a write that lands later holds the summary without it.
+   */
+  private async writeSummary(deadline: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const written = fsp.writeFile(path.join(this.runDir, CAPTURE_TDMS_FILE), `${JSON.stringify(this.summary, null, 2)}\n`)
+      .then(() => undefined, (error: Error) => error.message);
+    const late = new Promise<string>((resolve) => {
+      timer = setTimeout(() => resolve(`the drive did not finish within the ${(2 * this.finishTimeoutMs) / 1000} s Stop waits for TDMS`), Math.max(0, deadline - Date.now()));
+    });
+    const failure = await Promise.race([written, late]);
+    clearTimeout(timer);
+    if (failure !== undefined && this.summary.stopped === null) {
+      this.summary.stopped = `${CAPTURE_TDMS_FILE} could not be written: ${failure}`;
+      this.summary.stoppedCode = 'TDMS_SUMMARY';
+    }
   }
 
   private receive(message: TdmsResponse): void {

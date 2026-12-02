@@ -273,6 +273,10 @@ export interface TdmsSeriesManifest {
  */
 export type TdmsJournalRecord = { Frame: TdmsFrameEntry; SplitLength: number; IndexLength: number } | { Split: TdmsSplitEntry };
 
+function journalLine(record: TdmsJournalRecord): Buffer {
+  return Buffer.from(`${JSON.stringify(record)}\n`);
+}
+
 /** One stream's series, as its index.json holds it (LBA-REQ-111). The capture bounds are null for a series without frames. */
 export interface TdmsStreamResult {
   stream: number;
@@ -284,6 +288,8 @@ export interface TdmsStreamResult {
   bytes: number;
   firstCaptureMs: number | null;
   lastCaptureMs: number | null;
+  /** The first split index.json lists, the one to open in Measurement Data Viewer; null for a series without splits. */
+  firstSplitPath: string | null;
 }
 
 export function tdmsStreamResult(info: Pick<TdmsStreamInfo, 'stream' | 'width' | 'height'>, dir: string, manifest: TdmsSeriesManifest): TdmsStreamResult {
@@ -298,6 +304,7 @@ export function tdmsStreamResult(info: Pick<TdmsStreamInfo, 'stream' | 'width' |
     bytes: frames.reduce((sum, frame) => sum + frame.ByteLength, 0),
     firstCaptureMs: frames.length > 0 ? frames[0].CaptureMs : null,
     lastCaptureMs: frames.length > 0 ? frames[frames.length - 1].CaptureMs : null,
+    firstSplitPath: manifest.Splits[0]?.SplitPath ?? null,
   };
 }
 
@@ -412,25 +419,15 @@ export class TdmsSeriesWriter {
     const indexEntryLength = TDMS_LEAD_IN_BYTES + metadata.length;
     if (this.split?.torn) this.closeSplit();
     if (this.split && this.split.frames > 0 && this.split.length + segmentLength > this.capBytes) this.closeSplit();
-    if (this.minFreeBytes > 0) {
-      const free = this.freeBytes(this.dir);
-      // Both files grow: the segment and its index entry, and on a new split the stream header in each.
-      const opening = this.split || !this.header ? 0 : this.header.segment.length + this.header.index.length;
-      const needed = segmentLength + indexEntryLength + opening;
-      if (free - needed < this.minFreeBytes) {
-        throw new TdmsSpaceError(
-          `${this.dir} has ${(free / 1024 ** 3).toFixed(1)} GiB free; another ${(needed / 1024 ** 2).toFixed(1)} MiB frame would go below the ${(this.minFreeBytes / 1024 ** 3).toFixed(1)} GiB minimum`,
-        );
-      }
-    }
-    const split = this.split ?? this.openSplit();
+    // The frame's journal line is built before the free-space check, from the split it goes to, so the check counts it.
     const header = Buffer.concat([tdmsLeadIn('TDSm', metadata.length, rawLength), metadata]);
     const indexEntry = Buffer.concat([tdmsLeadIn('TDSh', metadata.length, rawLength), metadata]);
-    const segmentStart = split.length;
+    const segmentStart = this.split?.length ?? this.header?.segment.length ?? 0;
+    const indexStart = this.split?.indexLength ?? this.header?.index.length ?? 0;
     const pixelSha = sha256Hex(image.xrgb);
     const entry: TdmsFrameEntry = {
       CaptureMs: captureMs,
-      SplitPath: split.path,
+      SplitPath: this.split?.path ?? this.splitFile(this.splitCount + 1),
       AbsoluteByteOffset: segmentStart + header.length,
       ByteLength: rawLength,
       TdmsValueOffset: 0,
@@ -439,15 +436,30 @@ export class TdmsSeriesWriter {
       PngSha256Hex: sha256Hex(png),
       PixelSha256Hex: pixelSha,
     };
+    const line = journalLine({ Frame: entry, SplitLength: segmentStart + segmentLength, IndexLength: indexStart + indexEntry.length });
+    if (this.minFreeBytes > 0) {
+      const free = this.freeBytes(this.dir);
+      // Three files grow: the segment, its index entry and its journal line, and on a new split the stream header in
+      // the split and its index.
+      const opening = this.split || !this.header ? 0 : this.header.segment.length + this.header.index.length;
+      const needed = segmentLength + indexEntryLength + line.length + opening;
+      if (free - needed < this.minFreeBytes) {
+        throw new TdmsSpaceError(
+          `${this.dir} has ${(free / 1024 ** 3).toFixed(1)} GiB free; another ${(needed / 1024 ** 2).toFixed(1)} MiB frame would go below the ${(this.minFreeBytes / 1024 ** 3).toFixed(1)} GiB minimum`,
+        );
+      }
+    }
+    const split = this.split ?? this.openSplit();
     try {
       this.writeAll(split.fd, header, segmentStart);
       this.writeAll(split.fd, image.xrgb, segmentStart + header.length);
       this.writeAll(split.indexFd, indexEntry, split.indexLength);
       this.pace?.();
       this.io.sync(split.fd);
+      this.pace?.();
       this.io.sync(split.indexFd);
       this.verify(split.fd, segmentStart + header.length, rawLength, pixelSha);
-      this.journal({ Frame: entry, SplitLength: segmentStart + segmentLength, IndexLength: split.indexLength + indexEntry.length });
+      this.journal(line);
     } catch (error) {
       this.rollBack(split, segmentStart, error);
       throw error;
@@ -497,8 +509,7 @@ export class TdmsSeriesWriter {
    * Appends a line to index.journal.jsonl. A line that fails part way is overwritten by the next one, and has no
    * newline, so recovery never reads it.
    */
-  private journal(record: TdmsJournalRecord): void {
-    const line = Buffer.from(`${JSON.stringify(record)}\n`);
+  private journal(line: Buffer): void {
     this.journalFd ??= this.io.open(path.join(this.dir, TDMS_JOURNAL_FILE));
     this.writeAll(this.journalFd, line, this.journalLength, false);
     this.journalLength += line.length;
@@ -536,9 +547,13 @@ export class TdmsSeriesWriter {
     }
   }
 
+  private splitFile(number: number): string {
+    return path.join(this.dir, `images-${String(number).padStart(5, '0')}.tdms`);
+  }
+
   private openSplit(): OpenSplit {
     const number = this.splitCount + 1;
-    const file = path.join(this.dir, `images-${String(number).padStart(5, '0')}.tdms`);
+    const file = this.splitFile(number);
     const fd = this.io.open(file);
     let indexFd: number | undefined;
     try {
@@ -592,17 +607,29 @@ export class TdmsSeriesWriter {
     const closed: TdmsSplitEntry = { SplitPath: split.path, StartMs: split.startMs, EndMs: split.endMs, ByteSize: split.length, Sha256Hex: split.hash.digest('hex').toUpperCase() };
     this.splits.push(closed);
     try {
-      if (this.journalFd !== undefined) this.journal({ Split: closed });
+      if (this.journalFd !== undefined) this.journal(journalLine({ Split: closed }));
     } catch {
       /* without this line, recovery treats the split as open: it cuts it to its last frame's length and hashes it */
     }
   }
 }
 
-/** The index.json in `dir`, or undefined when there is none or it is not whole. */
+const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+
+/**
+ * The index.json in `dir`, or undefined when there is none or it is not a whole manifest. Any other failure to read
+ * it (EIO, EACCES) is thrown, so a published series is never taken for one that has none.
+ */
 export async function readTdmsManifest(dir: string): Promise<TdmsSeriesManifest | undefined> {
+  let text: string;
   try {
-    const manifest = JSON.parse(await fsp.readFile(path.join(dir, TDMS_MANIFEST_FILE), 'utf8')) as TdmsSeriesManifest;
+    text = await fsp.readFile(path.join(dir, TDMS_MANIFEST_FILE), 'utf8');
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw error;
+  }
+  try {
+    const manifest = JSON.parse(text) as TdmsSeriesManifest;
     return Array.isArray(manifest?.Frames) && Array.isArray(manifest.Splits) ? manifest : undefined;
   } catch {
     return undefined;
@@ -624,7 +651,7 @@ async function readBackSplit(file: string, length: number, frames: TdmsFrameEntr
     const chunk = Buffer.allocUnsafe(Math.max(1, Math.min(length, TDMS_IO_CHUNK_BYTES)));
     for (let done = 0; done < length;) {
       const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, length - done), done);
-      if (!(bytesRead > 0)) throw new Error(`${path.basename(file)} ended at byte ${done} of ${length}`);
+      if (!(bytesRead > 0)) throw new TdmsVerifyError(`${path.basename(file)} ended at byte ${done} of ${length}`);
       const end = done + bytesRead;
       whole.update(chunk.subarray(0, bytesRead));
       for (let i = next; i < ordered.length && ordered[i].AbsoluteByteOffset < end; i += 1) {
@@ -658,7 +685,10 @@ const SPLIT_FILE = /^images-\d+\.tdms(?:_index)?$/;
  * if it is shorter or a frame's pixels do not read back with their journaled SHA-256; a frame at an offset below its
  * split's journaled length means the split's number was taken
  * again, so the earlier frames of that number are left out. Split files left out are removed, index.json is written
- * and the journal removed. Reading is asynchronous and chunked; `aborted` stops it before each change on the drive.
+ * with the paths of the files in `dir` and the journal removed. Only a missing file, a size other than journaled or
+ * pixels that do not match leave a split out: any other failure to read or change a file (EIO, EACCES) is thrown,
+ * and so is a journal or index.json that cannot be read, before the split files are removed. Reading is asynchronous
+ * and chunked; `aborted` is checked before each change on the drive and stops recovery there.
  * Throws when `dir` does not exist.
  */
 export async function recoverTdmsSeries(dir: string, aborted: () => boolean = () => false): Promise<TdmsSeriesManifest> {
@@ -668,8 +698,9 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   let text = '';
   try {
     text = await fsp.readFile(path.join(dir, TDMS_JOURNAL_FILE), 'utf8');
-  } catch {
-    /* no frame was journaled */
+  } catch (error) {
+    // Without a journal no frame was journaled; a journal that cannot be read leaves every file for a later recovery.
+    if (!isMissing(error)) throw error;
   }
   let frames: TdmsFrameEntry[] = [];
   const closed = new Map<string, TdmsSplitEntry>();
@@ -698,26 +729,30 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   const leaveOut = (splitPath: string): void => {
     frames = frames.filter((frame) => frame.SplitPath !== splitPath);
   };
-  // Only files in `dir` are touched, whatever folder the journal names.
+  // Only files in `dir` are touched and published, whatever folder the journal names.
   const local = (splitPath: string): string => path.join(dir, path.basename(splitPath));
   const sizeOf = async (file: string): Promise<number> => (await fsp.stat(file)).size;
+  const change = async (make: () => Promise<void>): Promise<void> => {
+    if (aborted()) throw new Error('recovery stopped');
+    await make();
+  };
   for (const split of closed.values()) {
-    if ((await sizeOf(local(split.SplitPath)).catch(() => -1)) === split.ByteSize) splits.push(split);
+    const size = await sizeOf(local(split.SplitPath)).catch((error: unknown) => (isMissing(error) ? -1 : Promise.reject(error)));
+    if (size === split.ByteSize) splits.push(split);
     else leaveOut(split.SplitPath);
   }
   for (const [splitPath, lengths] of open) {
     const file = local(splitPath);
     try {
       // A split shorter than journaled fails its read-back below; the index is not read back, so its size is checked.
-      if ((await sizeOf(`${file}_index`)) < lengths.indexLength) throw new Error(`${path.basename(file)}_index is shorter than its journaled frames`);
+      if ((await sizeOf(`${file}_index`)) < lengths.indexLength) throw new TdmsVerifyError(`${path.basename(file)}_index is shorter than its journaled frames`);
       const own = frames.filter((frame) => frame.SplitPath === splitPath);
       // The same check as the writer's read-back: a split number taken again before its new file journaled a
       // frame can be as long as the old one, with other pixels.
       const { sha256Hex, framesMatch } = await readBackSplit(file, lengths.length, own);
-      if (!framesMatch) throw new Error(`${path.basename(file)} does not hold the pixels journaled for it`);
-      if (aborted()) throw new Error('recovery stopped');
-      await fsp.truncate(file, lengths.length);
-      await fsp.truncate(`${file}_index`, lengths.indexLength);
+      if (!framesMatch) throw new TdmsVerifyError(`${path.basename(file)} does not hold the pixels journaled for it`);
+      await change(() => fsp.truncate(file, lengths.length));
+      await change(() => fsp.truncate(`${file}_index`, lengths.indexLength));
       splits.push({
         SplitPath: splitPath,
         StartMs: own[0].CaptureMs,
@@ -725,18 +760,23 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
         ByteSize: lengths.length,
         Sha256Hex: sha256Hex,
       });
-    } catch {
+    } catch (error) {
+      if (!(error instanceof TdmsVerifyError || isMissing(error))) throw error;
       leaveOut(splitPath);
     }
   }
   splits.sort((a, b) => (path.basename(a.SplitPath) < path.basename(b.SplitPath) ? -1 : 1));
-  if (aborted()) throw new Error('recovery stopped');
   const kept = new Set(splits.map((split) => path.basename(split.SplitPath)));
   for (const name of names.filter((n) => SPLIT_FILE.test(n))) {
-    if (!kept.has(name.replace(/_index$/, ''))) await fsp.rm(path.join(dir, name), { force: true });
+    if (!kept.has(name.replace(/_index$/, ''))) await change(() => fsp.rm(path.join(dir, name), { force: true }));
   }
-  const manifest: TdmsSeriesManifest = { NorthStarPath: '', Frames: frames, Splits: splits, Hits: [] };
-  await fsp.writeFile(path.join(dir, TDMS_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
-  await fsp.rm(path.join(dir, TDMS_JOURNAL_FILE), { force: true });
+  const manifest: TdmsSeriesManifest = {
+    NorthStarPath: '',
+    Frames: frames.map((frame) => ({ ...frame, SplitPath: local(frame.SplitPath) })),
+    Splits: splits.map((split) => ({ ...split, SplitPath: local(split.SplitPath) })),
+    Hits: [],
+  };
+  await change(() => fsp.writeFile(path.join(dir, TDMS_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`));
+  await change(() => fsp.rm(path.join(dir, TDMS_JOURNAL_FILE), { force: true }));
   return manifest;
 }

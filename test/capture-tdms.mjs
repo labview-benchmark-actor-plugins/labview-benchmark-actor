@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, promises as fsp, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -150,6 +150,18 @@ const STREAM_HEADER_RGBA = 28 + 176;
 const RGBA_5x3 = { stream: 2, width: 5, height: 3, bitDepth: 8, colourType: 6 };
 // Real capture times have 13 digits, which is what makes the metadata 142 bytes.
 const T = (second) => 1_700_000_000_000 + second * 1000;
+// The index.journal.jsonl line each of these frames adds in `dir`, measured by writing them there once and removing
+// what that wrote (a line names its split by path, so its length depends on the folder).
+const journalLineBytes = (dir, seconds, stream) => {
+  const probe = new tdmsMod.TdmsSeriesWriter(dir, { stream });
+  const sizes = seconds.map((second) => {
+    probe.append(T(second), goldenPng(second));
+    return statSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)).size;
+  });
+  probe.finish();
+  for (const name of readdirSync(dir)) rmSync(join(dir, name));
+  return sizes.map((size, i) => size - (i > 0 ? sizes[i - 1] : 0));
+};
 
 // ---- A TDMS reader written for this test (lead-in, object list, properties, raw data). ----
 const readTdms = (file, { index = false } = {}) => {
@@ -374,21 +386,28 @@ try {
       'the cap counts the header, and every split starts with it');
     assert.ok(rolled.Splits.every((s) => readTdms(s.SplitPath)[0].toc === 0x06), 'every split is self-describing');
 
-    // The stream header goes into both the split and its index, so a new split needs room for it twice.
-    let free = 1000 + 2 * STREAM_HEADER_RGBA + SEGMENT_5x3 + INDEX_5x3 - 1;
-    const spacious = new tdmsMod.TdmsSeriesWriter(freshDir(), { stream: RGBA_5x3, minFreeBytes: 1000, freeBytes: () => free });
+    // The stream header goes into both the split and its index, so a new split needs room for it twice; every frame
+    // also needs room for its journal line.
+    const spaciousDir = freshDir();
+    const [line1, line2] = journalLineBytes(spaciousDir, [1, 2], RGBA_5x3);
+    let free = 1000 + 2 * STREAM_HEADER_RGBA + SEGMENT_5x3 + INDEX_5x3 + line1 - 1;
+    const spacious = new tdmsMod.TdmsSeriesWriter(spaciousDir, { stream: RGBA_5x3, minFreeBytes: 1000, freeBytes: () => free });
     assert.throws(() => spacious.append(T(1), goldenPng(1)), /TDMS_LOW_SPACE|would go below/, 'the first image of a split must leave room for the header in both files too');
     free += 1;
     spacious.append(T(1), goldenPng(1));
-    free = 1000 + SEGMENT_5x3 + INDEX_5x3;
+    free = 1000 + SEGMENT_5x3 + INDEX_5x3 + line2 - 1;
+    assert.throws(() => spacious.append(T(2), goldenPng(2)), /would go below/, 'a later image needs room for its journal line too');
+    free += 1;
     spacious.append(T(2), goldenPng(2));
-    assert.equal(spacious.finish().Frames.length, 2, 'later images in the same split need room for their segment and index entry only');
+    assert.equal(spacious.finish().Frames.length, 2, 'later images in the same split need room for their segment, index entry and journal line only');
   }
 
-  // Free space: refuse the segment that would cross the minimum, before any file is opened. The index entry counts.
+  // Free space: refuse the segment that would cross the minimum, before any file is opened. The index entry and the
+  // journal line count.
   {
     const dir = freshDir();
-    let free = 1000 + SEGMENT_5x3 + INDEX_5x3 - 1;
+    const [line] = journalLineBytes(dir, [1]);
+    let free = 1000 + SEGMENT_5x3 + INDEX_5x3 + line - 1;
     const asked = [];
     const writer = new tdmsMod.TdmsSeriesWriter(dir, { minFreeBytes: 1000, freeBytes: (target) => { asked.push(target); return free; } });
     assert.throws(() => writer.append(T(1), goldenPng(1)), (error) => error instanceof tdmsMod.TdmsSpaceError && error.code === 'TDMS_LOW_SPACE'
@@ -500,7 +519,7 @@ try {
     assert.throws(() => writer.append(T(1), goldenPng(1)), /fsync/);
     assert.deepEqual([calls.reads, calls.truncates], [0, [0, 0]], 'a frame whose fsync fails is cut off before any read-back');
 
-    // LBA-SYS-REQ-005: writes and read-backs go in chunks, and the writer paces itself before each write and the fsync.
+    // LBA-SYS-REQ-005: writes and read-backs go in chunks, and the writer paces itself before each write and each fsync.
     dir = freshDir();
     ({ io, calls } = scripted({}));
     const events = [];
@@ -512,8 +531,8 @@ try {
     assert.equal(sha(readFileSync(join(dir, 'images-00001.tdms'))), GOLDEN.splitSha, 'chunked writes give the same bytes');
     assert.ok(calls.writeLengths.every((length) => length <= 16), 'no write is longer than a chunk');
     // The journal line after each frame's read-back is not paced: the frame is already on the drive.
-    const perFrame = `(?:pw){${Math.ceil(170 / 16) + Math.ceil(60 / 16) + Math.ceil(170 / 16)}}pssr{${Math.ceil(60 / 16)}}w+`;
-    assert.match(events.join(''), new RegExp(`^(?:${perFrame}){${GOLDEN.frames.length}}$`), 'each frame: paced chunked writes, a pace, two fsyncs, chunked read-back, its journal line');
+    const perFrame = `(?:pw){${Math.ceil(170 / 16) + Math.ceil(60 / 16) + Math.ceil(170 / 16)}}pspsr{${Math.ceil(60 / 16)}}w+`;
+    assert.match(events.join(''), new RegExp(`^(?:${perFrame}){${GOLDEN.frames.length}}$`), 'each frame: paced chunked writes, a pace before each of its two fsyncs, chunked read-back, its journal line');
 
     // LBA-SYS-REQ-004: the read-back chunk is not kept between frames, so an idle stream's writer holds no RAM for it.
     writer = new tdmsMod.TdmsSeriesWriter(freshDir(), { ioChunkBytes: 1 << 20 });
@@ -643,6 +662,62 @@ try {
     died.release();
     assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), recovered.Splits.map((s) => basename(s.SplitPath))], [[T(3), T(4), T(5)], ['images-00002.tdms', 'images-00003.tdms']]);
     assert.ok(!existsSync(join(dir, 'images-00001.tdms')) && !existsSync(join(dir, 'images-00001.tdms_index')), 'and its files are removed');
+    assert.equal(tdmsMod.tdmsStreamResult(RGBA_5x3, dir, recovered).firstSplitPath, join(dir, 'images-00002.tdms'),
+      'the split to open in Measurement Data Viewer is the first one kept');
+
+    // A closed split that is missing is left out with its frames.
+    dir = freshDir();
+    died = dying(dir);
+    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+    died.release();
+    rmSync(join(dir, 'images-00002.tdms'));
+    recovered = await tdmsMod.recoverTdmsSeries(dir);
+    assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), recovered.Splits.map((s) => basename(s.SplitPath))], [[T(1), T(2), T(5)], ['images-00001.tdms', 'images-00003.tdms']]);
+
+    // A file recovery cannot read or change for another reason than being missing (EIO, EACCES; here an index.json or
+    // journal that is a folder, and a stat, read-back open or cut that fails with EIO) is not taken for a missing or
+    // invalid one: recovery fails before it changes any file, so a later one still has every frame.
+    const splitFilesOf = (d) => Object.fromEntries(readdirSync(d).filter((name) => name.startsWith('images-')).sort().map((name) => [name, sha(readFileSync(join(d, name)))]));
+    const unfinished = () => {
+      const d = freshDir();
+      const w = dying(d);
+      for (const [ms, png] of fiveFrames) w.writer.append(ms, png);
+      w.release();
+      appendFileSync(join(d, 'images-00003.tdms'), Buffer.alloc(99, 7));
+      writeFileSync(join(d, 'images-00004.tdms'), Buffer.alloc(STREAM_HEADER_RGBA, 1));
+      return d;
+    };
+    const failing = async (method, file, run) => {
+      const real = fsp[method];
+      fsp[method] = (target, ...rest) => (String(target) === file
+        ? Promise.reject(Object.assign(new Error(`EIO: i/o error, ${method} '${target}'`), { code: 'EIO' }))
+        : real.call(fsp, target, ...rest));
+      try {
+        return await run();
+      } finally {
+        fsp[method] = real;
+      }
+    };
+    for (const [why, unreadable] of [['an index.json', 'index.json'], ['a journal', tdmsMod.TDMS_JOURNAL_FILE]]) {
+      dir = unfinished();
+      rmSync(join(dir, unreadable), { force: true });
+      mkdirSync(join(dir, unreadable));
+      const kept = splitFilesOf(dir);
+      await assert.rejects(tdmsMod.recoverTdmsSeries(dir), { code: 'EISDIR' }, `${why} that cannot be read fails recovery`);
+      assert.deepEqual(splitFilesOf(dir), kept, `${why} that cannot be read leaves every split file as it was`);
+    }
+    dir = unfinished();
+    mkdirSync(join(dir, 'index.json'));
+    await assert.rejects(tdmsMod.readTdmsManifest(dir), { code: 'EISDIR' }, 'an index.json that cannot be read is not taken for a missing one');
+    for (const [method, name] of [['stat', 'images-00001.tdms'], ['open', 'images-00003.tdms'], ['truncate', 'images-00003.tdms'], ['truncate', 'images-00003.tdms_index']]) {
+      dir = unfinished();
+      const kept = splitFilesOf(dir);
+      await failing(method, join(dir, name), () => assert.rejects(tdmsMod.recoverTdmsSeries(dir), { code: 'EIO' }, `an EIO from ${method} on ${name} fails recovery`));
+      assert.ok(existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)) && !existsSync(join(dir, 'index.json')), `an EIO from ${method} on ${name} keeps the journal and publishes nothing`);
+      if (name !== 'images-00003.tdms_index') assert.deepEqual(splitFilesOf(dir), kept, `an EIO from ${method} on ${name} removes no split file`);
+      recovered = await tdmsMod.recoverTdmsSeries(dir);
+      assert.deepEqual(splitNames(recovered), splitNames(expected), `once ${name} can be ${method === 'stat' ? 'read' : method === 'open' ? 'opened' : 'cut'}, a later recovery has every frame`);
+    }
 
     // An open split, or its index, shorter than journaled is left out with its frames.
     for (const shorter of ['images-00003.tdms', 'images-00003.tdms_index']) {
@@ -654,6 +729,16 @@ try {
       died.release();
       assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), recovered.Splits.length, existsSync(join(dir, 'images-00003.tdms'))], [[T(1), T(2), T(3), T(4)], 2, false], `a short ${shorter}`);
     }
+
+    // An open split that is missing is left out with its frames, and its index goes with it.
+    dir = freshDir();
+    died = dying(dir);
+    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+    died.release();
+    rmSync(join(dir, 'images-00003.tdms'));
+    recovered = await tdmsMod.recoverTdmsSeries(dir);
+    assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), recovered.Splits.length, existsSync(join(dir, 'images-00003.tdms_index'))], [[T(1), T(2), T(3), T(4)], 2, false],
+      'a missing open split');
 
     // A split number taken again before the new file journaled a frame: as long as the old one, with other pixels.
     dir = freshDir();
@@ -739,6 +824,30 @@ try {
     died.release();
     assert.deepEqual(filesOf(dir), before, 'a stopped recovery changes no file and keeps the journal');
 
+    // Stop is checked again before every change, not only before the first one: each cut, removal and write is
+    // preceded by its own check, and a stop at the last check keeps the journal next to the index.json written.
+    const traced = async (d, stopAt = Infinity) => {
+      const log = [];
+      const real = { truncate: fsp.truncate, rm: fsp.rm, writeFile: fsp.writeFile };
+      for (const method of Object.keys(real)) fsp[method] = (target, ...rest) => (String(target).startsWith(d) && log.push(`${method} ${basename(String(target))}`), real[method].call(fsp, target, ...rest));
+      try {
+        let checks = 0;
+        const result = await tdmsMod.recoverTdmsSeries(d, () => (log.push('check'), (checks += 1) >= stopAt)).catch((error) => error);
+        return { log, result };
+      } finally {
+        Object.assign(fsp, real);
+      }
+    };
+    const whole = await traced(unfinished());
+    assert.deepEqual([whole.log.filter((_, i) => i % 2 === 0), whole.log.filter((_, i) => i % 2 === 1).sort()],
+      [Array(5).fill('check'), ['rm images-00004.tdms', `rm ${tdmsMod.TDMS_JOURNAL_FILE}`, 'truncate images-00003.tdms', 'truncate images-00003.tdms_index', 'writeFile index.json'].sort()],
+      'every change on the drive is preceded by its own stop check');
+    assert.deepEqual(whole.log.slice(-4), ['check', 'writeFile index.json', 'check', `rm ${tdmsMod.TDMS_JOURNAL_FILE}`], 'index.json is written before the journal goes');
+    dir = unfinished();
+    const lastStop = await traced(dir, whole.log.filter((entry) => entry === 'check').length);
+    assert.match(lastStop.result.message, /recovery stopped/);
+    assert.ok(existsSync(join(dir, 'index.json')) && existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), 'a stop before the journal is removed keeps it next to index.json');
+
     // A series moved to another folder (a run copied off the capture drive) is recovered where it is now; the folder
     // that its journal names is not touched.
     dir = freshDir();
@@ -753,6 +862,9 @@ try {
     recovered = await tdmsMod.recoverTdmsSeries(moved);
     assert.deepEqual([recovered.Frames.length, recovered.Splits.length, statSync(join(moved, 'images-00003.tdms')).size], [5, 3, STREAM_HEADER_RGBA + SEGMENT_5x3]);
     assert.deepEqual(readdirSync(dir), ['images-00004.tdms'], 'the journaled folder keeps its files');
+    assert.deepEqual([...new Set([...recovered.Frames, ...recovered.Splits].map((entry) => dirname(entry.SplitPath)))], [moved],
+      'the recovered index.json names the files where the series is now, not where its journal says');
+    assert.deepEqual(JSON.parse(readFileSync(join(moved, 'index.json'), 'utf8')), recovered);
 
     // A writer that died before any frame read back leaves a split with only its header, and no journal.
     dir = freshDir();
@@ -786,8 +898,8 @@ try {
     assert.deepEqual(posts[5], {
       type: 'finished', frames: 3, splits: 2, bytes: 184,
       streams: [
-        { stream: 0, width: 5, height: 3, dir: join(dir, 'stream-0-5x3'), frames: 2, splits: 1, bytes: 120, firstCaptureMs: 1000, lastCaptureMs: 2000 },
-        { stream: 1, width: 4, height: 4, dir: join(dir, 'stream-1-4x4'), frames: 1, splits: 1, bytes: 64, firstCaptureMs: 1500, lastCaptureMs: 1500 },
+        { stream: 0, width: 5, height: 3, dir: join(dir, 'stream-0-5x3'), frames: 2, splits: 1, bytes: 120, firstCaptureMs: 1000, lastCaptureMs: 2000, firstSplitPath: join(dir, 'stream-0-5x3', 'images-00001.tdms') },
+        { stream: 1, width: 4, height: 4, dir: join(dir, 'stream-1-4x4'), frames: 1, splits: 1, bytes: 64, firstCaptureMs: 1500, lastCaptureMs: 1500, firstSplitPath: join(dir, 'stream-1-4x4', 'images-00001.tdms') },
       ],
       error: 'frame is not a PNG (bad signature)',
     }, 'each stream has its own series; a frame that cannot be decoded opens none');
@@ -1148,6 +1260,28 @@ try {
     assert.equal((await keeps.finish()).stoppedCode, 'TDMS_WORKER', 'a summary that cannot be written keeps the earlier reason');
   }
   {
+    // LBA-REQ-110: tdms.json is written without blocking the extension host, and a drive that never finishes the write
+    // holds Stop no longer than the TDMS wait.
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const { state, factory } = fakeBackend();
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 50 });
+    const real = fsp.writeFile;
+    let hung = 0;
+    fsp.writeFile = (target, ...rest) => (String(target) === join(runDir, 'tdms.json') ? (hung += 1, new Promise(() => {})) : real.call(fsp, target, ...rest));
+    try {
+      const started = Date.now();
+      const finishing = sink.finish();
+      state.reply({ type: 'finished', splits: 0 });
+      const summary = await Promise.race([finishing, new Promise((_, reject) => setTimeout(() => reject(new Error('a hung tdms.json write held Stop')), 5000).unref())]);
+      assert.deepEqual([hung, summary.stoppedCode], [1, 'TDMS_SUMMARY']);
+      assert.match(summary.stopped, /^tdms\.json could not be written: the drive did not finish within the 0\.1 s Stop waits for TDMS$/);
+      assert.ok(Date.now() - started < 2000, `Stop went on after ${Date.now() - started} ms`);
+    } finally {
+      fsp.writeFile = real;
+    }
+  }
+  {
     // LBA-REQ-110: a worker that dies leaves its series without index.json; the sink recovers each stream it sent frames of.
     const runDir = freshDir();
     mkdirSync(runDir);
@@ -1164,7 +1298,7 @@ try {
     state.crash(new Error('the TDMS worker exited (code 1)'));
     const summary = await sink.finish();
     died.release();
-    assert.deepEqual(summary.streams, [{ stream: 0, width: 5, height: 3, dir: seriesDir, frames: 2, splits: 1, bytes: 120, firstCaptureMs: T(1), lastCaptureMs: T(2) }],
+    assert.deepEqual(summary.streams, [{ stream: 0, width: 5, height: 3, dir: seriesDir, frames: 2, splits: 1, bytes: 120, firstCaptureMs: T(1), lastCaptureMs: T(2), firstSplitPath: join(seriesDir, 'images-00001.tdms') }],
       'the series is recovered from its journal');
     assert.deepEqual([summary.framesSelected, summary.framesWritten, summary.framesNotWritten, summary.splits, summary.bytesWritten, summary.stoppedCode], [2, 2, 0, 1, 120, 'TDMS_WORKER'],
       'a frame journaled but not acknowledged counts as written, because its series holds it');
