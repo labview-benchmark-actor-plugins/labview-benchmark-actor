@@ -31,12 +31,16 @@ export function captureRingBytes(value: unknown): number {
   return value * MiB;
 }
 
-/** Admission (fail closed before launch): free RAM must hold the ring plus the same again as headroom. */
-export function admitCaptureRing(ringBytes: number, freeRamBytes: number): void {
-  if (freeRamBytes < 2 * ringBytes) {
+/**
+ * Admission (fail closed before launch): free RAM must hold the ring plus the same again as headroom, plus
+ * `tdmsReserveBytes` for the TDMS worker's decoded frame (LBA-REQ-110) when TDMS is on.
+ */
+export function admitCaptureRing(ringBytes: number, freeRamBytes: number, tdmsReserveBytes = 0): void {
+  if (freeRamBytes < 2 * ringBytes + tdmsReserveBytes) {
+    const tdms = tdmsReserveBytes > 0 ? ` and ${(tdmsReserveBytes / MiB).toFixed(0)} MiB for TDMS` : '';
     throw new Error(
-      `The capture ring needs ${(ringBytes / MiB).toFixed(0)} MiB of RAM plus the same again as headroom, but only ${(freeRamBytes / MiB).toFixed(0)} MiB is free. `
-      + `Lower ${CAPTURE_RING_SETTING} or close other programs.`,
+      `The capture ring needs ${(ringBytes / MiB).toFixed(0)} MiB of RAM plus the same again as headroom${tdms}, but only ${(freeRamBytes / MiB).toFixed(0)} MiB is free. `
+      + `Lower ${CAPTURE_RING_SETTING}${tdms ? ', turn off labviewBenchmarkActor.captureTdms' : ''} or close other programs.`,
     );
   }
 }
@@ -222,6 +226,11 @@ export interface CaptureRingOptions {
    * that stalls cannot grow RAM use for the rest of the capture.
    */
   metadataBudget?: number;
+  /**
+   * Called after each frame's file is written, before its ring bytes are released (LBA-REQ-110 TDMS). `bytes` is a
+   * view of the ring and is only valid during the call; an exception thrown here is ignored.
+   */
+  onFrameWritten?: (packet: CaptureShortPacket, bytes: Uint8Array) => void;
 }
 
 /** A stop ask (ffmpeg `q`, or SIGINT) gets this long before the recorder is killed. */
@@ -310,6 +319,7 @@ export class CaptureRing {
   private readonly openLog: (file: string) => Promise<CaptureLogFile>;
   private readonly onError?: (error: Error) => void;
   private readonly metadataBudget: number;
+  private readonly onFrameWritten?: (packet: CaptureShortPacket, bytes: Uint8Array) => void;
   private head = 0;
   private tail = 0;
   private frameStart = 0;
@@ -352,6 +362,7 @@ export class CaptureRing {
     this.openLog = options.openLog ?? ((file) => fsp.open(file, 'w'));
     this.onError = options.onError;
     this.metadataBudget = options.metadataBudget ?? captureMetadataBudget(capacityBytes);
+    this.onFrameWritten = options.onFrameWritten;
   }
 
   /** Feed bytes from ffmpeg's stdout. */
@@ -557,8 +568,9 @@ export class CaptureRing {
       while (this.pending.length > 0 && !this.failure) {
         const frame = this.pending[0];
         const started = performance.now();
+        const bytes = this.view(frame.start, frame.end);
         try {
-          await this.writer.write(path.join(this.dir, frame.file), this.view(frame.start, frame.end), frame.packet.epochMs);
+          await this.writer.write(path.join(this.dir, frame.file), bytes, frame.packet.epochMs);
         } catch (error) {
           this.fail(error);
           break;
@@ -571,6 +583,11 @@ export class CaptureRing {
         this.bytesWritten += frame.end - frame.start;
         this.firstWrittenEpochMs ??= frame.packet.epochMs;
         this.lastWrittenEpochMs = frame.packet.epochMs;
+        try {
+          this.onFrameWritten?.(frame.packet, bytes);
+        } catch {
+          /* a consumer of written frames must never stop the drain */
+        }
         this.tail = frame.end;
         this.pending.shift();
         this.settle();

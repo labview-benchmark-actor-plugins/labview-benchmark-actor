@@ -284,6 +284,11 @@
           "maximum": 8192,
           "markdownDescription": "RAM (MiB) that holds captured frames before they are written to the capture storage. ffmpeg streams each PNG frame into this ring and the extension writes it to `frame-NNNNN.png`, so a slow or briefly stalled drive uses ring space instead of losing frames. A capture refuses to start unless free RAM is at least twice this size. When the ring is full, a new frame is deferred: its time is kept in `frames.jsonl` but its PNG is not written; `ring.json` reports the counts and the drive's write speed."
         },
+        "labviewBenchmarkActor.captureTdms": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Also write the first frame of each second as TDMS in the run's `tdms` folder (`images-00001.tdms`, its `.tdms_index` and `index.json`, in the wei05 layout), for review in Measurement Data Viewer (`wovalab.tdms-viewer`). The frames come from the RAM ring, and a background thread converts and writes them. Each frame is stored uncompressed at 4 bytes per pixel (about 50 MB at 5760x2160), so TDMS stops, without stopping the capture, before the drive would go below `#labviewBenchmarkActor.captureMinFreeGiB#`. When it is on, a capture also needs 256 MiB of free RAM for the converter. Not available for Wayland recordings."
+        },
         "labviewBenchmarkActor.gpuCueThresholdPct": {
           "type": "integer",
           "default": 10,
@@ -383,7 +388,7 @@
     "release:check-components": "node scripts/release-components.mjs",
     "ci:local:quick": "node scripts/local-continuous-kpi.mjs --quick",
     "ci:local": "node scripts/local-continuous-kpi.mjs",
-    "test": "npm run compile && node test/extension-activation.mjs && node test/viewer-render.mjs && node test/viewer-plain-render.mjs && node test/panels-render.mjs && node test/active-capture-mcp.mjs && node test/correlated-capture.mjs && node test/local-model-loop.mjs && node test/local-model-loop-reference.mjs && node test/mcp-server.mjs && node test/ollama-mcp-bridge.mjs && node test/human-task-runner.mjs && node test/process-command.mjs && node test/lbabus-path.mjs && node test/local-kpi-core.mjs && node test/branch-coverage.mjs && node test/experiment-governance.mjs && node test/release-risk.mjs && node test/release-components.mjs && node test/verify-reviewer-infrastructure.mjs && node test/normalize-vsix.mjs && node test/verify-published-vsix.mjs && node test/wiki-submission.mjs && node scripts/mcpToolDoc.mjs --check docs/mcp-tools.md",
+    "test": "npm run compile && node test/extension-activation.mjs && node test/capture-tdms.mjs && node test/viewer-render.mjs && node test/viewer-plain-render.mjs && node test/panels-render.mjs && node test/active-capture-mcp.mjs && node test/correlated-capture.mjs && node test/local-model-loop.mjs && node test/local-model-loop-reference.mjs && node test/mcp-server.mjs && node test/ollama-mcp-bridge.mjs && node test/human-task-runner.mjs && node test/process-command.mjs && node test/lbabus-path.mjs && node test/local-kpi-core.mjs && node test/branch-coverage.mjs && node test/experiment-governance.mjs && node test/release-risk.mjs && node test/release-components.mjs && node test/verify-reviewer-infrastructure.mjs && node test/normalize-vsix.mjs && node test/verify-published-vsix.mjs && node test/wiki-submission.mjs && node scripts/mcpToolDoc.mjs --check docs/mcp-tools.md",
     "package": "vsce package --out labview-benchmark-actor.vsix && node scripts/normalize-vsix.mjs labview-benchmark-actor.vsix",
     "test:coverage": "node scripts/coverage.mjs",
     "coverage:bump": "node scripts/coverage.mjs --bump"

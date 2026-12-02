@@ -13,8 +13,9 @@ import { exportCaptureClip, parseClipArgs } from './captureClip';
 import { appendCaptureMarker, MarkerImageGrabFn, resolveCaptureDir } from './captureMarkers';
 import { GpuSampler, nvidiaSmiRunner, startGpuSampler } from './gpuSamples';
 import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
-import { CaptureStorage, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
+import { CaptureStorage, captureMinFreeBytes, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
 import { admitCaptureRing, CaptureRing, captureRingBytes, DEFAULT_CAPTURE_RING_MIB, type RecorderExit, recorderExitFailure, stopRecorder } from './captureRing';
+import { CaptureTdmsSink, TDMS_RAM_RESERVE_BYTES } from './captureTdms';
 import { ffmpegRunnable, resolveFfmpegCommand } from './captureHost';
 import { registerHumanTasks } from './humanTasks';
 import { resolveLbabusExecutable } from './lbabusPath';
@@ -993,6 +994,8 @@ interface ActiveCapture {
   videoFile?: string;
   /** LBA-REQ-109: the RAM ring that receives ffmpeg's PNG stream (frame-sequence recorders only). */
   ring?: CaptureRing;
+  /** LBA-REQ-110: one frame per second from the ring, written as TDMS for review in Measurement Data Viewer. */
+  tdms?: CaptureTdmsSink;
   sampler: ChildProcess;
   gpuSampler: GpuSampler;
   status: vscode.StatusBarItem;
@@ -1259,11 +1262,13 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
   const sessionType = String(process.env.XDG_SESSION_TYPE || '').trim().toLowerCase();
   const waylandCapture = process.platform === 'linux' && sessionType === 'wayland';
   // LBA-REQ-109: frames stream through a RAM ring first; refuse before launching anything if RAM cannot hold it.
+  // LBA-REQ-110: TDMS (on by default) also needs RAM for the worker's decoded frame.
   let ringBytes = 0;
+  const tdmsOn = !waylandCapture && captureCfg<unknown>('captureTdms', true) !== false;
   if (!waylandCapture) {
     try {
       ringBytes = captureRingBytes(captureCfg<unknown>('captureRingMiB', DEFAULT_CAPTURE_RING_MIB));
-      admitCaptureRing(ringBytes, freemem());
+      admitCaptureRing(ringBytes, freemem(), tdmsOn ? TDMS_RAM_RESERVE_BYTES : 0);
     } catch (error) {
       reportUiError(output, label, error);
       return;
@@ -1364,6 +1369,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
   let recorderKind: ActiveCapture['recorderKind'] = 'frame-sequence';
   let videoFile: string | undefined;
   let ring: CaptureRing | undefined;
+  let tdms: CaptureTdmsSink | undefined;
   try {
     if (waylandCapture) {
       const started = await startGnomeScreencast(path.join(dir, 'visible-desktop'), output);
@@ -1373,11 +1379,22 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
       videoFile = started.videoFile;
       output.appendLine(`Wayland session detected; recording the operator-visible desktop through GNOME Shell -> ${videoFile}`);
     } else {
+      if (tdmsOn) {
+        tdms = new CaptureTdmsSink(dir, {
+          minFreeBytes: captureMinFreeBytes(captureCfg<unknown>('captureMinFreeGiB', DEFAULT_CAPTURE_MIN_FREE_GIB)),
+          onStop: (error) => {
+            output.appendLine(`TDMS: stopped: ${error.message}`);
+            void vscode.window.showWarningMessage(`TDMS stopped: ${error.message}. The PNG capture goes on.`);
+          },
+        });
+      }
+      const tdmsSink = tdms;
       const frameRing = new CaptureRing(dir, ringBytes, {
         onError: (error) => {
           output.appendLine(`capture ring: ${error.message}`);
           void vscode.window.showErrorMessage(`Capture frames are not reaching ${dir}: ${error.message}. Stop the capture and check the drive.`);
         },
+        ...(tdmsSink ? { onFrameWritten: (packet, bytes) => tdmsSink.offer(packet, bytes) } : {}),
       });
       ring = frameRing;
       const ffmpegProcess = spawn(ffmpeg, ffmpegArgs, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -1394,6 +1411,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
       });
     }
   } catch (err) {
+    if (tdms) await finishCaptureTdms(tdms, output);
     reportUiError(output, 'Capture LabVIEW Launch (screen recorder)', err);
     return;
   }
@@ -1442,6 +1460,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     framePattern,
     videoFile,
     ring,
+    tdms,
     sampler,
     gpuSampler,
     status,
@@ -1520,7 +1539,7 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
     let ringFailure: unknown;
     if (cap.ring) {
       try {
-        const ring = await cap.ring.finish();
+        const ring = await cap.ring.finish().finally(() => (cap.tdms ? finishCaptureTdms(cap.tdms, output) : undefined));
         const mib = (bytes: number): string => (bytes / 1024 ** 2).toFixed(1);
         output.appendLine(
           `capture ring: ${ring.framesWritten} of ${ring.framesReceived} frame(s) written, ${ring.framesDeferred} deferred (ring full); `
@@ -1549,6 +1568,20 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
     writeCaptureSessionState(cap, 'failed', stoppedAt, output);
     await writeCaptureStatusBeacon(context.extensionUri, cap.dir, (b) => b.buildFailedStatus({ runDir: cap.dir, startedAt: cap.startedAt, stoppedAt, error: message }), output);
     reportUiError(output, 'Assemble LabVIEW capture', err);
+  }
+}
+
+/** LBA-REQ-110: finish the capture's TDMS series and tell the reviewer where to open it. */
+async function finishCaptureTdms(sink: CaptureTdmsSink, output: vscode.OutputChannel): Promise<void> {
+  const tdms = await sink.finish();
+  const mib = (tdms.bytesWritten / 1024 ** 2).toFixed(1);
+  output.appendLine(
+    `TDMS: ${tdms.framesWritten} frame(s) (one per second), ${tdms.splits} split(s), ${mib} MiB in ${tdms.dir}; `
+    + `${tdms.framesSkippedBusy} skipped while the writer was busy`
+    + (tdms.stopped === null ? '' : `; stopped early: ${tdms.stopped}`),
+  );
+  if (tdms.framesWritten > 0) {
+    output.appendLine(`TDMS: review ${path.join(tdms.dir, 'images-00001.tdms')} in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`);
   }
 }
 

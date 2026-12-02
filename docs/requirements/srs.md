@@ -138,6 +138,7 @@ progressively.
 | LBA-REQ-107 | The system shall order a capture's frames by the number in `frame-<n>.png`, never by the file name. | ffmpeg's `frame-%05d.png` is a minimum width, so frame 100,000 (8,333.25 s at 12 fps) is `frame-100000.png`; a text sort puts it before `frame-99998.png` and gives every later frame the wrong index and earlier frames negative `tMs` (#1). | A capture folder holding `frame-99998.png` to `frame-100001.png` assembles in that order with `index` 0 to 3 and rising `tMs`; other names are skipped and equal numbers fall back to the name. | Test (T-107) |
 | LBA-REQ-108 | The system shall write every capture's run folder under the configured capture storage root and refuse to start a capture when that root is missing, not writable or short of free space. | The operator records to a drive he chooses (for example a USB drive at `D:`) instead of the extension's global storage on the system drive, and a long capture can fill a drive, so the check runs before LabVIEW, ffmpeg or the sampler start (#3). | `labviewBenchmarkActor.captureStorageRoot` (absolute; empty keeps the global storage) receives `captures/run-<uuid>/`, and the correlator, clip export and MCP capture tools read the same folder; a missing configured root (never created), a file, an unwritable folder or less free space than `labviewBenchmarkActor.captureMinFreeGiB` (default 50) refuses the capture with the path and both numbers, leaving no run folder and starting no process. | Test (T-108) |
 | LBA-REQ-109 | The system shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind. | Frames are produced at 12 fps whatever the drive does; a USB drive that stalls for a moment must cost ring space, not frames or timing, and the mprr zero-copy ring (ADR-0005) is the store that absorbs it before the TDMS drain of #3. | ffmpeg pipes PNG frames into one preallocated `labviewBenchmarkActor.captureRingMiB` ring (default 256, admitted only when free RAM is at least twice the ring); each frame is stamped with its arrival time and written from the ring to its file, which keeps that time as its mtime; a frame that does not fit is kept as a short packet in `frames.jsonl` with no file; each packet reaches `frames.jsonl` as soon as its frame is written or deferred, with a bounded number waiting in RAM; stop waits for the recorder to close and for the drain, writes `ring.json`, and fails when the drive, the stream or the recorder did. | Test (T-109) |
+| LBA-REQ-110 | The system shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture. | The operator reviews captures as TDMS in Measurement Data Viewer (`wovalab.tdms-viewer`), and converting after the capture with wei05 `build` doubles the work and the wait (#3 slice 3). | With `labviewBenchmarkActor.captureTdms` on (default), a worker thread writes `tdms/images-00001.tdms`, its `.tdms_index` and `index.json` byte for byte as wei05 does; admission keeps 256 MiB of RAM for it; a busy worker skips frames instead of holding the ring; low space, an unsupported PNG or a dead worker stops TDMS with a warning and the capture goes on; stop writes `tdms.json` and names the split to open in Measurement Data Viewer. | Test (T-110) |
 
 ---
 
@@ -3418,6 +3419,52 @@ progressively.
   in the dual-packet receipt, leaving out the frames without a PNG, reading none from `frames.jsonl`,
   counting written frames or frame 0 from it, numbering by frame number instead of position, not sorting,
   and counting a frame twice or as both written and missing.
+
+### LBA-REQ-110: Captures write one frame per second as TDMS for Measurement Data Viewer
+
+- Status: Proven
+- Area: Actor / run-result (capture storage)
+- Statement: The system shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture.
+- Rationale: The operator reviews captures as TDMS in Measurement Data Viewer (VS Code extension
+  `wovalab.tdms-viewer`, 0.6.0), the canonical human review tool for wei05 TDMS. wei05 `build` could only
+  convert a capture after it ended; this is #3 slice 3, which drains the slice-2 RAM ring into TDMS while the
+  capture runs, on the drive set by LBA-REQ-108. A frame is stored uncompressed at 4 bytes per pixel
+  (49,766,570 bytes per segment at 5760x2160, about 180 GB per hour at one frame per second), and decoding one
+  takes a noticeable time (about 176 ms for a synthetic 5760x2160 RGBA frame), so the work runs on a worker
+  thread and is dropped, not queued, when it falls behind. Frames reach TDMS from RAM: the ring holds every
+  frame until its PNG is written, and only the selected frame is copied once more for the worker.
+- Acceptance Criteria:
+  - `labviewBenchmarkActor.captureTdms` (boolean, default true) turns TDMS on for Capture Desktop and Capture
+    LabVIEW Launch on Windows and X11; GNOME Wayland recordings have no ring and no TDMS. When it is on, the
+    RAM admission of LBA-REQ-109 also keeps 256 MiB (`TDMS_RAM_RESERVE_BYTES`) for the worker's decoded frame
+    and its queued PNG copies, and the refusal names that reserve and the setting that turns it off.
+  - After the ring has written a frame's PNG, `CaptureTdmsSink` keeps it when it is the first frame of a new
+    second of `epochMs` (wei05 FrameSelector) and copies its bytes for the worker (`src/tdmsWorker.ts`). At
+    most `TDMS_MAX_IN_FLIGHT` (2) frames wait for the worker; a frame chosen while it is busy is counted as
+    skipped and the next frame of the same second is tried. The ring releases its bytes as before, so TDMS
+    never defers a PNG frame.
+  - The worker decodes 8-bit gray, gray with alpha, RGB and RGBA PNGs with standard compression and filters
+    and no interlace into XRGB words, and `TdmsSeriesWriter` appends each as one segment holding channel
+    `/'Images'/'Frame_<CaptureMs>'` (u32 values, property `NI_ChannelName`) to `tdms/images-00001.tdms` and
+    its `.tdms_index`, byte for byte as wei05 `build` writes them, and rolls over to the next split before one
+    would pass 4,294,967,295 bytes. `tdms/index.json` lists each frame's capture time, split, byte offset,
+    length, width, height, PNG and pixel SHA-256 and each split's size and SHA-256, as wei05 `pull` reads it.
+  - Before each frame, the writer refuses one that would leave less free space than
+    `labviewBenchmarkActor.captureMinFreeGiB`; a write that fails or makes no progress truncates both files
+    back to the last whole segment; a split with no frames is removed.
+  - The first frame TDMS cannot take, a full drive or a worker that dies stops TDMS once, with a warning that
+    the PNG capture goes on; the capture itself is unaffected. A recorder that cannot start still finishes
+    the worker.
+  - Stop finishes TDMS after the ring (also when the ring fails) and writes `tdms.json` (schema
+    `labview-benchmark-actor/capture-tdms@1`: frames offered, selected, written, skipped while busy and not
+    written, splits, bytes, first and last capture time, slowest decode and write, and why and with which code
+    TDMS stopped, or null). The Output channel gives the counts and, when a frame was written, the path of
+    `images-00001.tdms` to open in Measurement Data Viewer.
+- Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). Thirteen mutants
+  each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+  free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
+  limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
+  tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start.
 
 ## Traceability (requirement → architecture view / test)
 

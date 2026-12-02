@@ -43,6 +43,19 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   canonical tool for a person to review TDMS files made from captures. They pin the `.vsix` SHA-256, say to
   turn off its **Auto Update**, and state that the mprr transport files named `.tdms` (`VHTRSEG1` segments,
   `DPKT2000` dual packets) are not TDMS and do not open in it (#147).
+- Captures can go to a drive you choose: `labviewBenchmarkActor.captureStorageRoot` (for example `D:\lba-captures`)
+  receives `captures/run-<uuid>/`, and a capture refuses to start, before anything launches, when that folder
+  is missing, not writable or below `labviewBenchmarkActor.captureMinFreeGiB` (default 50) (LBA-REQ-108, #3).
+- Capture Desktop and Capture LabVIEW Launch stream frames through RAM first: ffmpeg pipes PNG frames into a
+  `labviewBenchmarkActor.captureRingMiB` ring (default 256 MiB; the capture needs twice that free), each frame
+  keeps its arrival time as its file's modified time, and `frames.jsonl` and `ring.json` record every frame,
+  the ring's peak use and the drive's write rate. A drive that pauses costs ring space, not frames
+  (LBA-REQ-109, #3).
+- The same captures write the first frame of each second as TDMS (`tdms/images-00001.tdms`, its
+  `.tdms_index` and `index.json`, byte for byte in the wei05 layout) on a background thread, for review in
+  Measurement Data Viewer; the Output channel prints the file to open. TDMS needs 256 MiB more free RAM, skips
+  frames rather than slowing the capture, and stops with a warning, keeping the PNG capture, before the drive
+  goes below `captureMinFreeGiB`. `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 
 ### Fixed
 

@@ -52,6 +52,8 @@ const sentCommands = [];
 const inputQueue = [];
 const errorResponseQueue = [];
 const openedExternal = [];
+// LBA-REQ-110: what the extension tells the reviewer in its Output channel.
+const outputLines = [];
 // The host's free disk space must not decide unrelated capture tests; the LBA-REQ-108 tests set their own minimum.
 // Captures use the smallest RAM ring (16 MiB) so each test capture does not commit the 256 MiB default.
 const configStore = { captureMinFreeGiB: 0, captureRingMiB: 16 };
@@ -59,7 +61,7 @@ const taskProviders = [];
 let agentsContentProvider = null;
 const mockVscode = {
   window: {
-    createOutputChannel: () => ({ append() {}, appendLine() {}, show() {}, dispose() {} }),
+    createOutputChannel: () => ({ append() {}, appendLine(line) { outputLines.push(String(line)); }, show() {}, dispose() {} }),
     showInputBox: async (options) => {
       const value = inputQueue.shift();
       if (options && typeof options.validateInput === 'function' && value !== undefined) {
@@ -232,6 +234,7 @@ const childProcessMock = {
   spawn: (_file, _args, opts) => {
     const streamOutput = _file === 'gjs' ? `READY:${_args.at(-1)}.mp4\n` : '[mprr] run\n';
     const piped = Array.isArray(_args) && _args.includes('image2pipe');
+    if (piped && spawnMode.throwPiped) throw Object.assign(new Error('spawn EPERM'), { code: 'EPERM' });
     const mkStream = (chunks) => ({ on(event, cb) { if (event === 'data') { for (const chunk of chunks) cb(chunk); } return this; } });
     const handlers = {};
     const emitClose = (signal = null) => { if (handlers.close) handlers.close(signal ? null : piped ? pipeExit.code : spawnMode.code, signal); };
@@ -1565,15 +1568,19 @@ try {
       configStore.ffmpegPath = process.execPath;
       configStore.desktopCaptureIntervalSeconds = 60;
       configStore.captureStorageRoot = root;
-      for (const [setting, freeBytes, pattern] of [
+      for (const [setting, freeBytes, pattern, tdms] of [
         [8, 64 * 1024 * MiB, /^Capture Desktop failed: labviewBenchmarkActor\.captureRingMiB must be a whole number/],
-        [256, 300 * MiB, /^Capture Desktop failed: The capture ring needs 256 MiB of RAM plus the same again as headroom, but only 300 MiB is free/],
+        [256, 300 * MiB, /^Capture Desktop failed: The capture ring needs 256 MiB of RAM plus the same again as headroom and 256 MiB for TDMS, but only 300 MiB is free\. Lower labviewBenchmarkActor\.captureRingMiB, turn off labviewBenchmarkActor\.captureTdms or close other programs\.$/],
+        [128, 300 * MiB, /^Capture Desktop failed: The capture ring needs 128 MiB of RAM plus the same again as headroom and 256 MiB for TDMS, but only 300 MiB is free/],
+        [256, 300 * MiB, /^Capture Desktop failed: The capture ring needs 256 MiB of RAM plus the same again as headroom, but only 300 MiB is free\. Lower labviewBenchmarkActor\.captureRingMiB or close other programs\.$/, false],
       ]) {
         configStore.captureRingMiB = setting;
+        if (tdms !== undefined) configStore.captureTdms = tdms;
         os.freemem = () => freeBytes;
         const errorsBefore = errorMessages.length;
         const spawnsBefore = spawnCalls.length;
         await desktopCommand.handler();
+        delete configStore.captureTdms;
         assert(errorMessages.slice(errorsBefore).some((message) => pattern.test(message)), `captureRingMiB ${setting} with ${freeBytes / MiB} MiB free is refused (got ${JSON.stringify(errorMessages.slice(errorsBefore))})`);
         assert(spawnCalls.length === spawnsBefore && !existsSync(join(root, 'captures')), 'a refused ring starts nothing and creates no run folder');
       }
@@ -1650,6 +1657,68 @@ try {
       assert(readFileSync(join(cutDir, 'frame-00001.png')).equals(piped[0]) && !existsSync(join(cutDir, 'frame-00002.png'))
         && cutRing.framesWritten === 1 && cutRing.truncatedTailBytes === 20 && !existsSync(join(cutDir, 'capture.json')),
         'the frame before the cut reaches the drive, and no capture is assembled from them');
+
+      // LBA-REQ-110: TDMS is on by default; the first frame of each second becomes a TDMS image for Measurement Data Viewer.
+      const tdmsJson = JSON.parse(readFileSync(join(runDir, 'tdms.json'), 'utf8'));
+      const tdmsIndex = JSON.parse(readFileSync(join(runDir, 'tdms', 'index.json'), 'utf8'));
+      const seconds = new Set(packets.map((packet) => Math.floor(packet.epochMs / 1000))).size;
+      assert(tdmsJson.schema === 'labview-benchmark-actor/capture-tdms@1' && tdmsJson.framesOffered === 2 && tdmsJson.framesWritten === seconds
+        && tdmsJson.stopped === null && tdmsIndex.Frames.length === seconds,
+      `one frame per second of the capture is written as TDMS (got ${JSON.stringify(tdmsJson)})`);
+      assert(tdmsIndex.Frames[0].CaptureMs === Math.floor(packets[0].epochMs) && tdmsIndex.Frames[0].Width === 16 && tdmsIndex.Frames[0].Height === 16
+        && statSync(join(runDir, 'tdms', 'images-00001.tdms')).size === tdmsIndex.Splits[0].ByteSize, 'the TDMS image is the first frame, at its arrival time');
+      assert(outputLines.includes(`TDMS: review ${join(runDir, 'tdms', 'images-00001.tdms')} in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`),
+        'the Output channel names the split to open in Measurement Data Viewer');
+
+      const runs = () => new Set(readdirSync(join(root, 'captures')));
+      const capture = async (chunks, { stop = true } = {}) => {
+        const before = runs();
+        pipeChunks = chunks;
+        await desktopCommand.handler();
+        pipeChunks = [];
+        const dir = join(root, 'captures', [...runs()].find((name) => !before.has(name)));
+        if (stop) {
+          writeFileSync(join(dir, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+          await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+        }
+        return dir;
+      };
+
+      configStore.captureTdms = false;
+      const off = await capture(reads(Buffer.concat(piped), 9));
+      delete configStore.captureTdms;
+      assert(existsSync(join(off, 'frame-00002.png')) && !existsSync(join(off, 'tdms')) && !existsSync(join(off, 'tdms.json')),
+        'with labviewBenchmarkActor.captureTdms off, the capture writes PNG frames only');
+
+      // A frame TDMS cannot take (a palette PNG) stops TDMS with a warning; the PNG capture goes on.
+      const paletteHeader = Buffer.alloc(13);
+      paletteHeader.writeUInt32BE(16, 0);
+      paletteHeader.writeUInt32BE(16, 4);
+      paletteHeader[8] = 8;
+      paletteHeader[9] = 3;
+      const palette = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        pngChunk('IHDR', paletteHeader),
+        pngChunk('PLTE', Buffer.alloc(256 * 3, 0x80)),
+        pngChunk('IDAT', deflateSync(Buffer.alloc(16 * 17))),
+        pngChunk('IEND', Buffer.alloc(0)),
+      ]);
+      const warningsBefore = warnMessages.length;
+      const stopped = await capture([palette, png(9, 16)]);
+      const stoppedJson = JSON.parse(readFileSync(join(stopped, 'tdms.json'), 'utf8'));
+      assert(warnMessages.slice(warningsBefore).some((message) => /^TDMS stopped: PNG is 16x16, 8-bit colour type 3, interlace 0; .+\. The PNG capture goes on\.$/.test(message)),
+        `a frame TDMS cannot decode warns once (got ${JSON.stringify(warnMessages.slice(warningsBefore))})`);
+      assert(stoppedJson.stoppedCode === 'TDMS_WRITE' && stoppedJson.framesWritten === 0 && existsSync(join(stopped, 'frame-00002.png'))
+        && JSON.parse(readFileSync(join(stopped, 'capture.json'), 'utf8')).frameCount === 2,
+      `the PNG capture keeps both frames after TDMS stops (got ${JSON.stringify(stoppedJson)})`);
+
+      // ffmpeg that cannot be started still closes the TDMS worker and leaves its summary.
+      spawnMode.throwPiped = true;
+      const errorsBeforeSpawn = errorMessages.length;
+      const unstarted = await capture([], { stop: false });
+      spawnMode.throwPiped = false;
+      assert(errorMessages.slice(errorsBeforeSpawn).some((message) => /spawn EPERM/.test(message)), 'a recorder that cannot start is reported');
+      assert(JSON.parse(readFileSync(join(unstarted, 'tdms.json'), 'utf8')).framesOffered === 0, 'the TDMS worker is finished when the recorder cannot start');
     } finally {
       os.freemem = realFreemem;
       pipeChunks = [];

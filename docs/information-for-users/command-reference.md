@@ -84,6 +84,31 @@ stopping also fails after saving its frames, and shows its exit code and the las
 output ends partway through a frame, stopping fails after saving the frames before it and names the frame
 that was cut off.
 
+### TDMS for Measurement Data Viewer
+
+With `labviewBenchmarkActor.captureTdms` on (the default), the first frame of each second also goes from the
+RAM ring into a TDMS series in the run folder, written by a background thread while the capture runs:
+
+- `tdms/images-00001.tdms` and `tdms/images-00001.tdms_index`: one channel per frame,
+  `/'Images'/'Frame_<capture ms>'`, holding its pixels as 32-bit XRGB values. A split rolls over to
+  `images-00002.tdms` before it would pass 4 GiB.
+- `tdms/index.json`: each frame's capture time, split, byte offset, width, height and SHA-256, in the layout
+  wei05 reads.
+- `tdms.json`: frames offered, selected, written and skipped, the bytes written, the slowest decode and write,
+  and why TDMS stopped, if it did.
+
+To review a capture, install Measurement Data Viewer release 0.6.0 (`wovalab.tdms-viewer`) as the
+[User Guide §3.3](./user-guide.md#33-review-tdms-files-in-measurement-data-viewer) says, with **Auto Update**
+off, and open the `images-00001.tdms` path that the Output channel prints after Stop Capture. Its tree lists
+one channel per second of the capture.
+
+TDMS frames are not compressed: a 5760x2160 frame takes about 50 MB, so an hour of capture can take about
+180 GB on top of the PNG frames. TDMS needs 256 MiB of free RAM on top of the ring, and the capture refuses
+to start without it. If the background thread falls behind, it skips frames, and `framesSkippedBusy` in
+`tdms.json` counts them; the PNG capture never waits for it. If the drive would go below
+`labviewBenchmarkActor.captureMinFreeGiB`, or a frame cannot be converted, TDMS stops with a warning and the
+PNG capture goes on. Turn `captureTdms` off to record PNG frames only.
+
 ## Handoff Beacon (agent&#8596;human)
 
 > When the agent asks you to perform a manual step in the reviewer VM (run a VI,

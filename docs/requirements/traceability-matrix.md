@@ -116,5 +116,6 @@
 | LBA-REQ-107 | Frames keep their numeric order past frame 99,999 | Proven | §3.3 Actor / run-result | — | T-107 | 3 |
 | LBA-REQ-108 | Captures go to a configured drive that is checked first | Proven | §3.3 Actor / run-result | — | T-108 | 6 |
 | LBA-REQ-109 | Captures stream through a RAM ring before the drive | Proven | §3.3 Actor / run-result | — | T-109 | 5 |
+| LBA-REQ-110 | Captures write one frame per second as TDMS for Measurement Data Viewer | Proven | §3.3 Actor / run-result | — | T-110 | 8 |
 
-_Generated for 109 requirements._
+_Generated for 110 requirements._
