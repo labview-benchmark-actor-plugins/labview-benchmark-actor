@@ -8,6 +8,7 @@
  * is not written (mprr policy: short-packet continuity before long-packet completeness).
  */
 import { promises as fsp, writeFileSync } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
@@ -47,9 +48,19 @@ export interface PngPiece {
   end: boolean;
 }
 
+/** The stream is not PNG from some byte on. `pieces` holds the frames the same read completed before that byte. */
+export class PngStreamError extends Error {
+  constructor(message: string, readonly pieces: PngPiece[]) {
+    super(message);
+    this.name = 'PngStreamError';
+  }
+}
+
 /**
  * Splits a byte stream of concatenated PNG files into frames by walking the chunk lengths, so the letters "IEND"
- * inside compressed image data never end a frame. Pieces are views of the input chunk, not copies.
+ * inside compressed image data never end a frame. Pieces are views of the input chunk, not copies. A malformed
+ * byte throws a PngStreamError that still returns the frames completed before it, so what is kept does not depend
+ * on where the reads were cut.
  */
 export class PngStreamSplitter {
   private phase: 'signature' | 'header' | 'body' = 'signature';
@@ -68,7 +79,7 @@ export class PngStreamSplitter {
         const take = Math.min(8 - this.filled, chunk.length - i);
         for (let k = 0; k < take; k += 1) {
           if (chunk[i + k] !== PNG_SIGNATURE[this.filled + k]) {
-            throw new Error(`ffmpeg output is not a PNG stream (bad signature at byte ${this.offset + i + k})`);
+            throw new PngStreamError(`ffmpeg output is not a PNG stream (bad signature at byte ${this.offset + i + k})`, pieces);
           }
         }
         this.filled += take;
@@ -85,7 +96,7 @@ export class PngStreamSplitter {
         if (this.filled === 8) {
           const length = this.header.readUInt32BE(0);
           if (length > PNG_MAX_CHUNK_LENGTH) {
-            throw new Error(`ffmpeg output is not a PNG stream (chunk length ${length} at byte ${this.offset + i - 8})`);
+            throw new PngStreamError(`ffmpeg output is not a PNG stream (chunk length ${length} at byte ${this.offset + i - 8})`, pieces);
           }
           this.remaining = length + 4;
           this.lastChunk = this.header.toString('latin1', 4, 8) === 'IEND';
@@ -163,9 +174,11 @@ export interface CaptureRingStats {
   framesDeferred: number;
   framesPending: number;
   bytesWritten: number;
+  /** Short packets held in RAM until frames.jsonl receives them, bounded by the metadata budget. */
+  packetsWaiting: number;
 }
 
-export interface CaptureRingSummary extends Omit<CaptureRingStats, 'usedBytes' | 'framesPending'> {
+export interface CaptureRingSummary extends Omit<CaptureRingStats, 'usedBytes' | 'framesPending' | 'packetsWaiting'> {
   schema: typeof CAPTURE_RING_SCHEMA;
   framesLost: number;
   truncatedTailBytes: number;
@@ -176,11 +189,66 @@ export interface CaptureRingSummary extends Omit<CaptureRingStats, 'usedBytes' |
   lastFrameEpochMs: number | null;
 }
 
+/** The fewest short packets that may wait in RAM for frames.jsonl: about 23 minutes at 12 fps of a stalled drive. */
+export const MIN_CAPTURE_METADATA_BUDGET = 16384;
+
+/**
+ * The default metadata budget: one short packet per 4 KiB of ring, and at least MIN_CAPTURE_METADATA_BUDGET. A
+ * waiting packet takes about 350 bytes, so the budget stays inside the headroom admitted with the ring, and a ring
+ * full of frames never reaches it on its own.
+ */
+export function captureMetadataBudget(ringBytes: number): number {
+  return Math.max(MIN_CAPTURE_METADATA_BUDGET, Math.floor(ringBytes / 4096));
+}
+
 export interface CaptureRingOptions {
   clock?: CaptureClock;
   writer?: FrameFileWriter;
-  /** Called once, when the first frame cannot be written or the stream is not PNG. */
+  /**
+   * Called once, for the first problem: a frame or frames.jsonl cannot be written, the stream is not PNG, or the
+   * metadata budget is used up.
+   */
   onError?: (error: Error) => void;
+  /**
+   * How many short packets may wait in RAM for frames.jsonl (default captureMetadataBudget of the ring). A packet
+   * waits while an earlier frame is still being written; at the budget the ring stops taking frames, so a drive
+   * that stalls cannot grow RAM use for the rest of the capture.
+   */
+  metadataBudget?: number;
+}
+
+/** A stop ask (ffmpeg `q`, or SIGINT) gets this long before the recorder is killed. */
+export const RECORDER_STOP_GRACE_MS = 4000;
+
+export interface StoppableRecorder {
+  kill(signal?: NodeJS.Signals): boolean;
+}
+
+/**
+ * Waits until a recorder that was asked to quit has closed, so every byte it wrote to its stdout has reached the
+ * ring before the ring is finished. A recorder still open after `graceMs` is killed, then killed with SIGKILL; if it
+ * is still open after that, this throws, because the last frames it wrote may not have arrived. `closed` must come
+ * from the recorder's 'close' event, listened to from the moment it was spawned.
+ */
+export async function stopRecorder(recorder: StoppableRecorder, closed: Promise<unknown>, graceMs = RECORDER_STOP_GRACE_MS): Promise<'quit' | 'killed'> {
+  const closesWithin = (ms: number): Promise<boolean> => new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    const done = (): void => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    closed.then(done, done);
+  });
+  if (await closesWithin(graceMs)) return 'quit';
+  for (const signal of [undefined, 'SIGKILL'] as const) {
+    try {
+      recorder.kill(signal);
+    } catch {
+      /* it may be exiting already */
+    }
+    if (await closesWithin(graceMs)) return 'killed';
+  }
+  throw new Error(`the screen recorder did not close within ${(3 * graceMs) / 1000} s of Stop, even when killed, so the last frames it wrote may be missing`);
 }
 
 interface PendingFrame {
@@ -195,6 +263,11 @@ const frameFileName = (index: number): string => `frame-${String(index).padStart
  * Single-producer single-consumer frame ring over one preallocated buffer. Offsets are absolute byte counts:
  * `head` is where the next byte goes, `tail` is the first byte the drain has not released. A frame's bytes are
  * released only after its file is written, so the drain reads them in place (a view; one copy if they wrap).
+ *
+ * Short packets go to frames.jsonl in frame order as soon as each frame's fate is known (written or deferred), so
+ * RAM holds only the packets behind a frame that is still being written. A drive failure stops the drain; a stream
+ * that is not PNG, or a used-up metadata budget, stops only the intake, and the frames already in RAM still reach
+ * the drive.
  */
 export class CaptureRing {
   readonly capacity: number;
@@ -203,6 +276,7 @@ export class CaptureRing {
   private readonly clock: CaptureClock;
   private readonly writer: FrameFileWriter;
   private readonly onError?: (error: Error) => void;
+  private readonly metadataBudget: number;
   private head = 0;
   private tail = 0;
   private frameStart = 0;
@@ -210,10 +284,19 @@ export class CaptureRing {
   private dropping = false;
   private nextIndex = 1;
   private readonly pending: PendingFrame[] = [];
-  private readonly packets: CaptureShortPacket[] = [];
+  // Packets in frame order that frames.jsonl has not received; entries before waitingHead are already gone.
+  private waiting: (CaptureShortPacket | undefined)[] = [];
+  private waitingHead = 0;
+  private logLines: string[] = [];
+  private logHandle: FileHandle | undefined;
+  private logging = false;
+  private logIdle: Promise<void> = Promise.resolve();
+  private logBroken = false;
   private running = false;
   private idle: Promise<void> = Promise.resolve();
   private failure: Error | undefined;
+  private intakeFailure: Error | undefined;
+  private reported = false;
   private closed = false;
   private peakUsedBytes = 0;
   private framesWritten = 0;
@@ -221,6 +304,8 @@ export class CaptureRing {
   private bytesWritten = 0;
   private drainBusyMs = 0;
   private maxFrameWriteMs = 0;
+  private firstWrittenEpochMs: number | null = null;
+  private lastWrittenEpochMs: number | null = null;
 
   constructor(readonly dir: string, capacityBytes: number, options: CaptureRingOptions = {}) {
     if (!Number.isInteger(capacityBytes) || capacityBytes < 1) throw new Error('capture ring capacity must be a positive whole number of bytes');
@@ -230,23 +315,27 @@ export class CaptureRing {
     this.clock = options.clock ?? monotonicCaptureClock();
     this.writer = options.writer ?? nodeFrameFileWriter;
     this.onError = options.onError;
+    this.metadataBudget = options.metadataBudget ?? captureMetadataBudget(capacityBytes);
   }
 
   /** Feed bytes from ffmpeg's stdout. */
   write(chunk: Buffer): void {
     if (this.closed) return;
     let pieces: PngPiece[];
+    let malformed: unknown;
     try {
       pieces = this.splitter.push(chunk);
     } catch (error) {
-      this.closed = true;
-      this.fail(error);
-      return;
+      // Frames this read completed before the bad byte are kept, as they would be from separate reads.
+      pieces = error instanceof PngStreamError ? error.pieces : [];
+      malformed = error;
     }
     for (const piece of pieces) {
+      if (this.closed) break;
       this.append(piece.bytes);
       if (piece.end) this.publish();
     }
+    if (malformed !== undefined) this.stopIntake(malformed);
   }
 
   stats(): CaptureRingStats {
@@ -259,13 +348,14 @@ export class CaptureRing {
       framesDeferred: this.framesDeferred,
       framesPending: this.pending.length,
       bytesWritten: this.bytesWritten,
+      packetsWaiting: this.packetsWaiting(),
     };
   }
 
   /**
-   * Call after ffmpeg has exited: waits until every frame in the ring is on the drive, then writes frames.jsonl
-   * (one short packet per frame) and ring.json (this summary). Throws if a frame could not be written or the
-   * stream was not PNG.
+   * Call after ffmpeg has closed: waits until every frame in the ring is on the drive, finishes frames.jsonl (one
+   * short packet per frame) and writes ring.json (this summary). Throws if a frame or frames.jsonl could not be
+   * written, the stream was not PNG, or the metadata budget was used up.
    */
   async finish(): Promise<CaptureRingSummary> {
     this.closed = true;
@@ -279,7 +369,8 @@ export class CaptureRing {
       frame.packet.file = null;
       framesLost += 1;
     }
-    const written = this.packets.filter((packet) => packet.written);
+    this.settle();
+    await this.closeLog();
     const summary: CaptureRingSummary = {
       schema: CAPTURE_RING_SCHEMA,
       ringBytes: this.capacity,
@@ -293,22 +384,23 @@ export class CaptureRing {
       drainBusyMs: Math.round(this.drainBusyMs * 1000) / 1000,
       drainMBps: this.drainBusyMs > 0 ? Math.round((this.bytesWritten / 1e6 / (this.drainBusyMs / 1000)) * 100) / 100 : null,
       maxFrameWriteMs: Math.round(this.maxFrameWriteMs * 1000) / 1000,
-      firstFrameEpochMs: written.length ? written[0].epochMs : null,
-      lastFrameEpochMs: written.length ? written[written.length - 1].epochMs : null,
+      firstFrameEpochMs: this.firstWrittenEpochMs,
+      lastFrameEpochMs: this.lastWrittenEpochMs,
     };
-    const lines = this.packets.map((packet) => JSON.stringify(packet)).join('\n');
     try {
-      writeFileSync(path.join(this.dir, CAPTURE_FRAMES_FILE), lines ? `${lines}\n` : '');
       writeFileSync(path.join(this.dir, CAPTURE_RING_FILE), `${JSON.stringify(summary, null, 2)}\n`);
     } catch (error) {
       if (!this.failure) throw error;
     }
+    const problems: string[] = [];
     if (this.failure) {
-      throw new Error(
+      problems.push(
         `Writing frames to ${this.dir} failed after ${this.framesWritten} frame(s): ${this.failure.message}`
         + (framesLost ? `; ${framesLost} frame(s) held in RAM were not written` : ''),
       );
     }
+    if (this.intakeFailure) problems.push(`The capture stopped taking frames after ${this.nextIndex - 1} frame(s): ${this.intakeFailure.message}`);
+    if (problems.length > 0) throw new Error(problems.join('; '));
     return summary;
   }
 
@@ -347,11 +439,70 @@ export class CaptureRing {
     } else {
       this.pending.push({ packet, start: this.frameStart, end: this.head });
     }
-    this.packets.push(packet);
+    this.waiting.push(packet);
     this.frameStart = this.head;
     this.frameBytes = 0;
     this.dropping = false;
+    this.settle();
     this.kick();
+    const waiting = this.packetsWaiting();
+    if (waiting >= this.metadataBudget) {
+      this.stopIntake(new Error(`${waiting} short packets are waiting in RAM for ${CAPTURE_FRAMES_FILE} (budget ${this.metadataBudget}) because the drive has stopped keeping up`));
+    }
+  }
+
+  private packetsWaiting(): number {
+    return this.waiting.length - this.waitingHead + this.logLines.length;
+  }
+
+  /** Hands every packet whose fate is known, in frame order, to the frames.jsonl writer and forgets it. */
+  private settle(): void {
+    while (this.waitingHead < this.waiting.length) {
+      const packet = this.waiting[this.waitingHead] as CaptureShortPacket;
+      if (!packet.written && packet.deferred === undefined) break;
+      if (!this.logBroken) this.logLines.push(`${JSON.stringify(packet)}\n`);
+      this.waiting[this.waitingHead] = undefined;
+      this.waitingHead += 1;
+    }
+    if (this.waitingHead === this.waiting.length) {
+      this.waiting = [];
+      this.waitingHead = 0;
+    } else if (this.waitingHead > 1024 && this.waitingHead * 2 > this.waiting.length) {
+      this.waiting = this.waiting.slice(this.waitingHead);
+      this.waitingHead = 0;
+    }
+    if (!this.logging && this.logLines.length > 0) {
+      this.logging = true;
+      this.logIdle = this.writeLog();
+    }
+  }
+
+  private async writeLog(): Promise<void> {
+    try {
+      while (this.logLines.length > 0) {
+        const text = this.logLines.join('');
+        this.logLines = [];
+        this.logHandle ??= await fsp.open(path.join(this.dir, CAPTURE_FRAMES_FILE), 'w');
+        await this.logHandle.appendFile(text);
+      }
+    } catch (error) {
+      this.logBroken = true;
+      this.logLines = [];
+      this.fail(error);
+    } finally {
+      this.logging = false;
+    }
+  }
+
+  private async closeLog(): Promise<void> {
+    while (this.logging) await this.logIdle;
+    try {
+      // A capture with no frames still gets an empty frames.jsonl.
+      if (!this.logBroken) this.logHandle ??= await fsp.open(path.join(this.dir, CAPTURE_FRAMES_FILE), 'w');
+      await this.logHandle?.close();
+    } catch (error) {
+      this.fail(error);
+    }
   }
 
   private kick(): void {
@@ -377,8 +528,11 @@ export class CaptureRing {
         frame.packet.written = true;
         this.framesWritten += 1;
         this.bytesWritten += frame.end - frame.start;
+        this.firstWrittenEpochMs ??= frame.packet.epochMs;
+        this.lastWrittenEpochMs = frame.packet.epochMs;
         this.tail = frame.end;
         this.pending.shift();
+        this.settle();
       }
     } finally {
       this.running = false;
@@ -396,9 +550,22 @@ export class CaptureRing {
     return copy;
   }
 
+  private stopIntake(error: unknown): void {
+    this.closed = true;
+    if (this.intakeFailure) return;
+    this.intakeFailure = error instanceof Error ? error : new Error(String(error));
+    this.report(this.intakeFailure);
+  }
+
   private fail(error: unknown): void {
     if (this.failure) return;
     this.failure = error instanceof Error ? error : new Error(String(error));
-    this.onError?.(this.failure);
+    this.report(this.failure);
+  }
+
+  private report(error: Error): void {
+    if (this.reported) return;
+    this.reported = true;
+    this.onError?.(error);
   }
 }

@@ -232,9 +232,13 @@ const childProcessMock = {
     const mkStream = (chunks) => ({ on(event, cb) { if (event === 'data') { for (const chunk of chunks) cb(chunk); } return this; } });
     const handlers = {};
     const emitClose = () => { if (handlers.close) handlers.close(spawnMode.code); };
+    // LBA-REQ-109: a piped recorder writes its frames only when asked to quit, just before it closes, so a Stop
+    // that finished the ring without waiting for the close would lose them.
+    let flushPiped = () => {};
+    const pipedStream = (chunks) => ({ on(event, cb) { if (event === 'data') flushPiped = () => { for (const chunk of chunks) cb(chunk); }; return this; } });
     const proc = {
-      stdout: mkStream(piped ? pipeChunks : [Buffer.from(streamOutput)]), stderr: mkStream(piped ? [] : [Buffer.from(streamOutput)]),
-      stdin: { write() { setImmediate(emitClose); } }, killed: false,
+      stdout: piped ? pipedStream(pipeChunks) : mkStream([Buffer.from(streamOutput)]), stderr: mkStream(piped ? [] : [Buffer.from(streamOutput)]),
+      stdin: { write() { setImmediate(() => { flushPiped(); emitClose(); }); } }, killed: false,
       on(event, cb) { handlers[event] = cb; return this; },
       once(event, cb) { handlers[event] = cb; return this; },
       off(event, cb) { if (handlers[event] === cb) delete handlers[event]; return this; },
@@ -1263,6 +1267,11 @@ try {
     let notPng = '';
     try { new ringMod.PngStreamSplitter().push(Buffer.from('[mprr] run\n')); } catch (error) { notPng = error.message; }
     assert(/not a PNG stream \(bad signature at byte 0\)/.test(notPng), `a non-PNG stream is refused (got ${notPng})`);
+    let suffixError;
+    try { new ringMod.PngStreamSplitter().push(Buffer.concat([frames[0], Buffer.from('[mprr] run\n')])); } catch (error) { suffixError = error; }
+    assert(suffixError instanceof ringMod.PngStreamError && suffixError.pieces.length === 1 && suffixError.pieces[0].end && suffixError.pieces[0].bytes.equals(frames[0])
+      && new RegExp(`bad signature at byte ${frames[0].length}\\)`).test(suffixError.message),
+      `a bad byte after a whole frame in the same read still returns that frame (got ${suffixError?.message})`);
 
     const clock = () => {
       let ticks = 0n;
@@ -1348,6 +1357,77 @@ try {
       let garbled = '';
       try { await confused.finish(); } catch (error) { garbled = error.message; }
       assert(garbage.length === 1 && /not a PNG stream/.test(garbled), 'a non-PNG stream stops the ring and fails the stop');
+
+      // A malformed suffix stops the intake only: the frames before it are kept whatever the read boundaries,
+      // and frames already in RAM still reach the drive.
+      for (const [label, split] of [['one read', false], ['separate reads', true]]) {
+        const slow = drive();
+        const suffixErrors = [];
+        const tail = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: slow.writer, onError: (error) => suffixErrors.push(error) });
+        slow.hold();
+        const bytes = [sized[0], sized[1], Buffer.from('[mprr] run\n')];
+        if (split) for (const read of bytes) tail.write(read);
+        else tail.write(Buffer.concat(bytes));
+        tail.write(sized[2]);
+        await slow.release();
+        let stopped = '';
+        try { await tail.finish(); } catch (error) { stopped = error.message; }
+        const kept = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+        assert(/^The capture stopped taking frames after 2 frame\(s\): ffmpeg output is not a PNG stream \(bad signature/.test(stopped) && suffixErrors.length === 1,
+          `${label}: a malformed suffix fails the stop after the frames before it (got ${stopped})`);
+        assert(kept.length === 2 && kept.every((p) => p.written) && slow.files.get('frame-00001.png')?.data.equals(sized[0]) && slow.files.get('frame-00002.png')?.data.equals(sized[1]),
+          `${label}: the frames before the malformed bytes are written and recorded (got ${JSON.stringify(kept)})`);
+      }
+
+      // frames.jsonl grows while the capture runs, so RAM holds only the packets behind a frame still being written.
+      const live = drive();
+      rmSync(join(ringDir, 'frames.jsonl'), { force: true });
+      const streaming = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: live.writer });
+      for (const frame of sized.slice(0, 2)) streaming.write(frame);
+      let onDisk = [];
+      for (let tries = 0; tries < 400 && onDisk.length < 2; tries += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        onDisk = existsSync(join(ringDir, 'frames.jsonl')) ? readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').filter(Boolean) : [];
+      }
+      assert(onDisk.length === 2 && streaming.stats().packetsWaiting === 0, `written frames reach frames.jsonl before stop (got ${onDisk.length} line(s), ${streaming.stats().packetsWaiting} waiting)`);
+      await streaming.finish();
+
+      // A drive that stops keeping up cannot grow RAM: at the metadata budget the ring stops taking frames.
+      const stalled = drive();
+      const budgetErrors = [];
+      const bounded = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: stalled.writer, metadataBudget: 3, onError: (error) => budgetErrors.push(error) });
+      stalled.hold();
+      for (const frame of sized.slice(0, 5)) bounded.write(frame);
+      const full = bounded.stats();
+      assert(full.framesReceived === 3 && full.packetsWaiting === 3 && budgetErrors.length === 1 && /3 short packets are waiting in RAM for frames\.jsonl \(budget 3\)/.test(budgetErrors[0].message),
+        `the third waiting packet stops the intake (got ${JSON.stringify(full)}, ${budgetErrors[0]?.message})`);
+      await stalled.release();
+      let exhausted = '';
+      try { await bounded.finish(); } catch (error) { exhausted = error.message; }
+      const budgeted = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert(/^The capture stopped taking frames after 3 frame\(s\): 3 short packets are waiting/.test(exhausted) && budgeted.map((p) => p.frameIndex).join() === '1,2,3',
+        `a used-up budget fails the stop and keeps the packets it held (got ${exhausted})`);
+      assert(ringMod.captureMetadataBudget(16 * MiB) === 16384 && ringMod.captureMetadataBudget(8192 * MiB) === 2 * MiB,
+        'the default budget is one packet per 4 KiB of ring, and at least 16384');
+
+      // Stop finishes the ring only after the recorder has closed: ask, then kill, then SIGKILL, then fail.
+      const recorderThat = (closesOn) => {
+        let close;
+        const closed = new Promise((resolve) => { close = resolve; });
+        const kills = [];
+        if (closesOn === 'ask') close();
+        return { closed, kills, kill(signal) { kills.push(signal ?? 'TERM'); if ((closesOn === 'kill' && kills.length === 1) || (closesOn === 'SIGKILL' && signal === 'SIGKILL')) close(); return true; } };
+      };
+      for (const [closesOn, expected, kills] of [['ask', 'quit', ''], ['kill', 'killed', 'TERM'], ['SIGKILL', 'killed', 'TERM,SIGKILL']]) {
+        const recorder = recorderThat(closesOn);
+        const outcome = await ringMod.stopRecorder(recorder, recorder.closed, 5);
+        assert(outcome === expected && recorder.kills.join() === kills, `a recorder that closes on ${closesOn} is ${expected} (got ${outcome}, kills ${recorder.kills.join()})`);
+      }
+      const stuck = recorderThat('never');
+      let neverClosed = '';
+      try { await ringMod.stopRecorder(stuck, stuck.closed, 5); } catch (error) { neverClosed = error.message; }
+      assert(/did not close within 0\.015 s of Stop, even when killed/.test(neverClosed) && stuck.kills.join() === 'TERM,SIGKILL',
+        `a recorder that never closes fails the stop (got ${neverClosed})`);
 
       const frameFile = join(ringDir, 'frame-00001.png');
       await ringMod.nodeFrameFileWriter.write(frameFile, sized[0], 1_700_000_123_456.5);

@@ -137,7 +137,7 @@ progressively.
 | LBA-REQ-106 | The system shall run one local-model loop without an editor: record a desktop or test-source capture in the extension's format with CPU/RAM and GPU samples, send a prompt to a local Ollama model through the MCP bridge, mark prompt sent, first token, response done and the GPU edges, export a clip around them, and print one metadata-only receipt. | The operator needs to see what a local model does to the GPU and the screen in one command on the machine that holds the screen, Windows first, without VS Code (#134 slice 4). | `node out/mcp/localModelLoop.js` writes `run-<uuid>/capture.json` with the extension's frames, samples and markers, three loop cues and the automatic GPU cues, `clips/clip-<from>-<to>.mp4` from the earliest of prompt sent and the first GPU cue minus 1 s to response done plus 1 s, and one JSON receipt; each prerequisite failure has its own message and exit code. | Host-free argument, planning, Ollama-stream, cue-order and receipt fixtures in `npm test`; a real run with a local Ollama, nvidia-smi and ffmpeg is recorded on the PR. |
 | LBA-REQ-107 | The system shall order a capture's frames by the number in `frame-<n>.png`, never by the file name. | ffmpeg's `frame-%05d.png` is a minimum width, so frame 100,000 (8,333.25 s at 12 fps) is `frame-100000.png`; a text sort puts it before `frame-99998.png` and gives every later frame the wrong index and earlier frames negative `tMs` (#1). | A capture folder holding `frame-99998.png` to `frame-100001.png` assembles in that order with `index` 0 to 3 and rising `tMs`; other names are skipped and equal numbers fall back to the name. | Test (T-107) |
 | LBA-REQ-108 | The system shall write every capture's run folder under the configured capture storage root and refuse to start a capture when that root is missing, not writable or short of free space. | The operator records to a drive he chooses (for example a USB drive at `D:`) instead of the extension's global storage on the system drive, and a long capture can fill a drive, so the check runs before LabVIEW, ffmpeg or the sampler start (#3). | `labviewBenchmarkActor.captureStorageRoot` (absolute; empty keeps the global storage) receives `captures/run-<uuid>/`, and the correlator, clip export and MCP capture tools read the same folder; a missing configured root (never created), a file, an unwritable folder or less free space than `labviewBenchmarkActor.captureMinFreeGiB` (default 50) refuses the capture with the path and both numbers, leaving no run folder and starting no process. | Test (T-108) |
-| LBA-REQ-109 | The system shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind. | Frames are produced at 12 fps whatever the drive does; a USB drive that stalls for a moment must cost ring space, not frames or timing, and the mprr zero-copy ring (ADR-0005) is the store that absorbs it before the TDMS drain of #3. | ffmpeg pipes PNG frames into one preallocated `labviewBenchmarkActor.captureRingMiB` ring (default 256, admitted only when free RAM is at least twice the ring); each frame is stamped with its arrival time and written from the ring to its file, which keeps that time as its mtime; a frame that does not fit is kept as a short packet in `frames.jsonl` with no file; stop waits for the drain, writes `frames.jsonl` and `ring.json`, and fails when the drive did. | Test (T-109) |
+| LBA-REQ-109 | The system shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind. | Frames are produced at 12 fps whatever the drive does; a USB drive that stalls for a moment must cost ring space, not frames or timing, and the mprr zero-copy ring (ADR-0005) is the store that absorbs it before the TDMS drain of #3. | ffmpeg pipes PNG frames into one preallocated `labviewBenchmarkActor.captureRingMiB` ring (default 256, admitted only when free RAM is at least twice the ring); each frame is stamped with its arrival time and written from the ring to its file, which keeps that time as its mtime; a frame that does not fit is kept as a short packet in `frames.jsonl` with no file; each packet reaches `frames.jsonl` as soon as its frame is written or deferred, with a bounded number waiting in RAM; stop waits for the recorder to close and for the drain, writes `ring.json`, and fails when the drive, the stream or the recorder did. | Test (T-109) |
 
 ---
 
@@ -3363,8 +3363,9 @@ progressively.
     twice the ring (the ring plus the same again as headroom), or when the setting is out of range; no run
     folder is created and no process starts.
   - `PngStreamSplitter` cuts the stream into frames by walking PNG chunk lengths to `IEND`, whatever the
-    read sizes, so an `IEND` inside another chunk's data does not end a frame; a stream without the PNG
-    signature fails the capture.
+    read sizes, so an `IEND` inside another chunk's data does not end a frame. A stream that stops being PNG
+    (a bad signature or chunk length) stops the ring taking frames: the whole frames before the bad bytes,
+    even in the same read, are kept and written, and stop fails with the number of frames taken.
   - Each frame is copied once into the ring and gets a short packet: `frameIndex`, `file`
     (`frame-%05d.png`), `timingTicks64` (100 ns ticks of a monotonic clock) and `epochMs` (the arrival of the
     frame's last byte on that clock, anchored to the wall clock at start).
@@ -3374,15 +3375,26 @@ progressively.
   - A frame that does not fit in the free part of the ring is deferred: its bytes are dropped, its short
     packet stays in `frames.jsonl` with `"file": null, "deferred": "ring-full"`, and numbering goes on, so
     the gap is ordered by LBA-REQ-107.
-  - Stop waits until the drain has written every frame in the ring, then writes `frames.jsonl` (one short
-    packet per frame) and `ring.json` (schema `labview-benchmark-actor/capture-ring@1`, ring size, peak use,
-    frames received, written, deferred and lost, bytes written, truncated tail bytes, drain MB/s and the
+  - Each short packet is appended to `frames.jsonl` in frame order as soon as its frame is written or
+    deferred, so the file grows during the capture and RAM holds only the packets that wait behind a frame
+    still being written. At most `captureMetadataBudget` packets (one per 4 KiB of ring, at least 16384)
+    may wait; when the drive falls that far behind, the ring stops taking frames, the frames already in RAM
+    are still written, and stop fails saying so.
+  - Stop asks the recorder to quit and waits for it to close, so every byte it wrote to its stdout is in the
+    ring. A recorder still open after 4 s is killed, and after 4 s more killed with `SIGKILL`; one still open
+    after that fails stop, after the frames already in the ring are written, saying the last frames may be
+    missing.
+  - Stop then waits until the drain has written every frame in the ring, finishes `frames.jsonl` (one short
+    packet per frame) and writes `ring.json` (schema `labview-benchmark-actor/capture-ring@1`, ring size, peak
+    use, frames received, written, deferred and lost, bytes written, truncated tail bytes, drain MB/s and the
     slowest frame write). A drive write that fails is shown once while capturing, and stop fails with the
     number of frames written and the number left in RAM.
-- Verification: `node test/extension-activation.mjs` (T-109). Eight mutants each fail a check: releasing a
-  frame's bytes before its write, not rolling back a deferred frame, not stamping the mtime, stopping
+- Verification: `node test/extension-activation.mjs` (T-109). Fifteen mutants each fail a check: releasing
+  a frame's bytes before its write, not rolling back a deferred frame, not stamping the mtime, stopping
   without waiting for the drain, not copying the wrapped part of a frame, skipping the RAM admission, not
-  finishing the ring at stop, and leaving ffmpeg writing files.
+  finishing the ring at stop, leaving ffmpeg writing files, dropping the frames before a bad byte, letting a
+  bad stream stop the drain, writing `frames.jsonl` only at stop, dropping the metadata budget, not waiting
+  after a kill, never sending `SIGKILL`, and stopping without waiting for the recorder to close.
 
 ## Traceability (requirement → architecture view / test)
 

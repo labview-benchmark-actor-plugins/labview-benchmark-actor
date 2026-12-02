@@ -150,8 +150,10 @@ multi-VM / Codespace topology.
 - A desktop or LabVIEW-launch capture streams through RAM first: ffmpeg pipes PNG frames into one
   preallocated `captureRingMiB` ring (admitted only when twice its size is free), each frame gets a short
   packet with its arrival time, and a drain writes the oldest frame to the run folder and releases its bytes
-  only after the write. A frame that does not fit keeps its short packet in `frames.jsonl`; `ring.json`
-  records the ring's peak use and drain rate (LBA-REQ-109).
+  only after the write. A frame that does not fit keeps its short packet in `frames.jsonl`, which receives
+  each packet in frame order as soon as its frame is written or deferred (a bounded number wait in RAM);
+  `ring.json` records the ring's peak use and drain rate. Stop waits for the recorder to close before it
+  finishes the ring (LBA-REQ-109).
 
 ### 3.4 Viewer view — addresses LBA-REQ-004, LBA-REQ-005
 - A single **selected-time** value is the source of truth. The draggable

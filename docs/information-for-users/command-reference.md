@@ -61,12 +61,21 @@ Two files in the run folder describe the ring:
 - `frames.jsonl`: one line per frame with its number, file, arrival time (`epochMs`, and `timingTicks64` in
   100 ns ticks) and size. A frame that arrived while the ring was full has `"file": null` and
   `"deferred": "ring-full"`: its time is kept, its picture is not, and there is no `frame-<n>.png` for its number.
+  The file grows while the capture runs: a frame's line is added as soon as the frame is on the drive (or
+  deferred), in frame order.
 - `ring.json`: the ring size, its peak use, frames received, written, deferred and lost, the drive's write
   rate (`drainMBps`) and the slowest frame write. If `framesDeferred` is above 0, raise `captureRingMiB` or
   use a faster drive.
 
 If the drive stops accepting frames, a message says so while the capture runs, and stopping reports how
-many frames reached the drive and how many were left in RAM.
+many frames reached the drive and how many were left in RAM. If the drive falls so far behind that the lines
+waiting for `frames.jsonl` reach their limit (one per 4 KiB of ring, at least 16384, about 23 minutes at
+12 fps), or ffmpeg sends something that is not a PNG frame, the capture stops taking frames, the frames
+already in RAM are still written, and stopping reports how many frames were taken.
+
+**Stop Capture** asks ffmpeg to quit and waits for it to close, so the last frames it sent are kept. If it
+has not closed after 4 s it is killed (the Output channel says so); if it still has not closed after 12 s,
+stopping fails after saving the frames already received.
 
 ## Handoff Beacon (agent&#8596;human)
 
