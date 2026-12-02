@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { execFile, spawn, spawnSync, ChildProcess } from 'node:child_process';
 import { readFileSync, mkdirSync, readdirSync, statSync, writeFileSync, existsSync, watch, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { freemem } from 'node:os';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import * as path from 'node:path';
@@ -13,6 +14,7 @@ import { appendCaptureMarker, MarkerImageGrabFn, resolveCaptureDir } from './cap
 import { GpuSampler, nvidiaSmiRunner, startGpuSampler } from './gpuSamples';
 import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
 import { CaptureStorage, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
+import { admitCaptureRing, CaptureRing, captureRingBytes, DEFAULT_CAPTURE_RING_MIB } from './captureRing';
 import { ffmpegRunnable, resolveFfmpegCommand } from './captureHost';
 import { registerHumanTasks } from './humanTasks';
 import { resolveLbabusExecutable } from './lbabusPath';
@@ -21,7 +23,7 @@ import {
   captureMetadataForPlatform,
   CaptureWorkload,
   desktopCaptureInterval,
-  ffmpegCaptureArgsForPlatform,
+  ffmpegPipeCaptureArgsForPlatform,
   gnomeScreencastScript,
   labviewCandidatesForPlatform,
   parseX11DisplaySize,
@@ -987,6 +989,8 @@ interface ActiveCapture {
   ffmpegCommand: string;
   framePattern: string;
   videoFile?: string;
+  /** LBA-REQ-109: the RAM ring that receives ffmpeg's PNG stream (frame-sequence recorders only). */
+  ring?: CaptureRing;
   sampler: ChildProcess;
   gpuSampler: GpuSampler;
   status: vscode.StatusBarItem;
@@ -1242,8 +1246,22 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     }
     return;
   }
-  const capturesDir = preflightCapturesRoot(context, output, desktop ? 'Capture Desktop' : 'Capture LabVIEW Launch');
+  const label = desktop ? 'Capture Desktop' : 'Capture LabVIEW Launch';
+  const capturesDir = preflightCapturesRoot(context, output, label);
   if (!capturesDir) return;
+  const sessionType = String(process.env.XDG_SESSION_TYPE || '').trim().toLowerCase();
+  const waylandCapture = process.platform === 'linux' && sessionType === 'wayland';
+  // LBA-REQ-109: frames stream through a RAM ring first; refuse before launching anything if RAM cannot hold it.
+  let ringBytes = 0;
+  if (!waylandCapture) {
+    try {
+      ringBytes = captureRingBytes(captureCfg<unknown>('captureRingMiB', DEFAULT_CAPTURE_RING_MIB));
+      admitCaptureRing(ringBytes, freemem());
+    } catch (error) {
+      reportUiError(output, label, error);
+      return;
+    }
+  }
   const labview = desktop ? null : resolveLabview();
   if (!desktop && !labview) {
     void vscode.window.showErrorMessage(
@@ -1278,8 +1296,6 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     await promptInstallFfmpeg(output);
     return;
   }
-  const sessionType = String(process.env.XDG_SESSION_TYPE || '').trim().toLowerCase();
-  const waylandCapture = process.platform === 'linux' && sessionType === 'wayland';
   let x11VideoSize: string | undefined;
   if (process.platform === 'linux' && !waylandCapture) {
     let x11Display: string;
@@ -1317,7 +1333,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
   let ffmpegArgs: string[] = [];
   if (!waylandCapture) {
     try {
-      ffmpegArgs = ffmpegCaptureArgsForPlatform(process.platform, framePattern, process.env, x11VideoSize, frameIntervalSeconds);
+      ffmpegArgs = ffmpegPipeCaptureArgsForPlatform(process.platform, process.env, x11VideoSize, frameIntervalSeconds);
     } catch (error) {
       reportUiError(output, 'Capture LabVIEW Launch (ffmpeg arguments)', error);
       return;
@@ -1339,6 +1355,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
   let recorder: ChildProcess;
   let recorderKind: ActiveCapture['recorderKind'] = 'frame-sequence';
   let videoFile: string | undefined;
+  let ring: CaptureRing | undefined;
   try {
     if (waylandCapture) {
       const started = await startGnomeScreencast(path.join(dir, 'visible-desktop'), output);
@@ -1347,7 +1364,22 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
       videoFile = started.videoFile;
       output.appendLine(`Wayland session detected; recording the operator-visible desktop through GNOME Shell -> ${videoFile}`);
     } else {
-      recorder = spawn(ffmpeg, ffmpegArgs, { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
+      const frameRing = new CaptureRing(dir, ringBytes, {
+        onError: (error) => {
+          output.appendLine(`capture ring: ${error.message}`);
+          void vscode.window.showErrorMessage(`Capture frames are not reaching ${dir}: ${error.message}. Stop the capture and check the drive.`);
+        },
+      });
+      ring = frameRing;
+      const ffmpegProcess = spawn(ffmpeg, ffmpegArgs, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      recorder = ffmpegProcess;
+      ffmpegProcess.stdout?.on('data', (chunk: Buffer) => frameRing.write(chunk));
+      // Read stderr so ffmpeg never blocks on a full pipe; keep the end for an unexpected exit.
+      let stderrTail = '';
+      ffmpegProcess.stderr?.on('data', (data: Buffer) => { stderrTail = (stderrTail + data.toString()).slice(-4000); });
+      ffmpegProcess.on('close', (code) => {
+        if (code !== 0 && activeCapture?.recorder === ffmpegProcess) output.appendLine(`ffmpeg exited (code ${code}) during the capture:\n${stderrTail}`);
+      });
     }
   } catch (err) {
     reportUiError(output, 'Capture LabVIEW Launch (screen recorder)', err);
@@ -1396,6 +1428,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
     ffmpegCommand: ffmpeg,
     framePattern,
     videoFile,
+    ring,
     sampler,
     gpuSampler,
     status,
@@ -1403,7 +1436,7 @@ async function captureLaunchCommand(context: vscode.ExtensionContext, output: vs
   };
   activeCapture = captureOwner;
   writeCaptureSessionState(captureOwner, 'capturing', undefined, output);
-  output.appendLine(`capture started: ${dir} (${captureOwner.source} 12fps + CPU/RAM/disk; LabVIEW launching)`);
+  output.appendLine(`capture started: ${dir} (${captureOwner.source} 12fps + CPU/RAM/disk; LabVIEW launching)${ring ? ` through a ${ringBytes / 1024 ** 2} MiB RAM ring` : ''}`);
   void vscode.window
     .showInformationMessage(
       desktop ? `Recording the desktop every ${frameIntervalSeconds} seconds.` : 'Capturing the visible LabVIEW launch at 12 fps. Interact with LabVIEW to create benchmark variations, then click "Stop LabVIEW Capture" in the status bar.',
@@ -1479,6 +1512,14 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
 
   const stoppedAt = new Date().toISOString();
   try {
+    if (cap.ring) {
+      const ring = await cap.ring.finish();
+      const mib = (bytes: number): string => (bytes / 1024 ** 2).toFixed(1);
+      output.appendLine(
+        `capture ring: ${ring.framesWritten} of ${ring.framesReceived} frame(s) written, ${ring.framesDeferred} deferred (ring full); `
+        + `peak ${mib(ring.peakUsedBytes)} of ${mib(ring.ringBytes)} MiB; drain ${ring.drainMBps ?? 0} MB/s, slowest frame ${ring.maxFrameWriteMs} ms`,
+      );
+    }
     const record = await assembleCapture(context, cap.dir);
     // Handoff beacon FIRST: the rich stop status (which resolves the agent's await poll) also tells us the
     // peak-write frame, so the correlator opens THERE -- the human + agent land on the evidence, not frame 0.

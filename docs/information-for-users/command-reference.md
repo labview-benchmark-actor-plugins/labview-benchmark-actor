@@ -50,6 +50,24 @@ and refuses with the path and the numbers when:
 
 The Output channel logs the folder and its free space when a capture starts.
 
+Frames go through RAM before they reach that folder. ffmpeg streams each PNG frame into a ring of
+`labviewBenchmarkActor.captureRingMiB` (default 256 MiB, 16 to 8192), and the extension writes frames from the
+ring to `frame-<n>.png` while later ones keep arriving, so a drive that pauses uses ring space instead of
+stopping the capture. Each frame file's modified time is the moment the frame arrived. The capture refuses to
+start when less than twice the ring is free in RAM; lower the setting or close other programs.
+
+Two files in the run folder describe the ring:
+
+- `frames.jsonl`: one line per frame with its number, file, arrival time (`epochMs`, and `timingTicks64` in
+  100 ns ticks) and size. A frame that arrived while the ring was full has `"file": null` and
+  `"deferred": "ring-full"`: its time is kept, its picture is not, and there is no `frame-<n>.png` for its number.
+- `ring.json`: the ring size, its peak use, frames received, written, deferred and lost, the drive's write
+  rate (`drainMBps`) and the slowest frame write. If `framesDeferred` is above 0, raise `captureRingMiB` or
+  use a faster drive.
+
+If the drive stops accepting frames, a message says so while the capture runs, and stopping reports how
+many frames reached the drive and how many were left in RAM.
+
 ## Handoff Beacon (agent&#8596;human)
 
 > When the agent asks you to perform a manual step in the reviewer VM (run a VI,
