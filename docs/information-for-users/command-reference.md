@@ -61,6 +61,7 @@ Two files in the run folder describe the ring:
 - `frames.jsonl`: one line per frame with its number, file, arrival time (`epochMs`, and `timingTicks64` in
   100 ns ticks) and size. A frame that arrived while the ring was full has `"file": null` and
   `"deferred": "ring-full"`: its time is kept, its picture is not, and there is no `frame-<n>.png` for its number.
+  The capture and its clips skip that number: the frame before it stays on screen until the next frame arrived.
   The file grows while the capture runs: a frame's line is added as soon as the frame is on the drive (or
   deferred), in frame order.
 - `ring.json`: the ring size, its peak use, frames received, written, deferred and lost, the drive's write

@@ -3374,7 +3374,8 @@ progressively.
     same times as before. The frame's ring bytes are released only after that write succeeds.
   - A frame that does not fit in the free part of the ring is deferred: its bytes are dropped, its short
     packet stays in `frames.jsonl` with `"file": null, "deferred": "ring-full"`, and numbering goes on, so
-    the gap is ordered by LBA-REQ-107.
+    the gap is ordered by LBA-REQ-107. Assembly keeps every frame after the gap at its arrival time, and a
+    clip across the gap shows the frame before it until the next frame arrived.
   - Each short packet is appended to `frames.jsonl` in frame order as soon as its frame is written or
     deferred, so the file grows during the capture and RAM holds only the packets that wait behind a frame
     still being written. At most `captureMetadataBudget` packets (one per 4 KiB of ring, at least 16384)
@@ -3392,13 +3393,14 @@ progressively.
     use, frames received, written, deferred and lost, bytes written, truncated tail bytes, drain MB/s and the
     slowest frame write). A drive write that fails is shown once while capturing, and stop fails with the
     number of frames written and the number left in RAM.
-- Verification: `node test/extension-activation.mjs` (T-109). Nineteen mutants each fail a check: releasing
+- Verification: `node test/extension-activation.mjs` (T-109). Twenty-one mutants each fail a check: releasing
   a frame's bytes before its write, not rolling back a deferred frame, not stamping the mtime, stopping
   without waiting for the drain, not copying the wrapped part of a frame, skipping the RAM admission, not
   finishing the ring at stop, leaving ffmpeg writing files, dropping the frames before a bad byte, letting a
   bad stream stop the drain, writing `frames.jsonl` only at stop, dropping the metadata budget, not waiting
   after a kill, never sending `SIGKILL`, stopping without waiting for the recorder to close, not counting an
-  append under way, ignoring ffmpeg's exit, dropping its stderr, and reporting a killed recorder again.
+  append under way, ignoring ffmpeg's exit, dropping its stderr, reporting a killed recorder again,
+  assembling only the frames before a gap, and timing a clip by the frame rate instead of the arrival times.
 
 ## Traceability (requirement → architecture view / test)
 

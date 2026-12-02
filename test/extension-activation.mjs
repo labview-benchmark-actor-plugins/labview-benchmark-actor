@@ -1338,6 +1338,23 @@ try {
         && summary.framesDeferred === 1 && summary.framesLost === 0 && summary.truncatedTailBytes === 0 && summary.peakUsedBytes <= capacity
         && ringJson.framesWritten === 5 && errors.length === 0, `ring.json reports what happened (got ${JSON.stringify(summary)})`);
 
+      // The deferred frame leaves a gap in the frame numbers. Assembly keeps every frame after it, at its arrival
+      // time, and a clip shows the frame before the gap until the next frame arrived.
+      const gapDir = mkdtempSync(join(tmpdir(), 'lba-ring-gap-'));
+      try {
+        for (const n of written) await ringMod.nodeFrameFileWriter.write(join(gapDir, packets[n - 1].file), sized[n - 1], packets[n - 1].epochMs);
+        const gapBuilder = await import(pathToFileURL(join(repoRoot, 'media', 'launch-capture.mjs')).href);
+        const gapRecord = ext.assembleCaptureFromDir(gapDir, gapBuilder);
+        assert(gapRecord.frames.map((f) => f.image).join() === written.map((n) => packets[n - 1].file).join()
+          && gapRecord.frames.map((f) => f.tMs).join() === '0,83,250,333,417',
+          `the frames after a deferred frame are assembled in order at their arrival times (got ${JSON.stringify(gapRecord.frames.map((f) => [f.image, f.tMs]))})`);
+        const gapClip = require(join(repoRoot, 'out', 'captureClip.js')).planClip(gapRecord, gapDir, { fromFrame: 0, toFrame: 4 });
+        assert(gapClip.images.length === 5 && gapClip.durationsMs.slice(0, 4).join() === '83,167,83,84',
+          `a clip across the gap holds frame 2 until frame 4 arrived (got ${gapClip.durationsMs.join()})`);
+      } finally {
+        rmSync(gapDir, { recursive: true, force: true });
+      }
+
       const failing = drive();
       const failures = [];
       const broken = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: failing.writer, onError: (error) => failures.push(error) });
