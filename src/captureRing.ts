@@ -278,6 +278,8 @@ export function recorderExitFailure(name: string, exit: RecorderExit, outcome: '
 }
 interface PendingFrame {
   packet: CaptureShortPacket;
+  /** The drain writes this name; `packet.file` is null for a frame that never reaches the drive. */
+  file: string;
   start: number;
   end: number;
 }
@@ -466,7 +468,7 @@ export class CaptureRing {
       packet.deferred = 'ring-full';
       this.framesDeferred += 1;
     } else {
-      this.pending.push({ packet, start: this.frameStart, end: this.head });
+      this.pending.push({ packet, file: frameFileName(frameIndex), start: this.frameStart, end: this.head });
     }
     this.waiting.push(packet);
     this.frameStart = this.head;
@@ -549,7 +551,7 @@ export class CaptureRing {
         const frame = this.pending[0];
         const started = performance.now();
         try {
-          await this.writer.write(path.join(this.dir, String(frame.packet.file)), this.view(frame.start, frame.end), frame.packet.epochMs);
+          await this.writer.write(path.join(this.dir, frame.file), this.view(frame.start, frame.end), frame.packet.epochMs);
         } catch (error) {
           this.fail(error);
           break;
