@@ -42,7 +42,8 @@ the numbers when:
 - the configured folder does not exist (it is never created, so an unplugged drive is reported);
 - it is a file, or a new file cannot be created in it;
 - it has less free space than `labviewBenchmarkActor.captureMinFreeGiB` (default 50 GiB; `0` turns the
-  space check off).
+  space check off, including on a drive that cannot report its free space);
+- the setting is not a path in quotes (for example `null`).
 
 The Output channel logs the folder and its free space when a capture starts.
 

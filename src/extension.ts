@@ -1056,7 +1056,8 @@ function preflightCapturesRoot(context: vscode.ExtensionContext, output: vscode.
   try {
     const storage = captureStorage(context);
     const check = preflightCaptureStorage(storage, captureCfg<unknown>('captureMinFreeGiB', DEFAULT_CAPTURE_MIN_FREE_GIB));
-    output.appendLine(`capture storage: ${storage.capturesDir} (${(check.freeBytes / 1024 ** 3).toFixed(1)} GiB free, minimum ${(check.minFreeBytes / 1024 ** 3).toFixed(1)} GiB)`);
+    const free = check.freeBytes === null ? 'free space unknown' : `${(check.freeBytes / 1024 ** 3).toFixed(1)} GiB free`;
+    output.appendLine(`capture storage: ${storage.capturesDir} (${free}, minimum ${(check.minFreeBytes / 1024 ** 3).toFixed(1)} GiB)`);
     return storage.capturesDir;
   } catch (err) {
     reportUiError(output, label, err);

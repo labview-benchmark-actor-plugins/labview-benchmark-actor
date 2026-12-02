@@ -1065,6 +1065,12 @@ try {
     try { storageMod.resolveCaptureStorage('lba-captures', gs); } catch (error) { relative = error.message; }
     assert(/labviewBenchmarkActor\.captureStorageRoot must be an absolute path/.test(relative), `a relative root is refused (got ${relative})`);
     if (sep === '\\') assert(storageMod.resolveCaptureStorage('D:', gs, 'win32').root === 'D:\\', 'a bare drive letter is read as that drive\'s root');
+    assert(storageMod.resolveCaptureStorage(undefined, gs).configured === false, 'an unset captureStorageRoot keeps the global storage');
+    for (const bad of [null, 5, false, ['D:\\'], {}]) {
+      let message = '';
+      try { storageMod.resolveCaptureStorage(bad, gs); } catch (error) { message = error.message; }
+      assert(/captureStorageRoot must be a path in quotes/.test(message), `a ${JSON.stringify(bad)} captureStorageRoot is refused instead of falling back to global storage (got ${message})`);
+    }
     for (const bad of [-1, '50', Number.NaN, Infinity, null]) {
       let message = '';
       try { storageMod.captureMinFreeBytes(bad); } catch (error) { message = error.message; }
@@ -1077,7 +1083,7 @@ try {
         kind: (dir) => { calls.push(['kind', dir]); return fake.kind ?? 'dir'; },
         ensureDir: (dir) => { calls.push(['ensureDir', dir]); },
         probeWrite: (dir) => { calls.push(['probeWrite', dir]); if (fake.writeError) throw fake.writeError; },
-        freeBytes: (dir) => { calls.push(['freeBytes', dir]); return fake.free ?? 100 * GiB; },
+        freeBytes: (dir) => { calls.push(['freeBytes', dir]); if (fake.freeError) throw fake.freeError; return fake.free ?? 100 * GiB; },
       };
       try {
         return { check: storageMod.preflightCaptureStorage(storage, minFreeGiB, probe), message: '', ops: calls.map(([op]) => op) };
@@ -1098,6 +1104,13 @@ try {
     assert(/less than/.test(preflight(set, 50, { free: 50 * GiB - 1 }).message), 'one byte under the minimum is refused');
     result = preflight(set, 50, { free: 50 * GiB });
     assert(result.check && result.check.freeBytes === 50 * GiB && result.check.minFreeBytes === 50 * GiB, 'exactly the minimum is admitted');
+    result = preflight(set, 0, { freeError: Object.assign(new Error('statfs unsupported'), { code: 'ENOSYS' }) });
+    assert(result.message === '' && result.check.freeBytes === null && result.ops.includes('probeWrite'), `with captureMinFreeGiB 0 a drive that cannot report free space is still admitted after the write check (got ${result.message})`);
+    assert(/statfs unsupported/.test(preflight(set, 1, { freeError: new Error('statfs unsupported') }).message), 'with a minimum set, a free-space query that fails refuses the capture');
+    result = preflight(set, 0, { free: 0 });
+    assert(result.message === '' && result.check.freeBytes === 0, 'with captureMinFreeGiB 0 a full drive is admitted and its free space still reported');
+    result = preflight(set, 0, { kind: 'other' });
+    assert(/is not a directory/.test(result.message), 'captureMinFreeGiB 0 keeps the directory check');
 
     const realRoot = mkdtempSync(join(tmpdir(), 'lba-storage-root-'));
     const restorePlatform = setPlatform('win32');

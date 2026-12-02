@@ -317,6 +317,7 @@ const gsDir = join(root, 'global-storage');
 assert(providerMod.mcpCaptureRoot('', gsDir) === join(gsDir, 'captures'), 'mcpCaptureRoot keeps global storage when captureStorageRoot is empty');
 assert(providerMod.mcpCaptureRoot(storageRoot, gsDir) === join(storageRoot, 'captures') && providerMod.mcpCaptureRoot(storageRoot, undefined) === join(storageRoot, 'captures'), 'mcpCaptureRoot follows captureStorageRoot');
 assert(providerMod.mcpCaptureRoot('relative', gsDir) === '' && providerMod.mcpCaptureRoot('', undefined) === '', 'mcpCaptureRoot gives no root for an invalid setting or a host without global storage');
+assert(providerMod.mcpCaptureRoot(null, gsDir) === '' && providerMod.mcpCaptureRoot(5, gsDir) === '', 'mcpCaptureRoot gives no root, not global storage, for a non-string setting');
 const fDefault = providerMod.buildBenchmarkActorMcpServerDefinitionFields({ extensionPath: '/x', execPath: '/node', version: '1.2.3' });
 assert(fDefault.args[0] === providerMod.resolveBenchmarkActorMcpServerScriptPath('/x') && fDefault.version === '1.2.3', 'buildFields resolves the default script path + carries the version');
 const capturedDirect = [];

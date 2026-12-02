@@ -3313,8 +3313,9 @@ progressively.
   be reported before LabVIEW, ffmpeg or the resource sampler start, not discovered when frames stop.
 - Acceptance Criteria:
   - `labviewBenchmarkActor.captureStorageRoot` is an absolute path; empty keeps today's
-    `<globalStorage>/captures`, and a bare drive such as `D:` means that drive's root. A relative path is
-    refused with the setting's name.
+    `<globalStorage>/captures`, and a bare drive such as `D:` means that drive's root. A relative path, or a
+    value that is not text (such as `null`), is refused with the setting's name, so a malformed setting never
+    sends captures to the system drive; the MCP capture tools then get no capture root.
   - Each run folder is `<root>/captures/run-<uuid>/` (the mprr VM capture uses `mprr-<ms>/` beside it).
     Open Benchmark Frame Correlator, Export Clip Between Markers and the MCP capture tools
     (`LBA_CAPTURE_ROOT`) read the same `captures` folder.
@@ -3322,13 +3323,15 @@ progressively.
     refuses when the configured root does not exist (it is never created, so an unplugged drive is
     reported), is not a directory, cannot take a new file (a file is created and removed, because
     `access(W_OK)` ignores Windows ACLs), or has fewer free bytes (`statfs` `bavail × bsize`) than
-    `labviewBenchmarkActor.captureMinFreeGiB` × 2^30 (default 50; 0 turns only the space check off).
+    `labviewBenchmarkActor.captureMinFreeGiB` × 2^30 (default 50). 0 turns only the space check off: the free
+    space is then read for the log if the drive can report it, and a drive that cannot is still admitted.
     The error names the path and both numbers, no run folder is created and no process starts.
   - The default global storage is still created on first use, as before.
-- Verification: `node test/extension-activation.mjs` and `node test/mcp-server.mjs` (T-108). Seven
+- Verification: `node test/extension-activation.mjs` and `node test/mcp-server.mjs` (T-108). Nine
   mutants each fail a check: ignoring the setting, skipping the space check, creating a missing configured
   root, writing the run folder to global storage, reading the latest clip from global storage, dropping the
-  guard from Capture Desktop, and moving the guard after LabVIEW is resolved.
+  guard from Capture Desktop, moving the guard after LabVIEW is resolved, reading a non-text setting as
+  empty, and requiring the free-space query when the minimum is 0.
 
 ## Traceability (requirement → architecture view / test)
 

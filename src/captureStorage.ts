@@ -17,7 +17,8 @@ export interface CaptureStorage {
 }
 
 export interface CaptureStorageCheck {
-  freeBytes: number;
+  /** null when the minimum is 0 and the drive cannot report its free space. */
+  freeBytes: number | null;
   minFreeBytes: number;
 }
 
@@ -52,10 +53,14 @@ export const nodeCaptureStorageProbe: CaptureStorageProbe = {
   },
 };
 
-/** Empty means today's location (`<globalStorage>/captures`); otherwise an absolute path. A bare drive such as `D:`
- *  is drive-relative on Windows, so it is read as that drive's root. */
+/** Empty (or unset) means today's location (`<globalStorage>/captures`); otherwise an absolute path. A bare drive such as
+ *  `D:` is drive-relative on Windows, so it is read as that drive's root. Any other type is refused, so a malformed setting
+ *  never sends captures to the system drive. */
 export function resolveCaptureStorage(configured: unknown, globalStorageDir: string, platform: NodeJS.Platform = process.platform): CaptureStorage {
-  let text = typeof configured === 'string' ? configured.trim() : '';
+  if (configured !== undefined && typeof configured !== 'string') {
+    throw new Error(`${CAPTURE_STORAGE_ROOT_SETTING} must be a path in quotes, or empty for the extension's global storage (got ${JSON.stringify(configured)}).`);
+  }
+  let text = (configured ?? '').trim();
   if (!text) {
     return { root: globalStorageDir, capturesDir: path.join(globalStorageDir, 'captures'), configured: false };
   }
@@ -99,6 +104,16 @@ export function preflightCaptureStorage(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code ?? (error instanceof Error ? error.message : String(error));
     throw new Error(`${where} is not writable (${code}). Choose a folder you can write to in ${CAPTURE_STORAGE_ROOT_SETTING}.`);
+  }
+  if (minFreeBytes === 0) {
+    // The space check is off, so a drive that cannot report its free space is still usable.
+    let freeBytes: number | null = null;
+    try {
+      freeBytes = probe.freeBytes(storage.root);
+    } catch {
+      freeBytes = null;
+    }
+    return { freeBytes, minFreeBytes };
   }
   const freeBytes = probe.freeBytes(storage.root);
   if (freeBytes < minFreeBytes) {
