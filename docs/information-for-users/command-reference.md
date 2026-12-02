@@ -22,8 +22,8 @@
 | **Capture LabVIEW Launch (mprr, cross-platform VM)** | `captureLaunchMprr` | Benchmark a separate target VirtualBox VM through the mprr visual ring (SSH-trigger + VBox-VNC capture). Use this when the target LabVIEW desktop is not the current Windows or Ubuntu graphical session. Configure `mprrSshPort`/`mprrVncPort`/`mprrVncPassword`/`mprrIterations`. |
 | **Capture Desktop** | `captureDesktop` | Record a standalone Windows desktop without locating or launching LabVIEW. Requires ffmpeg; `desktopCaptureIntervalSeconds` selects an integer frame interval from 1 through 120 seconds (default 60). The shared stop command finalizes `desktop-capture` evidence with the actual cadence and timestamps. |
 | **Stop LabVIEW Capture** | `stopCapture` | Stop the active LabVIEW or desktop capture and assemble its record. |
-| **Export Clip Between Markers** | `exportClip` | Encode the latest capture's frames between two markers (default the latest two; an exact twin of a marker counts once) or two frame indices into an H.264 MP4 under that capture's `clips/` folder, at real time, with an optional `x,y,w,h` crop. Writes a receipt with the SHA-256; nothing leaves the machine. Requires ffmpeg (`ffmpegPath`). Captures record NVIDIA GPU samples when `nvidia-smi` is present; `gpuCueThresholdPct` (default 10) sets the utilization cue. |
-| **Open Benchmark Frame Correlator** | `openFrameCorrelator` | Scrub a time cursor across the metric curves + the captured screenshot at each frame. |
+| **Export Clip Between Markers** | `exportClip` | Encode the latest capture's frames between two markers (default the latest two; an exact twin of a marker counts once) or two frame indices into an H.264 MP4 under that capture's `clips/` folder, at real time, with an optional `x,y,w,h` crop. Writes a receipt with the SHA-256; nothing leaves the machine. Requires ffmpeg (`ffmpegPath`). Captures record NVIDIA GPU samples when `nvidia-smi` is present: utilization, dedicated memory used and total, power and the card's temperature as the driver reports it; `gpuCueThresholdPct` (default 10) sets the utilization cue. |
+| **Open Benchmark Frame Correlator** | `openFrameCorrelator` | Scrub a time cursor across the metric curves + the captured screenshot at each frame. Each NVIDIA GPU shows utilization, dedicated memory as "MiB of <total>" with its share, power, and the card's temperature in °C as its own curve; a value the GPU never reported, or that its driver would not sample, says so instead of a curve. |
 | **Open Benchmark Viewer** | `openViewer` | Open the time-cursor benchmark viewer on the shipped series. |
 | **Open Benchmark Run** | `openBenchmarkRun` | Render one captured LabVIEW-launch run. |
 | **Open Benchmark Trend** | `openBenchmarkTrend` | Render the multi-run launch trend. |
@@ -138,7 +138,9 @@ written. If the background thread dies, Stop rebuilds each stream's `index.json`
 `index.journal.jsonl`, keeping every frame that was read back and cutting off a frame it was still writing.
 If the drive fails a read or a change during that rebuild, it stops and keeps every file for a later one. If
 Stop cannot write a stream's `index.json`, the Output channel names the folder and keeps its journal there.
-If the GPU series cannot be finished, Stop warns and still stops the capture.
+If the GPU series cannot be finished, Stop warns and still stops the capture. The Output channel's
+`GPU series:` line names `queryFallback` when the NVIDIA driver rejected `temperature.gpu` and `memory.total`:
+the capture then holds utilization, dedicated memory used and power only, and `gpu.json` keeps the reason.
 Stop waits at most 120 s for the background thread and 120 s more to read or rebuild the streams and write
 `tdms.json`; a thread that is still writing after that is left alone, and only the streams with an
 `index.json` count. Until Stop has finished, Capture is refused with "The last LabVIEW capture is still

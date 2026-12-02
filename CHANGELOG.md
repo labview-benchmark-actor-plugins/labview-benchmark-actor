@@ -101,6 +101,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   in the run folder, still finds it. `capture.json` records
   the maximum and the Output channel reports the rate each capture achieved beside it (LBA-REQ-112,
   LBA-SYS-REQ-009, #8).
+- Each GPU sample of a capture now holds the card's dedicated memory total beside the memory used and the
+  card's temperature as the NVIDIA driver reports it (`temperature.gpu`, never the memory temperature).
+  A value the driver gives as `N/A` stays missing, never 0, and `gpu.json` lists for each GPU the fields it
+  never reported. A driver that rejects the two new fields keeps utilization, memory used and power for the
+  rest of the capture, and `gpu.json`, `capture.json` and the Output channel name the two fields and the
+  reason. The Benchmark Frame Correlator shows dedicated memory as "of <total>" with its share, and the
+  temperature as its own curve, or says the value was not reported or not sampled; older captures chart as
+  before (LBA-REQ-113, LBA-SYS-REQ-010, #9).
 - A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
   `System-Requirements-Specification`), holds what the system around the extension shall do: capture storage
   on the operator's drive and its checks, frames in RAM before the drive, RAM admission, the capture never
