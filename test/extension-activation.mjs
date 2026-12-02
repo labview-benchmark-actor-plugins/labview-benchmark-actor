@@ -229,7 +229,7 @@ const execFileMock = (_file, _args, optionsOrCallback, maybeCallback) => {
     callback(error);
   }
 };
-execFileMock[Symbol.for('nodejs.util.promisify.custom')] = async (file, args) => execFileHandler(file, args);
+execFileMock[Symbol.for('nodejs.util.promisify.custom')] = async (file, args, options) => execFileHandler(file, args, options);
 const childProcessMock = {
   spawnSync: (...args) => spawnSyncHandler(...args),
   execFile: execFileMock,
@@ -2239,14 +2239,24 @@ try {
         configStore.labviewPath = process.execPath;
         configStore.ffmpegPath = process.execPath;
         // LBA-REQ-107: the GNOME recording's frames cross 99,999 -> 100,000, so the re-time must follow the number.
+        // LBA-REQ-112: GNOME records only when the screen changes, so each frame keeps its own time in the recording.
         const waylandBoundary = ['frame-99998.png', 'frame-99999.png', 'frame-100000.png', 'frame-100001.png'];
-        execFileHandler = (file, args) => {
+        const waylandTimesFile = 'wayland-frame-times.txt';
+        const timesListing = (times) => times.map((t, i) => `frame:${i}    pts:${Math.round(t * 90000)}    pts_time:${t}\nlba_frame=1\n`).join('');
+        // What ffmpeg does with the extraction arguments: writes the frames to the pattern and lists their times in the
+        // times file, a name relative to the folder it runs in.
+        const waylandExtractor = (frameNames, times, seen) => (file, args, options) => {
           if (file === 'xdpyinfo') return { stdout: '  dimensions:    1280x800 pixels (338x211 millimeters)\n' };
-          if (Array.isArray(args) && args.includes('fps=12')) {
-            for (const name of waylandBoundary) writeFileSync(join(dirname(args.at(-1)), name), 'x');
+          if (Array.isArray(args) && args.some((arg) => typeof arg === 'string' && arg.startsWith("select='"))) {
+            seen.push({ args, cwd: options?.cwd });
+            for (const name of frameNames) writeFileSync(join(dirname(args.at(-1)), name), 'x');
+            const listed = /:file=([^,:]+)$/.exec(args[args.indexOf('-vf') + 1])?.[1];
+            if (options?.cwd && listed) writeFileSync(join(options.cwd, listed), timesListing(times));
           }
           return { stdout: '' };
         };
+        const waylandRuns = [];
+        execFileHandler = waylandExtractor(waylandBoundary, [0, 0.1, 0.35, 0.4], waylandRuns);
         const captureRoot = join(gsRoot, 'captures');
         const dirsBefore = existsSync(captureRoot) ? readdirSync(captureRoot).length : 0;
         const spawnsBefore = spawnCalls.length;
@@ -2271,41 +2281,68 @@ try {
         writeFileSync(waylandVideo, 'mp4');
         await registered.find((r) => r.id === 'labviewBenchmarkActor.stopCapture').handler();
         assert(gnomeRecorderSpawn.proc.killed === true && gnomeRecorderSpawn.proc.signal === 'SIGINT', 'stopping capture asks GNOME Shell to finalize the visible recording');
-        const waylandTimes = waylandBoundary.map((name) => statSync(join(dirname(waylandVideo), name)).mtimeMs);
+        const waylandDir = dirname(waylandVideo);
+        const waylandTimes = waylandBoundary.map((name) => statSync(join(waylandDir, name)).mtimeMs);
         assert(
-          waylandTimes.every((t, i) => Math.abs(t - waylandTimes[0] - (i * 1000) / 12) < 1),
-          `Wayland re-time spaces frames 99,998 to 100,001 1/12 s apart in numeric order, got ${waylandTimes.map((t) => (t - waylandTimes[0]).toFixed(1)).join(',')}`,
+          [0, 100, 350, 400].every((ms, i) => Math.abs(waylandTimes[i] - waylandTimes[0] - ms) < 1),
+          `Wayland frames 99,998 to 100,001 keep their own times in the recording in numeric order, got ${waylandTimes.map((t) => (t - waylandTimes[0]).toFixed(1)).join(',')}`,
         );
+        const [waylandRun] = waylandRuns;
+        assert(waylandRuns.length === 1 && waylandRun.cwd === waylandDir && !existsSync(join(waylandDir, waylandTimesFile)),
+          `ffmpeg runs in the run folder, where it lists the frame times, and the list is removed after use (got ${JSON.stringify(waylandRun?.cwd)})`);
+        const waylandFilter = waylandRun.args[waylandRun.args.indexOf('-vf') + 1];
+        assert(waylandFilter.includes('t*12') && !/(^|,)fps=/.test(waylandFilter) && waylandRun.args.slice(-3).join(' ') === `-vsync passthrough ${waylandRun.args.at(-1)}`,
+          `the recording's frames are selected at most one per 1/12 s, never resampled, and written with no copy added (got ${JSON.stringify(waylandRun.args)})`);
 
-        // LBA-REQ-112: GNOME Shell takes whole frame rates, so a 12.5 fps maximum records at 13 and is resampled to 12.5.
+        // LBA-REQ-112: GNOME Shell takes whole frame rates, so a 12.5 fps maximum records at 13 and keeps at most one
+        // frame per 1/12.5 s; with ffmpeg 5.1 or later the frames are written with -fps_mode passthrough.
         configStore.captureMaxFps = 12.5;
         const fractionalBoundary = ['frame-00001.png', 'frame-00002.png', 'frame-00003.png'];
-        let extraction;
-        execFileHandler = (file, args) => {
-          if (Array.isArray(args) && args.some((arg) => /^fps=/.test(arg))) {
-            extraction = args;
-            for (const name of fractionalBoundary) writeFileSync(join(dirname(args.at(-1)), name), 'x');
-          }
-          return { stdout: '' };
-        };
+        const fractionalRuns = [];
+        execFileHandler = waylandExtractor(fractionalBoundary, [0, 0.16, 0.24], fractionalRuns);
+        spawnSyncHandler = (command, args, options) => (args?.[0] === '-version' ? { stdout: 'ffmpeg version 8.1.2-essentials_build-www.gyan.dev\n', stderr: '', status: 0 } : realChildProcess.spawnSync(command, args, options));
         const fractionalSpawnsBefore = spawnCalls.length;
-        await registered.find((r) => r.id === 'labviewBenchmarkActor.captureLaunch').handler();
-        const fractionalRecorder = spawnCalls.slice(fractionalSpawnsBefore).find((call) => call.file === 'gjs');
-        assert(fractionalRecorder?.args.some((arg) => arg.includes('framerate: new GLib.Variant("i", 13)')), 'GNOME Shell records at the maximum rounded up to a whole frame rate');
-        writeFileSync(`${fractionalRecorder.args.at(-1)}.mp4`, 'mp4');
-        await registered.find((r) => r.id === 'labviewBenchmarkActor.stopCapture').handler();
-        delete configStore.captureMaxFps;
-        assert(extraction?.includes('fps=12.5'), `the recording is resampled to the 12.5 fps maximum (got ${JSON.stringify(extraction)})`);
+        let fractionalRecorder;
+        try {
+          await registered.find((r) => r.id === 'labviewBenchmarkActor.captureLaunch').handler();
+          fractionalRecorder = spawnCalls.slice(fractionalSpawnsBefore).find((call) => call.file === 'gjs');
+          assert(fractionalRecorder?.args.some((arg) => arg.includes('framerate: new GLib.Variant("i", 13)')), 'GNOME Shell records at the maximum rounded up to a whole frame rate');
+          writeFileSync(`${fractionalRecorder.args.at(-1)}.mp4`, 'mp4');
+          await registered.find((r) => r.id === 'labviewBenchmarkActor.stopCapture').handler();
+        } finally {
+          spawnSyncHandler = (...args) => realChildProcess.spawnSync(...args);
+          delete configStore.captureMaxFps;
+        }
+        const extraction = fractionalRuns[0]?.args ?? [];
+        const extractionFilter = extraction[extraction.indexOf('-vf') + 1] ?? '';
+        assert(extractionFilter.includes('round(t*12.5)') && !/(^|,)fps=/.test(extractionFilter) && extraction.slice(-3).join(' ') === `-fps_mode passthrough ${extraction.at(-1)}`,
+          `the recording keeps at most one frame per 1/12.5 s, written with -fps_mode passthrough (got ${JSON.stringify(extraction)})`);
         const fractionalDir = dirname(fractionalRecorder.args.at(-1));
         const fractionalTimes = fractionalBoundary.map((name) => statSync(join(fractionalDir, name)).mtimeMs);
-        assert(fractionalTimes.every((t, i) => Math.abs(t - fractionalTimes[0] - i * 80) < 1),
-          `frames resampled to 12.5 fps are re-timed 80 ms apart (got ${fractionalTimes.map((t) => (t - fractionalTimes[0]).toFixed(1)).join(',')})`);
+        assert([0, 160, 240].every((ms, i) => Math.abs(fractionalTimes[i] - fractionalTimes[0] - ms) < 1),
+          `frames kept below the 12.5 fps maximum keep their own times (got ${fractionalTimes.map((t) => (t - fractionalTimes[0]).toFixed(1)).join(',')})`);
         assert(JSON.parse(readFileSync(join(fractionalDir, 'capture-meta.json'), 'utf8')).framesPerSecond === 12.5, 'the Wayland capture records its 12.5 fps maximum');
         const fractionalMs = JSON.parse(readFileSync(join(fractionalDir, 'capture.json'), 'utf8')).frames.map((frame) => Number(frame.tMs));
-        const fractionalAchieved = ((fractionalMs.length - 1) * 1000) / (fractionalMs.at(-1) - fractionalMs[0]);
-        assert(fractionalMs.length === 3 && Math.abs(fractionalAchieved - 12.5) < 0.1
-          && outputLines.some((line) => line.startsWith(`capture stopped: 3 frames, ${fractionalAchieved.toFixed(2)} fps achieved (maximum 12.5 fps) -> correlator @ frame `)),
-        `the Output reports the 12.5 fps the re-timed frames achieved (${fractionalAchieved}) beside the maximum (got ${JSON.stringify(outputLines.filter((line) => line.startsWith('capture stopped')).slice(-1))})`);
+        assert(fractionalMs.length === 3
+          && outputLines.some((line) => line.startsWith('capture stopped: 3 frames, 8.33 fps achieved (maximum 12.5 fps) -> correlator @ frame ')),
+        `the Output reports the 8.33 fps the recording gave, not the maximum (got ${JSON.stringify(outputLines.filter((line) => line.startsWith('capture stopped')).slice(-1))})`);
+
+        // LBA-REQ-112: a frame ffmpeg wrote but did not time cannot be placed, so Stop fails the capture.
+        const untimedRuns = [];
+        execFileHandler = waylandExtractor(['frame-00001.png', 'frame-00002.png', 'frame-00003.png'], [0, 0.1], untimedRuns);
+        const untimedSpawnsBefore = spawnCalls.length;
+        const untimedErrors = errorMessages.length;
+        await registered.find((r) => r.id === 'labviewBenchmarkActor.captureLaunch').handler();
+        const untimedRecorder = spawnCalls.slice(untimedSpawnsBefore).find((call) => call.file === 'gjs');
+        writeFileSync(`${untimedRecorder.args.at(-1)}.mp4`, 'mp4');
+        await registered.find((r) => r.id === 'labviewBenchmarkActor.stopCapture').handler();
+        const untimedDir = dirname(untimedRecorder.args.at(-1));
+        const untimedStatus = JSON.parse(readFileSync(join(untimedDir, 'capture-status.json'), 'utf8'));
+        assert(untimedRuns.length === 1 && untimedStatus.state === 'failed'
+          && untimedStatus.error === 'ffmpeg took 3 frame(s) from the GNOME recording but timed 2'
+          && errorMessages.slice(untimedErrors).some((m) => /Finalize visible Wayland capture/.test(m) && /timed 2/.test(m))
+          && !existsSync(join(untimedDir, waylandTimesFile)) && !existsSync(join(untimedDir, 'capture.json')),
+        `untimed Wayland frames fail the capture (got ${JSON.stringify(untimedStatus)} / ${JSON.stringify(errorMessages.slice(untimedErrors))})`);
         dirsAfter = readdirSync(captureRoot).length;
 
         delete process.env.DISPLAY;

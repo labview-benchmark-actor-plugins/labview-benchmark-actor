@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { execFile, spawn, spawnSync, ChildProcess } from 'node:child_process';
-import { readFileSync, mkdirSync, readdirSync, statSync, writeFileSync, existsSync, watch, utimesSync } from 'node:fs';
+import { readFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync, existsSync, watch, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { freemem } from 'node:os';
 import { promisify } from 'node:util';
@@ -33,6 +33,9 @@ import {
   labviewCandidatesForPlatform,
   parseX11DisplaySize,
   resourceSamplerCommand,
+  WAYLAND_FRAME_TIMES_FILE,
+  waylandFrameExtractionArgs,
+  waylandFrameTimes,
   windowsSamplerScript,
   x11DisplayForCapture,
 } from './capturePlatform';
@@ -1674,15 +1677,29 @@ async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.
     try {
       if (recorderStopFailure !== undefined) throw recorderStopFailure;
       if (!cap.videoFile || !existsSync(cap.videoFile)) throw new Error('GNOME Shell did not produce a visible-desktop recording');
-      // LBA-REQ-112: GNOME records a video, so its frames are taken at the maximum and spaced 1/maximum apart.
+      // LBA-REQ-112: GNOME records a video at the maximum rounded up. Stop keeps at most one of its frames in each
+      // 1/maximum, with no copy added, and times each frame kept by its own timestamp in the recording.
       const waylandFps = cap.maxFps ?? DEFAULT_CAPTURE_MAX_FPS;
-      await execFileAsync(cap.ffmpegCommand, ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', cap.videoFile, '-vf', `fps=${waylandFps}`, cap.framePattern], {
-        timeout: 120000,
-        windowsHide: true,
-      });
+      const passthrough = ffmpegPassthroughArgs(ffmpegVersionText(cap.ffmpegCommand));
+      const timesFile = path.join(cap.dir, WAYLAND_FRAME_TIMES_FILE);
+      let frameTimes: number[];
+      try {
+        await execFileAsync(cap.ffmpegCommand, waylandFrameExtractionArgs(cap.videoFile, cap.framePattern, waylandFps, passthrough), {
+          cwd: cap.dir,
+          timeout: 120000,
+          windowsHide: true,
+        });
+        frameTimes = waylandFrameTimes(readFileSync(timesFile, 'utf8'));
+      } finally {
+        rmSync(timesFile, { force: true });
+      }
+      const frames = frameFilesInSequence(readdirSync(cap.dir));
+      if (frames.length !== frameTimes.length) {
+        throw new Error(`ffmpeg took ${frames.length} frame(s) from the GNOME recording but timed ${frameTimes.length}`);
+      }
       const startSeconds = Date.parse(cap.startedAt) / 1000;
-      frameFilesInSequence(readdirSync(cap.dir)).forEach((name, index) => {
-        const timestamp = startSeconds + index / waylandFps;
+      frames.forEach((name, index) => {
+        const timestamp = startSeconds + frameTimes[index];
         utimesSync(path.join(cap.dir, name), timestamp, timestamp);
       });
     } catch (error) {

@@ -41,6 +41,36 @@ export function ffmpegPassthroughArgs(versionText: string): string[] {
   return fpsMode ? ['-fps_mode', 'passthrough'] : ['-vsync', 'passthrough'];
 }
 
+/** LBA-REQ-112: the file in a Wayland run folder where ffmpeg lists the time of each frame it takes from the GNOME recording. */
+export const WAYLAND_FRAME_TIMES_FILE = 'wayland-frame-times.txt';
+
+/**
+ * LBA-REQ-112: the ffmpeg arguments that take the frames of a GNOME recording at no more than `maxFps`. The frame kept
+ * is the first in each 1/maximum slot of the recording's own timestamps, so a recording slower than the maximum, or
+ * with gaps (GNOME records only when the screen changes), gives only the frames it has: `passthrough` (from
+ * ffmpegPassthroughArgs) writes them with no copy added. The slots are centred on multiples of 1/maximum, so a
+ * recording at the maximum keeps every frame even when its timestamps jitter. The `metadata` filters list each frame
+ * kept with its timestamp in WAYLAND_FRAME_TIMES_FILE, a name relative to the run folder ffmpeg runs in.
+ */
+export function waylandFrameExtractionArgs(videoFile: string, framePattern: string, maxFps: number, passthrough: readonly string[]): string[] {
+  const fps = captureMaxFps(maxFps);
+  const select = `select='isnan(prev_selected_t)+gt(round(t*${fps}),round(prev_selected_t*${fps}))'`;
+  const timed = `metadata=mode=add:key=lba_frame:value=1,metadata=mode=print:key=lba_frame:file=${WAYLAND_FRAME_TIMES_FILE}`;
+  return ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', videoFile, '-vf', `${select},${timed}`, ...passthrough, framePattern];
+}
+
+/**
+ * LBA-REQ-112: the timestamp in seconds of each frame listed in WAYLAND_FRAME_TIMES_FILE, in the order ffmpeg wrote
+ * them. A frame with no timestamp (`NOPTS`) cannot be timed and is refused.
+ */
+export function waylandFrameTimes(text: string): number[] {
+  return [...text.matchAll(/^frame:\s*\d+\s+pts:\s*\S+\s+pts_time:(\S+)/gm)].map((match) => {
+    const seconds = Number(match[1]);
+    if (!Number.isFinite(seconds)) throw new Error(`ffmpeg listed a frame of the GNOME recording with no time (${match[1]})`);
+    return seconds;
+  });
+}
+
 /** LBA-REQ-112: the rate a capture achieved, from its frames' arrival times: intervals over elapsed seconds, or null below two frames. */
 export function achievedFramesPerSecond(arrivalMs: readonly number[]): number | null {
   if (arrivalMs.length < 2) return null;

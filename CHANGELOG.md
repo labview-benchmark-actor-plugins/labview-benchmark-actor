@@ -92,8 +92,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   `labviewBenchmarkActor.captureMaxFps` (default 12; at least 1, with no upper limit; fractions such as 12.5
   or 1.3), and never writes copies of a frame to make up the rate: ffmpeg grabs at the maximum with
   `-fps_mode passthrough` (`-vsync passthrough` before ffmpeg 5.1), for Capture Desktop as well. Before, ffmpeg
-  padded a slow host's capture to 12 fps with copies. `capture.json` records the maximum and the Output
-  channel reports the rate each capture achieved beside it (LBA-REQ-112, LBA-SYS-REQ-009, #8).
+  padded a slow host's capture to 12 fps with copies. On GNOME Wayland, Stop keeps at most one frame of the
+  recording in each slot of 1/maximum seconds, with no copy, and times each frame by its own timestamp in the recording, so a
+  recording slower than the maximum, or with gaps, reports the rate it really achieved. `capture.json` records
+  the maximum and the Output channel reports the rate each capture achieved beside it (LBA-REQ-112,
+  LBA-SYS-REQ-009, #8).
 - A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
   `System-Requirements-Specification`), holds what the system around the extension shall do: capture storage
   on the operator's drive and its checks, frames in RAM before the drive, RAM admission, the capture never

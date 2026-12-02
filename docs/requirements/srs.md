@@ -148,7 +148,7 @@ progressively.
 | LBA-REQ-109 | The extension shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind. | Frames are produced at the rate the host ingests, up to `captureMaxFps` (default 12, LBA-REQ-112), whatever the drive does; a USB drive that stalls for a moment must cost ring space, not frames or timing, and the mprr zero-copy ring (ADR-0005) is the store that absorbs it before the TDMS drain of #3. | ffmpeg pipes PNG frames into one preallocated `labviewBenchmarkActor.captureRingMiB` ring (default 256, admitted only when free RAM is at least twice the ring); each frame is stamped with its arrival time and written from the ring to its file, which keeps that time as its mtime; a frame that does not fit is kept as a short packet in `frames.jsonl` with no file; each packet reaches `frames.jsonl` as soon as its frame is written or deferred, with a bounded number waiting in RAM; stop waits for the recorder to close and for the drain, writes `ring.json`, and fails when the drive, the stream or the recorder did. | Test (T-109) |
 | LBA-REQ-110 | The extension shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture. | The operator reviews captures as TDMS in Measurement Data Viewer (`wovalab.tdms-viewer`), and converting after the capture with wei05 `build` doubles the work and the wait (#3 slice 3). | With `labviewBenchmarkActor.captureTdms` on (default), a worker thread writes each stream's `images-00001.tdms` and `.tdms_index`, whose image segments and their index entries are byte for byte what wei05 `build` writes (LBA-REQ-111), and its `index.json` in the wei05 layout that `pull` reads; admission keeps 256 MiB of RAM for it; a busy worker skips frames instead of holding the ring; low space, an unsupported PNG or a dead worker stops TDMS with a warning and the capture goes on, and a dead worker's series are recovered from their journals; stop writes `tdms.json` and names the split to open in Measurement Data Viewer. | Test (T-110) |
 | LBA-REQ-111 | The extension shall separate the frames of every desktop and LabVIEW-launch capture into streams by PNG format and announce each stream with a short header before its first frame, in `frames.jsonl` and at the start of every TDMS split of that stream. | A capture can change resolution while it runs, and a viewer that depends on the resolution for display must know it before it reads an image (#3, operator steer). | Size, bit depth, colour type and interlace each start a new stream and a format seen before rejoins its stream; `frames.jsonl` holds each stream's header before its first packet and `ring.json` counts each stream; each stream has its own TDMS series in `tdms/stream-<n>-<W>x<H>/`, and every split starts with a metadata-only segment setting `Stream`, `Width`, `Height`, `PixelFormat` and `SourceFormat` on group `Images`, followed by image segments byte for byte as wei05 `build` writes them; the Output channel names each stream's split. | Test (T-111) |
-| LBA-REQ-112 | The extension shall take as many frames of a LabVIEW-launch capture as the host ingests, up to the maximum frame rate set in `labviewBenchmarkActor.captureMaxFps`, and write no copy of a frame to reach that rate. | A fixed 12 fps made ffmpeg pad a slow host's capture with copies of frames, which cost the ring, the drive and TDMS without adding information, and gave the operator no way to keep the capture from starving the workload it measures (#8, operator steer). | `captureMaxFps` is a number of at least 1 with no upper limit (default 12; fractions such as 12.5 and 1.3 allowed), and any other value is refused before a run folder or process exists; ffmpeg grabs at `-framerate <maximum>` and writes only the frames it grabbed (`-fps_mode passthrough` from ffmpeg 5.1, `-vsync passthrough` before or when the version is unknown), for Capture Desktop as well; GNOME Wayland records at the maximum rounded up and takes its frames at the maximum, 1/maximum apart; `capture-meta.json` and `capture.json` record the maximum, and the Output channel names it, the passthrough option and the rate achieved. | Test (T-112) |
+| LBA-REQ-112 | The extension shall take as many frames of a LabVIEW-launch capture as the host ingests, up to the maximum frame rate set in `labviewBenchmarkActor.captureMaxFps`, and write no copy of a frame to reach that rate. | A fixed 12 fps made ffmpeg pad a slow host's capture with copies of frames, which cost the ring, the drive and TDMS without adding information, and gave the operator no way to keep the capture from starving the workload it measures (#8, operator steer). | `captureMaxFps` is a number of at least 1 with no upper limit (default 12; fractions such as 12.5 and 1.3 allowed), and any other value is refused before a run folder or process exists; ffmpeg grabs at `-framerate <maximum>` and writes only the frames it grabbed (`-fps_mode passthrough` from ffmpeg 5.1, `-vsync passthrough` before or when the version is unknown), for Capture Desktop as well; GNOME Wayland records at the maximum rounded up, and Stop keeps at most one of its frames in each 1/maximum slot, with no copy and no resampling, each timed by its own timestamp in the recording; `capture-meta.json` and `capture.json` record the maximum, and the Output channel names it, the passthrough option and the rate achieved. | Test (T-112) |
 
 ---
 
@@ -3305,15 +3305,16 @@ progressively.
 - Acceptance Criteria:
   - `frameFilesInSequence` (src/captureAssemble.ts) keeps only `frame-<n>.png` names and orders them by n,
     comparing digits without leading zeros so no length overflows; equal numbers fall back to the name.
-  - `assembleCaptureFromDir` and the Wayland finalize step (which re-times frames by position) both use it.
+  - `assembleCaptureFromDir` and the Wayland finalize step (which gives each frame, in order, the time ffmpeg
+    listed for it) both use it.
   - A capture folder holding `frame-99998.png` to `frame-100001.png` assembles in that order with `index`
     0 to 3 and `tMs` 0, 1000, 2000, 3000.
-  - A Wayland finalize whose recording decodes to `frame-99998.png` to `frame-100001.png` gives them
-    modification times 1/12 s apart in that order.
+  - A Wayland finalize whose recording decodes to `frame-99998.png` to `frame-100001.png`, listed at 0, 0.1,
+    0.35 and 0.4 s, gives them those modification times in that order.
 - Verification: `node test/extension-activation.mjs` (T-107). With the text sort restored, the same test
   fails with `frame-100000.png@0, frame-100001.png@1000, frame-99998.png@-2000, frame-99999.png@-1000`,
-  and with the text sort restored in the Wayland finalize step the frame times come out
-  `0.0, 83.3, -166.7, -83.3` ms.
+  and with the text sort restored in the Wayland finalize step frames 99,998 to 100,001 come out at
+  `0.0, 50.0, -350.0, -250.0` ms after the first instead of 0, 100, 350 and 400 ms.
 
 ### LBA-REQ-108: Captures go to a configured drive that is checked first
 
@@ -3724,15 +3725,35 @@ progressively.
     release number. Capture Desktop takes the same option, and its rate stays one frame every
     `desktopCaptureIntervalSeconds`.
   - On GNOME Wayland the recorder takes a whole frame rate, so it records at the maximum rounded up (13 for
-    12.5, 2 for 1.3), and Stop takes the frames from the video at the maximum (`fps=<maximum>`) and times
-    them 1/maximum apart.
+    12.5, 2 for 1.3). GNOME records only when the screen changes, so a recording can be slower than the
+    maximum or have gaps. Stop selects the recording's frames and never resamples them: it keeps the first
+    frame in each 1/maximum slot of the recording's own timestamps, with the slots centred on multiples of
+    1/maximum (`select` on `round(t*<maximum>)`, so a recording at the maximum keeps every frame even when
+    its timestamps jitter), and writes them with the passthrough option, so no frame is a copy and a gap
+    stays a gap. ffmpeg runs in the run folder and lists the time of each frame it keeps in
+    `wayland-frame-times.txt`; Stop reads that list, removes it, and gives each frame, in number order, its
+    listed time after the start. A frame with no time (`NOPTS`), or a number of frames other than the
+    number of times, fails the capture. Taking the frames with `fps=<maximum>` instead, as before PR #11,
+    added copies whenever the recording was slower than the maximum, and timing them by position reported
+    the maximum as the rate achieved.
+    Centred slots keep at most one frame per slot, so a recording of T seconds gives at most T x maximum + 1
+    frames, the same bound as slots that start at multiples of 1/maximum (`floor`). The last frame can come
+    up to half a slot before its slot's centre, so over a short recording the rate achieved reads slightly
+    above the maximum: 12.61 for 12.5 and 12.1 for 12 over 4 seconds of a 30 fps recording.
+    In Windows Sandbox, a real ffmpeg (9.1, the gyan.dev essentials build) ran these arguments on 4-second
+    synthetic recordings (`test/fixtures/capture-fps/wayland-probe.json`). Of a steady 30 fps recording it
+    kept all 120 frames at a maximum of 60 or 30, 51 at 12.5 and 49 at 12. Of a 30 fps recording with no
+    frame between 1 and 2 seconds, it kept all 89 at 60 and 39 at 12.5, with the gap kept (1.1 seconds).
+    Of recordings at 12 and 13 fps whose timestamps are jittered by up to 6 ms, at a maximum equal to
+    their rate, it kept every frame (48 of 48 and 52 of 52), where `floor` slots keep 32 and 48. Every
+    kept frame was a distinct image with its own listed time, and the times matched the slot rule.
   - `capture-meta.json` records the maximum as `framesPerSecond`, which `capture.json` keeps as `fps`. The
     Output channel names the maximum and the passthrough option when the capture starts, and when it stops
     the rate achieved, (frames - 1) * 1000 / (last `tMs` - first `tMs`) with two decimals ("rate unknown"
     below two frames or with no time between them), beside the maximum. The start message tells the
     operator the capture takes up to the maximum, as many frames as the computer takes in.
 - Verification: `node test/capture-platform.mjs` and `node test/extension-activation.mjs` (T-112).
-  Thirty-three mutants each fail a check: refusing a maximum of exactly 1, dropping the minimum, putting
+  Forty-seven mutants each fail a check: refusing a maximum of exactly 1, dropping the minimum, putting
   back a ceiling of 30, reading a recorded launch maximum through the local-model loop's 30 fps limit or
   the loop's rate without it, accepting only whole numbers, accepting infinity or NaN, a default other than
   12, picking `-fps_mode` for 5.0 or `-vsync` for 6.x, ignoring an `n` prefix or a banner before the
@@ -3740,8 +3761,13 @@ progressively.
   the version probe or the validation, reading no version text, counting the rate over a zero interval or
   over every frame instead of every interval, rounding GNOME's rate down or not validating it, a fixed
   `-framerate 12` or an unvalidated one, not recording the maximum, a GNOME recorder at the default rate,
-  taking or timing Wayland frames at 12, and leaving the maximum, the option or the achieved rate out of
-  the Output or the start message.
+  taking Wayland frames at 12 or timing them by position, ordering them by name, running ffmpeg outside the
+  run folder, keeping the list of times, not comparing the number of frames with the number of times, a
+  fixed `-vsync` or no passthrough option in the Wayland step, resampling with `fps=<maximum>`, keeping
+  frames 1/maximum apart instead of one per slot, slots that are not centred, dropping the passthrough
+  option or the list of times from the extraction arguments, not validating its maximum, accepting a frame
+  with no time or reading only the first time, and leaving the maximum, the option or the achieved rate
+  out of the Output or the start message.
 
 ## Traceability (requirement → architecture view / test)
 

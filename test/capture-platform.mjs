@@ -29,6 +29,8 @@ const {
   labviewCandidatesForPlatform,
   linuxSamplerScript,
   parseX11DisplaySize,
+  waylandFrameExtractionArgs,
+  waylandFrameTimes,
   x11DisplayForCapture,
 } = capturePlatform;
 
@@ -119,6 +121,17 @@ assert.match(gnomeScreencastScript(1.3), /framerate: new GLib\.Variant\("i", 2\)
 assert.match(gnomeScreencastScript(60.5), /framerate: new GLib\.Variant\("i", 61\)/);
 assert.match(gnomeScreencastScript(), /framerate: new GLib\.Variant\("i", 12\)/);
 assert.throws(() => gnomeScreencastScript(0.5), /captureMaxFps/);
+// The GNOME recording's frames are selected, never resampled: the first in each 1/maximum slot, written with passthrough.
+assert.deepEqual(waylandFrameExtractionArgs('/run/visible-desktop.mp4', '/run/frame-%05d.png', 12.5, ['-fps_mode', 'passthrough']), [
+  '-nostdin', '-hide_banner', '-loglevel', 'error', '-i', '/run/visible-desktop.mp4',
+  '-vf', "select='isnan(prev_selected_t)+gt(round(t*12.5),round(prev_selected_t*12.5))',metadata=mode=add:key=lba_frame:value=1,metadata=mode=print:key=lba_frame:file=wayland-frame-times.txt",
+  '-fps_mode', 'passthrough', '/run/frame-%05d.png',
+]);
+assert.deepEqual(waylandFrameExtractionArgs('v.mp4', 'f-%05d.png', 60, ['-vsync', 'passthrough']).slice(-3), ['-vsync', 'passthrough', 'f-%05d.png']);
+assert.throws(() => waylandFrameExtractionArgs('v.mp4', 'f-%05d.png', 0.5, ['-vsync', 'passthrough']), /captureMaxFps/);
+assert.deepEqual(waylandFrameTimes('frame:0    pts:0       pts_time:0\nlba_frame=1\nframe:1    pts:2560    pts_time:0.2\r\nlba_frame=1\r\nframe:12   pts:131072  pts_time:10.24\nlba_frame=1\n'), [0, 0.2, 10.24]);
+assert.deepEqual(waylandFrameTimes(''), []);
+assert.throws(() => waylandFrameTimes('frame:0    pts:NOPTS   pts_time:NOPTS\nlba_frame=1\n'), /^Error: ffmpeg listed a frame of the GNOME recording with no time \(NOPTS\)$/);
 assert.equal(captureFpsOf({ workload: 'labview-launch', framesPerSecond: 12.5 }), 12.5);
 assert.equal(captureFpsOf({ workload: 'labview-launch', framesPerSecond: 240 }), 240);
 assert.throws(() => captureFpsOf({ workload: 'labview-launch', framesPerSecond: 0.5 }), /captureMaxFps/);

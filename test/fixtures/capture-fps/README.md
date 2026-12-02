@@ -31,3 +31,51 @@ What it shows:
 
 `test/capture-platform.mjs` checks that `achievedFramesPerSecond` reproduces each case's `achievedFps` from its
 arrivals.
+
+## GNOME Wayland: one frame per slot, no copy (`wayland-probe.json`)
+
+`wayland-probe.json` comes from `wayland-probe.mjs`. That script ran the extension's exact GNOME-recording
+extraction arguments (`waylandFrameExtractionArgs`) through a real ffmpeg 9.1 (the gyan.dev essentials build,
+so `-fps_mode passthrough`) in Windows Sandbox on 2026-12-02. The inputs are 4-second synthetic recordings
+(`testsrc2`, no desktop) shaped like GNOME's: a steady 30 fps, 30 fps with no frame between 1 and 2 s, and 12
+and 13 fps with timestamps jittered by up to 6 ms. Run it again with
+`npm run compile && node test/fixtures/capture-fps/wayland-probe.mjs`. Set `FFMPEG_BIN` to use another ffmpeg.
+
+Each entry of `report` records:
+
+- `source` and `maxFps`: the recording and the requested maximum.
+- `sourceFrames`: frames in the recording, read with ffprobe.
+- `kept`: PNGs ffmpeg wrote.
+- `timed`: times ffmpeg listed in `wayland-frame-times.txt`.
+- `uniqueImages`: distinct PNGs by SHA-256, so a copy would show as `uniqueImages` < `kept`.
+- `expected`: frames the centred slot rule keeps, computed from ffprobe's frame times.
+- `floorRuleKept`: frames that slots starting at multiples of 1/maximum (`floor(t*<maximum>)`) would keep,
+  computed the same way from ffprobe's times, for comparison.
+- `achievedFps`: (kept − 1) / (last time − first time).
+- `largestGapS`: the longest time between kept frames.
+
+| Recording | Maximum | Frames | Kept | `floor` keeps | Achieved fps | Largest gap (s) |
+|---|---|---|---|---|---|---|
+| steady 30 fps | 60 | 120 | 120 | 120 | 30 | 0.033 |
+| steady 30 fps | 30 | 120 | 120 | 80 | 30 | 0.033 |
+| steady 30 fps | 12.5 | 120 | 51 | 50 | 12.61 | 0.1 |
+| steady 30 fps | 12 | 120 | 49 | 48 | 12.1 | 0.1 |
+| 30 fps, no frame 1–2 s | 60 | 89 | 89 | 89 | 22.18 | 1.067 |
+| 30 fps, no frame 1–2 s | 12.5 | 89 | 39 | 38 | 9.58 | 1.1 |
+| 12 fps, jittered | 12 | 48 | 48 | 32 | 12 | 0.083 |
+| 13 fps, jittered | 12.5 | 52 | 50 | 50 | 12.49 | 0.154 |
+| 13 fps, jittered | 13 | 52 | 52 | 48 | 13 | 0.077 |
+
+What it shows:
+
+- In every case, `kept`, `timed`, `uniqueImages` and `expected` are equal. ffmpeg wrote no copy, listed a time
+  for every frame it kept, and kept exactly what the slot rule says.
+- A recording at or below the maximum keeps every frame, and a gap stays a gap.
+- `floor` slots lose frames when the recording runs at the maximum: a third of the jittered 12 fps
+  recording, and 40 of 120 steady frames at 30, whose six-decimal times (0.033333 s) land just below a slot
+  edge. GNOME records at
+  the maximum rounded up (12 by default), so this is the common case. It is why the slots are centred
+  (`round(t*<maximum>)`).
+- Centred slots keep at most one frame per slot, like `floor`. The last frame can come up to half a slot
+  before its slot's centre, so over 4 seconds the achieved rate reads 12.61 for 12.5 and 12.1 for 12. The
+  longer the capture, the closer it comes to the maximum.
