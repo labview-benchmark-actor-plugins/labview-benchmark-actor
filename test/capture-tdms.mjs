@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // LBA-REQ-110 (#3 slice 3): capture frames as image-only TDMS splits in the wei05 layout, for human review in
 // Measurement Data Viewer. Offline and host-free: a PNG encoder written here feeds the decoder, a TDMS reader written
-// here checks the splits, and the split bytes are pinned to what wei05 `build` wrote for the same frames.
+// here checks the splits, and the split bytes are compared with what wei05 `build` wrote for the same frames
+// (vendored in fixtures/tdms/wei05-golden, because wei05 is a private repository).
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -109,9 +110,10 @@ const samplers = {
   6: (x, y) => [busy(x, y), busy(x + 1, y + 2), (x * 200 + y * 90) & 0xff, (x * y * 17) & 0xff],
 };
 
-// The golden frames: RGBA 5x3 PNGs whose pixels follow this formula. wei05 `build` (svelderrainruiz/wei05
-// Wei05.Merge.Cli, 2026-12) indexed the frames below as one split with these SHA-256 values; the TDMS bytes depend only
-// on the pixels and the capture times, so they do not change with the zlib that encodes the PNGs.
+// The golden frames: RGBA 5x3 PNGs whose pixels follow this formula. wei05 `build` (svelderrainruiz/wei05, private,
+// commit 8ed336f0) indexed the frames below as one split with these SHA-256 values; the TDMS bytes depend only on the
+// pixels and the capture times, so they do not change with the zlib that encodes the PNGs. The input PNGs and the
+// split `build` wrote are vendored in fixtures/tdms/wei05-golden (see its README.md); these pins guard those files.
 const goldenRgba = (seed) => (x, y) => [(seed * 37 + x * 11 + y * 29) & 255, (seed * 53 + x * 3 + y * 7 + 101) & 255, (seed * 19 + x * 23 + y * 5 + 7) & 255, (x * y * 17 + seed) & 255];
 const goldenPng = (seed) => encodePng(5, 3, 6, goldenRgba(seed));
 const GOLDEN = {
@@ -125,6 +127,20 @@ const GOLDEN = {
   ],
   offsets: [170, 400, 630],
 };
+const GOLDEN_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'tdms', 'wei05-golden');
+const goldenJson = JSON.parse(readFileSync(join(GOLDEN_DIR, 'golden.json'), 'utf8'));
+const goldenFile = (file) => readFileSync(join(GOLDEN_DIR, file));
+const goldenInputs = goldenJson.inputs.map((input) => ({ ...input, png: goldenFile(input.file) }));
+const goldenSelectedPngs = goldenInputs.filter((input) => input.selected).map((input) => input.png);
+const goldenSplit = goldenFile(goldenJson.outputs.split.file);
+const goldenIndex = goldenFile(goldenJson.outputs.index.file);
+const firstDifference = (actual, expected) => {
+  for (let i = 0; i < Math.min(actual.length, expected.length); i += 1) {
+    if (actual[i] !== expected[i]) return `byte ${i} is 0x${actual[i].toString(16)}, wei05 wrote 0x${expected[i].toString(16)}`;
+  }
+  return actual.length === expected.length ? 'no byte differs' : `${actual.length} bytes, wei05 wrote ${expected.length}`;
+};
+const assertSameBytes = (actual, expected, message) => assert.ok(actual.equals(expected), `${message} (${firstDifference(actual, expected)})`);
 const SEGMENT_5x3 = 28 + 142 + 60;
 // LBA-REQ-111: a stream header segment for an 8-bit RGBA stream (a lead-in and 176 bytes of metadata, no raw data).
 const STREAM_HEADER_RGBA = 28 + 176;
@@ -227,6 +243,19 @@ try {
     assert.match(message, pattern, `${why} is refused (got ${message})`);
   }
 
+  // ---- The vendored wei05 golden (fixtures/tdms/wei05-golden): pinned bytes, formula pixels, 1 fps selection. ----
+  assert.equal(sha(goldenSplit), GOLDEN.splitSha, 'the vendored split is the one wei05 build wrote');
+  assert.equal(sha(goldenIndex), GOLDEN.indexSha, 'the vendored .tdms_index is the one wei05 build wrote');
+  assert.deepEqual([goldenJson.outputs.split.sha256, goldenJson.outputs.index.sha256], [GOLDEN.splitSha, GOLDEN.indexSha]);
+  assert.deepEqual(goldenInputs.map((input) => [input.seed, sha(input.png), input.png.length]), goldenJson.inputs.map((input) => [input.seed, input.sha256, input.bytes]),
+    'every vendored input PNG matches golden.json');
+  for (const input of goldenInputs) {
+    assert.ok(tdmsMod.decodePngToXrgb(input.png).xrgb.equals(expectedXrgb(5, 3, 6, goldenRgba(input.seed))), `input frame ${input.seed} holds the goldenRgba(${input.seed}) pixels`);
+  }
+  assert.deepEqual(goldenInputs.filter((input) => input.selected).map((input) => [input.seed, input.captureMs]), GOLDEN.frames,
+    'wei05 kept the first frame of each second and left out the frame in the same second as frame 1');
+  assert.deepEqual(goldenJson.indexFrames.map((f) => [f.AbsoluteByteOffset, f.PixelSha256Hex]), GOLDEN.offsets.map((offset, i) => [offset, GOLDEN.pixelSha[i]]));
+
   // ---- TDMS bytes ----
   assert.equal(tdmsMod.tdmsLeadIn('TDSm', 142, 60).toString('hex'),
     '5444536d' + '0e000000' + '68120000' + 'ca00000000000000' + '8e00000000000000',
@@ -238,15 +267,16 @@ try {
     const dir = freshDir();
     const writer = new tdmsMod.TdmsSeriesWriter(dir);
     assert.equal(writer.capBytes, 4294967295, 'a split may grow to 4 GiB - 1 byte (the FAT32 limit) by default');
-    const pngs = GOLDEN.frames.map(([seed]) => goldenPng(seed));
+    const pngs = goldenSelectedPngs;
     const entries = GOLDEN.frames.map(([, ms], i) => writer.append(ms, pngs[i]));
     const manifest = writer.finish();
     const split = join(dir, 'images-00001.tdms');
-    assert.equal(sha(readFileSync(split)), GOLDEN.splitSha, 'the split is byte-identical to the one wei05 build wrote for the same frames');
-    assert.equal(sha(readFileSync(`${split}_index`)), GOLDEN.indexSha, 'the .tdms_index companion is byte-identical to wei05\'s');
+    assertSameBytes(readFileSync(split), goldenSplit, 'the split is byte-identical to the one wei05 build wrote for the same frames');
+    assertSameBytes(readFileSync(`${split}_index`), goldenIndex, 'the .tdms_index companion is byte-identical to wei05\'s');
     assert.deepEqual(entries.map((e) => e.AbsoluteByteOffset), GOLDEN.offsets);
     assert.deepEqual(entries.map((e) => e.PixelSha256Hex), GOLDEN.pixelSha);
     assert.deepEqual(entries.map((e) => e.PngSha256Hex), pngs.map(sha), 'each entry hashes its PNG in uppercase hex');
+    assert.deepEqual(manifest.Frames.map(({ SplitPath, ...entry }) => entry), goldenJson.indexFrames, 'every index.json frame entry equals wei05\'s, apart from the split\'s path');
     assert.deepEqual(Object.keys(manifest), ['NorthStarPath', 'Frames', 'Splits', 'Hits']);
     assert.deepEqual(Object.keys(manifest.Frames[0]),
       ['CaptureMs', 'SplitPath', 'AbsoluteByteOffset', 'ByteLength', 'TdmsValueOffset', 'Width', 'Height', 'PngSha256Hex', 'PixelSha256Hex'],
@@ -308,13 +338,13 @@ try {
     assert.equal(tdmsMod.tdmsStreamDirName(RGBA_5x3), 'stream-2-5x3');
     const dir = freshDir();
     const writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
-    const pngs = GOLDEN.frames.map(([seed]) => goldenPng(seed));
+    const pngs = goldenSelectedPngs;
     const entries = GOLDEN.frames.map(([, ms], i) => writer.append(ms, pngs[i]));
     const manifest = writer.finish();
     const split = join(dir, 'images-00001.tdms');
     const bytes = readFileSync(split);
-    assert.equal(sha(bytes.subarray(STREAM_HEADER_RGBA)), GOLDEN.splitSha, 'after the stream header, the split is byte-identical to the one wei05 build wrote');
-    assert.equal(sha(readFileSync(`${split}_index`).subarray(STREAM_HEADER_RGBA)), GOLDEN.indexSha, 'and so is its .tdms_index companion');
+    assertSameBytes(bytes.subarray(STREAM_HEADER_RGBA), goldenSplit, 'after the stream header, the split is byte-identical to the one wei05 build wrote');
+    assertSameBytes(readFileSync(`${split}_index`).subarray(STREAM_HEADER_RGBA), goldenIndex, 'and so is its .tdms_index companion');
     assert.deepEqual(entries.map((e) => e.AbsoluteByteOffset), GOLDEN.offsets.map((offset) => offset + STREAM_HEADER_RGBA), 'image offsets count the header');
     assert.deepEqual(manifest.Splits.map((s) => [s.ByteSize, s.Sha256Hex]), [[690 + STREAM_HEADER_RGBA, sha(bytes)]], 'the split entry covers the header too');
     const [header, ...images] = readTdms(split);

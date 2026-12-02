@@ -3459,7 +3459,8 @@ progressively.
     and no interlace into XRGB words, and `TdmsSeriesWriter` appends each as one segment holding channel
     `/'Images'/'Frame_<CaptureMs>'` (u32 values, property `NI_ChannelName`) to `images-00001.tdms` and its
     `.tdms_index` in the frame's stream folder under `tdms/` (LBA-REQ-111), byte for byte as wei05 `build`
-    writes them, and rolls over to the next split before one would pass 4,294,967,295 bytes. The stream's
+    writes them (wei05 is private, so `test/fixtures/tdms/wei05-golden` keeps what `build` wrote for synthetic
+    frames), and rolls over to the next split before one would pass 4,294,967,295 bytes. The stream's
     `index.json` lists each frame's capture time, split, byte offset,
     length, width, height, PNG and pixel SHA-256 and each split's size and SHA-256, as wei05 `pull` reads it.
   - Before each frame, the writer refuses one that would leave less free space than

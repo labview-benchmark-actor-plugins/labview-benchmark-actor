@@ -1,6 +1,7 @@
 /**
  * LBA-REQ-110 (#3 slice 3): capture frames as image-only TDMS splits in the wei05 layout
- * (svelderrainruiz/wei05 docs/formats/tdms-layout.md), for human review in Measurement Data Viewer.
+ * (svelderrainruiz/wei05 docs/formats/tdms-layout.md), for human review in Measurement Data Viewer. wei05 is private, so
+ * test/fixtures/tdms/wei05-golden keeps what wei05 `build` wrote for synthetic frames, and its README.md describes the bytes.
  *
  * Every frame is its own segment: group `Images`, one channel `Frame_<captureMs>` of tdsTypeU32 values, one per
  * pixel, each 0x00RRGGBB stored little-endian ([B, G, R, 0] on disk, alpha dropped). A split rolls over before a
