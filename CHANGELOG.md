@@ -49,8 +49,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 - Capture Desktop and Capture LabVIEW Launch stream frames through RAM first: ffmpeg pipes PNG frames into a
   `labviewBenchmarkActor.captureRingMiB` ring (default 256 MiB; the capture needs twice that free), each frame
   keeps its arrival time as its file's modified time, and `frames.jsonl` and `ring.json` record every frame,
-  the ring's peak use and the drive's write rate. A drive that pauses costs ring space, not frames
-  (LBA-REQ-109, #3).
+  the ring's peak use and the drive's write rate. A drive that pauses costs ring space, not frames. Stop
+  fails, after writing the frames already received, when ffmpeg exits with an error or a signal, has to be
+  killed because it did not quit within 4 s, or its output ends inside a frame, and gives the last lines of its
+  stderr or the frame that was cut off. `capture.json`'s
+  dual-packet receipt (`dualPacket`) counts the frames the ring deferred or lost and then says
+  `authoritative: false` instead of claiming every frame arrived (LBA-REQ-109, #3).
 - The same captures write the first frame of each second as TDMS (`images-00001.tdms`, its
   `.tdms_index` and `index.json`, byte for byte in the wei05 layout) on a background thread, for review in
   Measurement Data Viewer; the Output channel prints the file to open. TDMS needs 256 MiB more free RAM, skips
@@ -71,6 +75,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 
 ### Fixed
 
+- Captures past frame 99,999 (8,333 s at 12 fps) keep their frame order. ffmpeg names the next frame
+  `frame-100000.png`, and a text sort put it between `frame-10000.png` and `frame-10001.png`, so in a
+  120,000-frame capture 110,000 frames got the wrong `index` and the frames before the boundary negative
+  `tMs`. `capture.json` and the Wayland finalize step now order frames by their number (LBA-REQ-107, #1).
 - `localModelLoop` local timing with thinking models (#143): "first token" is now the first streamed token of
   any kind (Ollama `message.thinking` included), a new "answer started" cue marks the first content or tool
   call, and tokens/s is output tokens over first token to done on both sides. Before, the local rate was
