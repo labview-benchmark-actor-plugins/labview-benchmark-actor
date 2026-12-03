@@ -104,6 +104,8 @@ ok('LBA-REQ-116: each beacon carries a frameSource when given one, and validate 
   assert.equal(bad({ ...stalled, frames: -1 }), false);
   assert.equal(bad({ ...stalled, frames: 1.5 }), false);
   assert.equal(bad({ ...stalled, lastFrameAt: 5 }), false);
+  assert.equal(bad({ ...stalled, lastFrameAt: 'not a timestamp' }), false);
+  assert.equal(bad({ ...stalled, lastFrameAt: '' }), false);
   assert.equal(bad({ ...stalled, reason: null }), false);
   assert.equal(bad({ ...stalled, state: 'running', reason: null }), true);
   for (const field of ['frames', 'lastFrameAt', 'stallThresholdMs', 'stalls', 'reason', 'exitCode', 'signal', 'stderrTail', 'updatedAt']) {

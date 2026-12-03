@@ -156,7 +156,7 @@ export function validateCaptureStatus(status) {
       if (!Object.hasOwn(fs, field)) errors.push(`frameSource.${field} is required`);
     }
     if (fs.frames !== null && !(Number.isInteger(fs.frames) && fs.frames >= 0)) errors.push('frameSource.frames must be a frame count or null');
-    if (fs.lastFrameAt !== null && typeof fs.lastFrameAt !== 'string') errors.push('frameSource.lastFrameAt must be a time or null');
+    if (fs.lastFrameAt !== null && (typeof fs.lastFrameAt !== 'string' || !Number.isFinite(Date.parse(fs.lastFrameAt)))) errors.push('frameSource.lastFrameAt must be a valid time or null');
     if (fs.stallThresholdMs !== null && !(Number.isFinite(fs.stallThresholdMs) && fs.stallThresholdMs >= 0)) errors.push('frameSource.stallThresholdMs must be a non-negative number or null');
     if (!(Number.isInteger(fs.stalls) && fs.stalls >= 0)) errors.push('frameSource.stalls must be a non-negative integer');
     if (fs.reason !== null && typeof fs.reason !== 'string') errors.push('frameSource.reason must be a string or null');
