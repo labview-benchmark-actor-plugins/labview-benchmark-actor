@@ -134,6 +134,12 @@ assert.deepEqual(waylandFrameExtractionArgs('/run/visible-desktop.mp4', '/run/fr
 ]);
 assert.deepEqual(waylandFrameExtractionArgs('v.mp4', 'f-%05d.png', 60, ['-vsync', 'passthrough']).slice(-3), ['-vsync', 'passthrough', 'f-%05d.png']);
 assert.throws(() => waylandFrameExtractionArgs('v.mp4', 'f-%05d.png', 0.5, ['-vsync', 'passthrough']), /captureMaxFps/);
+// Past the recorder's top (2,147,483,647) every recorded frame is kept: no slot selection, whose t*maximum overflows at 1e308.
+const timedOnly = 'settb=1/1000000,metadata=mode=add:key=lba_frame:value=1,metadata=mode=print:key=lba_frame:file=wayland-frame-times.txt';
+assert.equal(waylandFrameExtractionArgs('v.mp4', 'f-%05d.png', 1e308, ['-vsync', 'passthrough'])[7], timedOnly);
+assert.equal(waylandFrameExtractionArgs('v.mp4', 'f-%05d.png', 2147483647.5, ['-vsync', 'passthrough'])[7], timedOnly);
+assert.equal(waylandFrameExtractionArgs('v.mp4', 'f-%05d.png', 2147483647, ['-vsync', 'passthrough'])[7],
+  `select='isnan(prev_selected_t)+gt(round(t*2147483647),round(prev_selected_t*2147483647))',${timedOnly}`);
 // Each time comes from the integer pts in microseconds: ffmpeg 4.4 prints pts_time to six significant digits, 10000.2 for
 // both of the frames 83 ms apart at 10,000.17 and 10,000.25 s.
 assert.deepEqual(waylandFrameTimes('frame:0    pts:0       pts_time:0\nlba_frame=1\nframe:1    pts:200000  pts_time:0.2\r\nlba_frame=1\r\nframe:12   pts:10240000 pts_time:10.24\nlba_frame=1\n'), [0, 0.2, 10.24]);
