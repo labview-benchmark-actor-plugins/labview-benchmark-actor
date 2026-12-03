@@ -145,7 +145,7 @@ progressively.
 | LBA-REQ-106 | The system shall run one local-model loop without an editor: record a desktop or test-source capture in the extension's format with CPU/RAM and GPU samples, send a prompt to a local Ollama model through the MCP bridge, mark prompt sent, first token, response done and the GPU edges, export a clip around them, and print one metadata-only receipt. | The operator needs to see what a local model does to the GPU and the screen in one command on the machine that holds the screen, Windows first, without VS Code (#134 slice 4). | `node out/mcp/localModelLoop.js` writes `run-<uuid>/capture.json` with the extension's frames, samples and markers, three loop cues and the automatic GPU cues, `clips/clip-<from>-<to>.mp4` from the earliest of prompt sent and the first GPU cue minus 1 s to response done plus 1 s, and one JSON receipt; each prerequisite failure has its own message and exit code. | Host-free argument, planning, Ollama-stream, cue-order and receipt fixtures in `npm test`; a real run with a local Ollama, nvidia-smi and ffmpeg is recorded on the PR. |
 | LBA-REQ-107 | The system shall order a capture's frames by the number in `frame-<n>.png`, never by the file name. | ffmpeg's `frame-%05d.png` is a minimum width, so frame 100,000 (8,333.25 s at 12 fps) is `frame-100000.png`; a text sort puts it before `frame-99998.png` and gives every later frame the wrong index and earlier frames negative `tMs` (#1). | A capture folder holding `frame-99998.png` to `frame-100001.png` assembles in that order with `index` 0 to 3 and rising `tMs`; other names are skipped and equal numbers fall back to the name. | Test (T-107) |
 | LBA-REQ-108 | The extension shall write every capture's run folder under the configured capture storage root and refuse to start a capture when that root is missing, not writable or short of free space. | The operator records to a drive he chooses (for example a USB drive at `D:`) instead of the extension's global storage on the system drive, and a long capture can fill a drive, so the check runs before LabVIEW, ffmpeg or the sampler start (#3). | `labviewBenchmarkActor.captureStorageRoot` (absolute; empty keeps the global storage) receives `captures/run-<uuid>/`, and the correlator, clip export and MCP capture tools read the same folder; a missing configured root (never created), a file, an unwritable folder or less free space than `labviewBenchmarkActor.captureMinFreeGiB` (default 50) refuses the capture with the path and both numbers, leaving no run folder and starting no process. | Test (T-108) |
-| LBA-REQ-109 | The extension shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind. | Frames are produced at the rate the host ingests, up to `captureMaxFps` (default 12, LBA-REQ-112), whatever the drive does; a USB drive that stalls for a moment must cost ring space, not frames or timing, and the mprr zero-copy ring (ADR-0005) is the store that absorbs it before the TDMS drain of #3. | ffmpeg pipes PNG frames into one preallocated `labviewBenchmarkActor.captureRingMiB` ring (default 256, admitted only when free RAM is at least twice the ring); each frame is stamped with its arrival time and written from the ring to its file, which keeps that time as its mtime; a frame that does not fit is kept as a short packet in `frames.jsonl` with no file; each packet reaches `frames.jsonl` as soon as its frame is written or deferred, with a bounded number waiting in RAM; stop waits for the recorder to close and for the drain, writes `ring.json`, and fails when the drive, the stream or the recorder did. | Test (T-109) |
+| LBA-REQ-109 | The extension shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's time (LBA-REQ-117) even when the drive falls behind. | Frames are produced at the rate the host ingests, up to `captureMaxFps` (default 12, LBA-REQ-112), whatever the drive does; a USB drive that stalls for a moment must cost ring space, not frames or timing, and the mprr zero-copy ring (ADR-0005) is the store that absorbs it before the TDMS drain of #3. | ffmpeg pipes PNG frames into one preallocated `labviewBenchmarkActor.captureRingMiB` ring (default 256, admitted only when free RAM is at least twice the ring); each frame is stamped with its time (LBA-REQ-117) and its arrival tick and written from the ring to its file, which keeps that time as its mtime; a frame that does not fit is kept as a short packet in `frames.jsonl` with no file; each packet reaches `frames.jsonl` as soon as its frame is written or deferred, with a bounded number waiting in RAM; stop waits for the recorder to close and for the drain, writes `ring.json`, and fails when the drive, the stream or the recorder did. | Test (T-109) |
 | LBA-REQ-110 | The extension shall write the first frame of each second of every desktop and LabVIEW-launch capture from the RAM ring into a TDMS image series in the run folder, in the wei05 layout, without ever slowing the ring or the PNG capture. | The operator reviews captures as TDMS in Measurement Data Viewer (`wovalab.tdms-viewer`), and converting after the capture with wei05 `build` doubles the work and the wait (#3 slice 3). | With `labviewBenchmarkActor.captureTdms` on (default), a worker thread writes each stream's `images-00001.tdms` and `.tdms_index`, whose image segments and their index entries are byte for byte what wei05 `build` writes (LBA-REQ-111), and its `index.json` in the wei05 layout that `pull` reads; admission keeps 256 MiB of RAM for it; a busy worker skips frames instead of holding the ring; low space, an unsupported PNG or a dead worker stops TDMS with a warning and the capture goes on, and a dead worker's series are recovered from their journals; stop writes `tdms.json` and names the split to open in Measurement Data Viewer. | Test (T-110) |
 | LBA-REQ-111 | The extension shall separate the frames of every desktop and LabVIEW-launch capture into streams by PNG format and announce each stream with a short header before its first frame, in `frames.jsonl` and at the start of every TDMS split of that stream. | A capture can change resolution while it runs, and a viewer that depends on the resolution for display must know it before it reads an image (#3, operator steer). | Size, bit depth, colour type and interlace each start a new stream and a format seen before rejoins its stream; `frames.jsonl` holds each stream's header before its first packet and `ring.json` counts each stream; each stream has its own TDMS series in `tdms/stream-<n>-<W>x<H>/`, and every split starts with a metadata-only segment setting `Stream`, `Width`, `Height`, `PixelFormat` and `SourceFormat` on group `Images`, followed by image segments byte for byte as wei05 `build` writes them; the Output channel names each stream's split. | Test (T-111) |
 | LBA-REQ-112 | The extension shall take as many frames of a LabVIEW-launch capture as the host ingests, up to the maximum frame rate set in `labviewBenchmarkActor.captureMaxFps`, and write no copy of a frame to reach that rate. | A fixed 12 fps made ffmpeg pad a slow host's capture with copies of frames, which cost the ring, the drive and TDMS without adding information, and gave the operator no way to keep the capture from starving the workload it measures (#8, operator steer). | `captureMaxFps` is a number of at least 1 with no upper limit (default 12; fractions such as 12.5 and 1.3 allowed), and any other value is refused before a run folder or process exists; ffmpeg grabs at `-framerate <maximum>` and writes only the frames it grabbed (`-fps_mode passthrough` from ffmpeg 5.1, `-vsync passthrough` before or when the version is unknown), for Capture Desktop as well; GNOME Wayland records at the maximum rounded up, and Stop keeps at most one of its frames in each 1/maximum slot, with no copy and no resampling, each timed by its own timestamp in the recording; `capture-meta.json` and `capture.json` record the maximum, and the Output channel names it, the passthrough option and the rate achieved. | Test (T-112) |
@@ -153,6 +153,7 @@ progressively.
 | LBA-REQ-114 | The extension shall add a frame-correlator marker only when the user asks for one, at the frame under the reference line, with the label the user typed. | A click on the timeline put a marker where the pointer was, with no label, and the field's double-click wrote two in 1.6.7; the person reviewing a capture places a marker on purpose and names it (#10). | The **Add marker** button, Enter in the label field, and M while the field does not have focus each add one `user-marker` at the reference-line frame, with that frame's `tMs` and image; the label is trimmed and at most 80 characters (the `validateMarkerLabel` check that agent cues use), a longer one is refused, and the field shows the characters left and clears after each marker; the host answers each add, and a marker `capture.json` did not store (it could not be read or written, the label was refused, or it holds an exact twin) leaves the page, with its label back in an empty field and a message saying why; while the field has focus every key edits the field only; a click, drag or double-click on the timeline only moves the reference line; markers stored as `user-click` stay readable. | Test (T-114) |
 | LBA-REQ-115 | The extension shall let the user remove any marker of a capture, from the frame correlator with Undo or from a capture on disk, and let an agent remove one marker through MCP. | Nothing removed a marker: a stray click or a 1.6.7 double-click twin stayed in `capture.json` and in every clip, and an agent could not take back its own cue (#10). | The correlator lists every marker in time order (frame, time, kind, label, ×), twins as separate rows; a row or a pin selects its marker; ×, Delete and Backspace remove the selected marker at once and offer Undo; Undo and Ctrl+Z put back the latest removal first, with its id, label and place in `capture.json`, once the host has stored it again; an Undo the host could not store leaves the marker removed, says why and can be tried again; [ and ] go to the previous and next marker; the host removes the first stored marker with the same `id`, `kind`, `instantMs` and `frameIndex`, leaves `capture.json` unchanged when none matches, and names each removal and restore in the Output channel; **Remove Capture Markers…** lists the markers of the latest or a picked capture with exact twins preselected and removes the chosen ones in one write, or nothing when the markers changed while the pick was open; the MCP tool `remove_capture_marker` removes one marker by `id` or `markerIndex` and refuses an id that several markers have. | Test (T-115) |
 | LBA-REQ-116 | The extension shall tell the user and record in `capture-status.json` when a capture's frame source stops or stops delivering frames, with the reason, the time of the last frame and the frame count. | ffmpeg that exited during a capture was only named in the Output channel, so nobody waiting on the capture knew that it had stopped taking frames, and a recorder that stops sending frames without exiting said nothing at all (#17, upstream #146). | A recorder that exits before Stop is named with its exit code or signal and the last lines of its stderr in the Output channel and in one warning, `capture-status.json` gets `frameSource` with state `stopped`, the reason, `lastFrameAt` and `frames`, the recorder is not restarted and Stop assembles the frames it sent; on the ffmpeg ring path no frame for longer than the larger of 5 s and 10 frame periods marks the source `stalled` with one warning and an Output line, and the next frame marks it `running` again; while capturing, `frames` and `lastFrameAt` are rewritten at most once a second and only when they changed, never once per frame; GNOME Wayland reports only an exit. | Test (T-116) |
+| LBA-REQ-117 | The extension shall time each frame that ffmpeg records for a desktop or LabVIEW-launch capture by when ffmpeg grabbed it and, from the first grab time it cannot trust, by each frame's arrival for the rest of the capture, recording which clock it used and why. | A frame was timed when its PNG finished arriving on ffmpeg's stdout, behind ffmpeg's encode pipeline, so every frame, marker and frame-to-resource alignment was late by 0.35 to 0.9 s at a 12 fps maximum (the operator's 1.6.7 capture with a DETT trace: event → redraw p50 566.7 ms, p95 868.2 ms), while gdigrab and x11grab already stamp each frame with the wall clock when they grab it (#19). | When `<ffmpeg> -hide_banner -h filter=metadata` lists `direct`, ffmpeg runs in the run folder with `-copyts`, a metadata filter that lists each frame's grab time in `frame-grab-times.txt` and `-enc_time_base 1/1000000`, and each frame's packet `epochMs`, stream header, mtime, TDMS time and `capture.json` `tMs` follow that grab time; a grab time not listed when its frame arrives, not finite, equal to or earlier than the previous frame's, more than 50 ms after the wall clock or older than 60 s plus two frame periods times that frame and every later one by its arrival, with one Output line; `capture-meta.json` and `capture.json` `meta` record `frameClock` (`recorder`, `arrival`, or `recording` on GNOME Wayland) and, for `arrival`, the reason and the first frame; with a painted clock in the offline Windows Sandbox, frame time − painted time has p50 within ±20 ms and p95 of its absolute value at most 40 ms. | Test (T-117) |
 
 ---
 
@@ -3365,7 +3366,7 @@ progressively.
 
 - Status: Proven
 - Area: Actor / run-result (capture storage)
-- Statement: The extension shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's arrival time even when the drive falls behind.
+- Statement: The extension shall stream every desktop and LabVIEW-launch capture through a fixed-size RAM ring before its frames reach the capture storage root, keeping every frame's time (LBA-REQ-117) even when the drive falls behind.
 - Rationale: Allocated from LBA-SYS-REQ-003 and LBA-SYS-REQ-004 of the [SyRS](./syrs.md).
   ffmpeg wrote each frame straight to the drive, so a drive that stalls (a USB drive at `D:`,
   antivirus, a full write cache) stalled ffmpeg and the frame times with it. The mprr design (ADR-0005,
@@ -3390,17 +3391,19 @@ progressively.
     (a bad signature or chunk length) stops the ring taking frames: the whole frames before the bad bytes,
     even in the same read, are kept and written, and stop fails with the number of frames taken.
   - Each frame is copied once into the ring and gets a short packet: `frameIndex`, `file`
-    (`frame-%05d.png`), `timingTicks64` (100 ns ticks of a monotonic clock) and `epochMs` (the arrival of the
-    frame's last byte on that clock, anchored to the wall clock at start).
+    (`frame-%05d.png`), `timingTicks64` (100 ns ticks of a monotonic clock at the arrival of the frame's
+    last byte, which orders the frames and times the drain) and `epochMs` (the frame's time: when ffmpeg
+    grabbed it, per LBA-REQ-117, or else its arrival on that clock, anchored to the wall clock at start). A
+    stream's header carries its first frame's time as `firstEpochMs`.
   - A drain writes the oldest frame from the ring (a view; one more copy only when the frame wraps the end
-    of the ring) to `<file>.tmp`, sets its mtime to `epochMs` and renames it, so frame assembly reads the
-    same times as before. The frame's ring bytes are released only after that write succeeds. A wrap copy that
+    of the ring) to `<file>.tmp`, sets its mtime to `epochMs` and renames it, so frame assembly reads each
+    frame's time from its file. The frame's ring bytes are released only after that write succeeds. A wrap copy that
     finds no RAM fails the drain like a failed write: it is reported once, and Stop says why and how many frames
     held in RAM were not written.
   - A frame that does not fit in the free part of the ring is deferred: its bytes are dropped, its short
     packet stays in `frames.jsonl` with `"file": null, "deferred": "ring-full"`, and numbering goes on, so
-    the gap is ordered by LBA-REQ-107. Assembly keeps every frame after the gap at its arrival time, and a
-    clip across the gap shows the frame before it until the next frame arrived.
+    the gap is ordered by LBA-REQ-107. Assembly keeps every frame after the gap at its time, and a
+    clip across the gap shows the frame before it until the next frame's time.
   - `capture.json` still lists one frame per PNG, with `index` its position, but its dual-packet receipt
     (`dualPacket`) covers every short packet in `frames.jsonl`, in frame order: a frame whose packet has
     `"file": null` is a `missing-long-payload`, so the receipt says `authoritative: false` and
@@ -3437,7 +3440,7 @@ progressively.
   reporting that kill as an exit in `recorderExitFailure` or in Stop, dropping a killed ffmpeg's stderr,
   checking the GNOME Shell recorder's exit code, letting output that ends inside a frame pass, also reporting
   a stream refused inside a frame as cut off, naming the frame before the cut one,
-  assembling only the frames before a gap, timing a clip by the frame rate instead of the arrival times, and,
+  assembling only the frames before a gap, timing a clip by the frame rate instead of the frames' times, and,
   in the dual-packet receipt, leaving out the frames without a PNG, reading none from `frames.jsonl`,
   counting written frames or frame 0 from it, numbering by frame number instead of position, not sorting,
   and counting a frame twice or as both written and missing.
@@ -4241,6 +4244,100 @@ progressively.
   passing Stop, a Wayland recorder timed, a desktop capture timed at the maximum frame rate or a launch at
   the desktop interval, the GNOME Shell recorder's stderr dropped, and the self-test accepting a wrong
   state, a stall without a reason or a null `frameSource`.
+
+### LBA-REQ-117: Each frame is timed when ffmpeg grabbed it
+
+- Status: Proven
+- Area: Actor / run-result (capture timing)
+- Statement: The extension shall time each frame that ffmpeg records for a desktop or LabVIEW-launch capture by when ffmpeg grabbed it and, from the first grab time it cannot trust, by each frame's arrival for the rest of the capture, recording which clock it used and why.
+- Rationale: A frame was timed when its PNG finished arriving on ffmpeg's stdout (LBA-REQ-109 kept "every
+  frame's arrival time"). ffmpeg holds several frames between grabbing the screen and writing a PNG, and
+  encoding a large desktop as PNG is slow, so every frame, every marker and every frame-to-resource
+  alignment was late by the depth of that pipeline. The operator's 1.6.7 capture with a Desktop Execution
+  Trace Toolkit trace (Windows, gdigrab, two monitors, 12 fps maximum, 2,273 frames over 189.28 s) showed a
+  DETT event's redraw first in a frame 566.7 ms later at p50 (868.2 ms at p95, 903.9 ms at most), and a new
+  second on the taskbar clock 539.7 ms after the second boundary (630.3 ms at p95). A painted clock in the
+  offline Windows Sandbox put the arrival 685 ms after the screen at p50. gdigrab and x11grab already stamp
+  each frame with the wall clock when they grab it (`av_gettime()`, in microseconds), as the GPU series is
+  timed by its source's `timestamp` column, not by its arrival (#19).
+- Acceptance Criteria:
+  - Support: Capture Desktop and Capture LabVIEW Launch on Windows and Xorg run
+    `<ffmpeg> -hide_banner -h filter=metadata` (`ffmpegMetadataFilterHelpText`, src/captureHost.ts) at the
+    start, and list grab times only when it lists the metadata filter's `direct` option
+    (`ffmpegFrameGrabTimesSupported`, src/capturePlatform.ts; ffmpeg 4.3 added it). Otherwise ffmpeg gets
+    the arguments it had and every frame is timed by its arrival, for the reason `this ffmpeg cannot list
+    the time it grabs each frame (its metadata filter has no direct option, which ffmpeg 4.3 added)`, or,
+    when the probe printed nothing within its 5 s (a first start can take longer while a new binary is
+    scanned), `ffmpeg did not say whether it can list the time it grabs each frame (-hide_banner -h
+    filter=metadata printed nothing within 5 s)`.
+  - Arguments: with support, `ffmpegPipeCaptureArgsForPlatform` adds `-copyts -vf
+    settb=1/1000000,metadata=mode=add:key=lba_frame:value=1,metadata=mode=print:key=lba_frame:direct=1:file=frame-grab-times.txt
+    -enc_time_base 1/1000000` after the passthrough option and before `-f image2pipe`; without support the
+    arguments are what they were, byte for byte. `-copyts` keeps the grabber's wall-clock timestamps, the
+    filter prints each frame's timestamp as it passes, and `-enc_time_base` keeps two frames grabbed in the
+    same 1/maximum slot from logging "non monotonically increasing dts". ffmpeg runs in the run folder, so
+    `frame-grab-times.txt` (`FRAME_GRAB_TIMES_FILE`) lands there and the filter needs no path escaping; a
+    configured `ffmpegPath` with a folder in it is already made absolute (LBA-REQ-112).
+  - The list: `FrameGrabTimesReader` (src/frameGrabTimes.ts) reads `frame-grab-times.txt` from where it
+    stopped, keeps a partial last line for the next read, takes the `frame:N pts:P` lines and skips the
+    others, ignores a line longer than 1 KiB, and keeps no entry for a frame already passed, so its memory
+    stays bounded however long the capture. `P` is the grab time in integer microseconds; the printed
+    `pts_time` has too few digits and is not read, and a `NOPTS` time is not a time.
+  - Trust: `FrameGrabStamper` times ring frame k (from 1) by the listed frame k-1's `P` / 1000 when, as the
+    frame arrives, that time is listed, finite, later than the previous frame's time (gdigrab and x11grab read
+    the wall clock in microseconds before each copy of the screen, so two frames never share one, and a time
+    equal to the previous frame's is refused as `the frame's grab time equals the previous frame's`), at most
+    50 ms (`FRAME_GRAB_MAX_AHEAD_MS`) after the wall clock and at most 60 s (`FRAME_GRAB_MAX_AGE_MS`) plus
+    two frame periods before it (`frameGrabMaxAgeMs`; a period is 1 /
+    `captureMaxFps` for a launch and `desktopCaptureIntervalSeconds` for Capture Desktop, whose encoder
+    hands a frame back only when the next one is grabbed). The first frame that fails, or a list that cannot
+    be read, times that frame and every later frame of the capture by its arrival, so a capture never mixes
+    the two clocks, and the Output channel says once `frame times: from frame N on, each frame is timed by
+    its arrival instead of by when ffmpeg grabbed it, because <reason> (LBA-REQ-117)`. The start's Output
+    names the clock and the list, or the reason for arrival times.
+  - Ring: `CaptureRing`'s `frameTime` option gives each frame's time. `publish()` puts it in the frame's
+    short packet as `epochMs` and in a new stream's header as `firstEpochMs`, so the file's mtime, the TDMS
+    time (LBA-REQ-110), `capture.json` `tMs` and the rate achieved (LBA-REQ-112) follow it, while
+    `timingTicks64` stays the arrival tick that orders the frames and times the drain (LBA-REQ-109). A
+    `frameTime` that throws or gives a number that is not finite leaves that frame its arrival.
+  - Record: at Stop, after the ring has written every frame and before assembly, `capture-meta.json`, and
+    through it `capture.json` `meta`, gets `frameClock`: `recorder` for grab times; `arrival` with
+    `frameClockReason` and, after a fallback, the first such frame as `frameClockFallbackFrame`; or
+    `recording` on GNOME Wayland, whose frames Stop already times by the recording's own timestamps after
+    the start (LBA-REQ-112). `frame-grab-times.txt` stays in the run folder as evidence.
+  - Unchanged: the GNOME Wayland path, resource and GPU sample times, the local-model capture loop, whose
+    ffmpeg writes its frames itself, and the frame-source watchdog of LBA-REQ-116, which still counts
+    frames as they arrive.
+- Verification: `node test/frame-grab-times.mjs` (the reader on 16-byte reads, and the stamper on a fake
+  clock), `node test/capture-platform.mjs` (the arguments and the support check) and `node
+  test/extension-activation.mjs` (the ring's `frameTime`, and a fake ffmpeg that lists grab times in its
+  working directory, lists none, lists one ahead of the clock, lists ones over a minute old for Capture
+  Desktop, cannot list them, or prints no help) (T-117). `experiments/mprr-capture-ring/frame-clock`
+  captured a painted clock for 20 s at a 12 fps maximum with a real gdigrab (ffmpeg 8.1.2, 3050x1668) in the
+  offline Windows Sandbox, through the extension's compiled argument builder, ring and stamper: all 239
+  frames were timed by their grab and decoded, frame time − painted time had a p50 of −8.2 ms and a p95 of
+  its absolute value of 25.2 ms (−29.1 to 14.8 ms), against an arrival lag of 830 ms at p50 (610.2 to 952.7
+  ms) in the same run, each mtime was its frame time, and ffmpeg logged no "non monotonically increasing
+  dts" (9 times in 10 s without `-enc_time_base`) and quit with exit 0 at Stop. Sixty-nine mutants each
+  fail a check: in the reader, a line matched other than from its start, a time with a fraction taken, a gap
+  in the list not seen, lines kept once passed, a closed list read, the end of the file never reached, the
+  offset never advanced, a line split between two reads lost, an overlong line's tail taken as a line, never
+  ended or kept whole, and the file left open; in the stamper, frame k timed by listed frame k, the time
+  read in seconds, a frame with no time taken, an equal time taken or said to be earlier, the order
+  unchecked, the previous time forgotten, no slack
+  ahead of the clock, 500 ms of it or a time exactly 50 ms ahead refused, the age unchecked, two minutes of
+  it, its option or its two frame periods ignored or a time exactly at the limit refused, a clock at zero,
+  the fallback not kept, the list left open after it or at close, a throwing Output handler let through,
+  the frame that falls back timed 0 and a state without its reason; in the arguments, any `direct` or one
+  on the first line only taken as support, grab times by default or without the passthrough option, no
+  `-copyts`, `direct=0`, a millisecond encoder or filter time base, the options after `-f image2pipe` and
+  the list under another name; the help of another filter asked or not read; in the ring, the option
+  dropped, the next frame's time asked, the header or the packet left at the arrival, and a time that is
+  not a number kept or a throw let through; and in the extension, support ignored or assumed, the help's
+  answer not kept, an ffmpeg that printed no help said to have no `direct` option or the reverse, ffmpeg
+  run outside the run folder, the ring not timed, the age without its frame periods, a silent fallback, no
+  start line for either clock, the clock not recorded, the list left open at Stop, Wayland recorded as
+  arrival, arrival without its reason, grab times recorded as arrival and a fallback without its frame.
 
 ## Traceability (requirement → architecture view / test)
 

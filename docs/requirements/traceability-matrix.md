@@ -115,7 +115,7 @@
 | LBA-REQ-106 | Local-model loop in one command | Planned | §3.7 Agentic-infrastructure | ADR-0095 | T-106 | 14 |
 | LBA-REQ-107 | Frames keep their numeric order past frame 99,999 | Proven | §3.3 Actor / run-result | — | T-107 | 3 |
 | LBA-REQ-108 | Captures go to a configured drive that is checked first | Proven | §3.3 Actor / run-result | — | T-108 | 6 |
-| LBA-REQ-109 | Captures stream through a RAM ring before the drive | Proven | §3.3 Actor / run-result | — | T-109 | 7 |
+| LBA-REQ-109 | Captures stream through a RAM ring before the drive | Proven | §3.3 Actor / run-result | — | T-109 | 5 |
 | LBA-REQ-110 | Captures write one frame per second as TDMS for Measurement Data Viewer | Proven | §3.3 Actor / run-result | — | T-110 | 8 |
 | LBA-REQ-111 | Capture frames are separated into streams, each announced by a short header | Proven | §3.3 Actor / run-result | — | T-111 | 7 |
 | LBA-REQ-112 | Captures take as many frames as the host ingests, up to a maximum frame rate | Proven | §3.3 Actor / run-result | — | T-112 | 7 |
@@ -123,5 +123,6 @@
 | LBA-REQ-114 | Correlator markers are added on purpose at the reference line, with a label | Proven | §3.7 Agentic-infrastructure | — | T-114 | 8 |
 | LBA-REQ-115 | Correlator markers can be listed, removed and restored | Proven | §3.7 Agentic-infrastructure | — | T-115 | 11 |
 | LBA-REQ-116 | A capture's frame source that stops or stalls is reported | Proven | §3.3 Actor / run-result | — | T-116 | 8 |
+| LBA-REQ-117 | Each frame is timed when ffmpeg grabbed it | Proven | §3.3 Actor / run-result | — | T-117 | 15 |
 
-_Generated for 116 requirements._
+_Generated for 117 requirements._

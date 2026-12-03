@@ -4081,7 +4081,7 @@ check('record-release-agreement-selftested', () => {
   return { helper: 'tools/release-governance/record-release-agreement.mjs', proof: 'records + minimal-diff + no-clobber + empty-seed (both gates pass)' };
 });
 
-// Stage 6 timing check (#20, LBA-REQ-109): the bounded MS-NRBF reader decodes the committed public DETT trace to
+// Stage 6 timing check (#20, LBA-REQ-117): the bounded MS-NRBF reader decodes the committed public DETT trace to
 // its pinned events and refuses every truncation and corruption with a typed error; the streaming tile pass and
 // the crosscheck recover synthetic lags; the CLIs print plain JSON with no path, file name or user name.
 check('dett-timing-selftest', () => {

@@ -8,7 +8,7 @@
 // Usage: npm test   (== npm run compile && node test/extension-activation.mjs)
 
 import Module, { createRequire } from 'node:module';
-import { existsSync, readFileSync, readdirSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, statSync, copyFileSync, chmodSync, utimesSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, statSync, copyFileSync, chmodSync, utimesSync, readlinkSync, realpathSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { basename, dirname, join, posix, relative as relativePath, resolve as resolvePath, sep, win32 } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -1379,7 +1379,8 @@ try {
   }
 
   // LBA-REQ-109 (#3 slice 2): ffmpeg streams PNG frames into a RAM ring; the extension writes each frame to the
-  // drive, stamped with its arrival time, and defers (never corrupts) frames when the ring is full.
+  // drive, stamped with its time (its arrival unless the frameTime option of LBA-REQ-117 says when ffmpeg grabbed it),
+  // and defers (never corrupts) frames when the ring is full.
   {
     const ringMod = require(join(repoRoot, 'out', 'captureRing.js'));
     const platformMod = require(join(repoRoot, 'out', 'capturePlatform.js'));
@@ -1515,7 +1516,7 @@ try {
       assert(packets[2].file === null && packets[2].written === false && packets[2].deferred === 'ring-full' && packets[2].bytes === sized[2].length,
         'the deferred frame keeps its time and size');
       assert(packets.every((p, i) => p.timingTicks64 === String(833_333n * BigInt(i + 1))), 'each packet carries its arrival in 100 ns ticks');
-      assert(written.every((n) => disk.files.get(`frame-0000${n}.png`).epochMs === packets[n - 1].epochMs), 'each frame file is stamped with its arrival time');
+      assert(written.every((n) => disk.files.get(`frame-0000${n}.png`).epochMs === packets[n - 1].epochMs), 'each frame file is stamped with its packet\'s time, here its arrival');
       const ringJson = JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8'));
       assert(ringJson.schema === 'labview-benchmark-actor/capture-ring@1' && summary.framesReceived === 6 && summary.framesWritten === 5
         && summary.framesDeferred === 1 && summary.framesLost === 0 && summary.truncatedTailBytes === 0 && summary.peakUsedBytes <= capacity
@@ -1738,10 +1739,49 @@ try {
           `a recorder that Stop had to kill fails the stop once, as a kill (got ${killedFailure})`);
       }
 
+      // LBA-REQ-117 (#19): with the frameTime option, asked once per frame in order with the frame's arrival, each frame's
+      // time is the one it returns (when ffmpeg grabbed the frame): the packet, its stream's header, the frame file's
+      // mtime and what onFrameWritten hands to TDMS follow it, while timingTicks64 stays the arrival. A time that is not
+      // a number, or a frameTime that throws, leaves that frame at its arrival.
+      const timedDisk = drive();
+      const asked = [];
+      const offered = [];
+      const grabbed = (frameIndex) => 1_600_000_000_000 + frameIndex * 100.25;
+      rmSync(join(ringDir, 'frames.jsonl'), { force: true });
+      const timed = new ringMod.CaptureRing(ringDir, 4096, {
+        clock: clock(),
+        writer: timedDisk.writer,
+        frameTime: (frameIndex, arrivalEpochMs) => {
+          asked.push([frameIndex, arrivalEpochMs]);
+          if (frameIndex === 4) return Number.NaN;
+          if (frameIndex === 5) throw new Error('no grab time');
+          return grabbed(frameIndex);
+        },
+        onFrameWritten: (packet, _bytes, header) => offered.push([packet.frameIndex, packet.epochMs, header.firstEpochMs]),
+      });
+      for (const frame of [sized[0], sized[1], png(7, 12), sized[3], sized[4]]) timed.write(frame);
+      await timed.finish();
+      const arrivedAt = (n) => 1_700_000_000_000 + Number(833_333n * BigInt(n)) / 10_000;
+      const frameTimes = [grabbed(1), grabbed(2), grabbed(3), arrivedAt(4), arrivedAt(5)];
+      const timedRecords = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      const timedPackets = timedRecords.filter((r) => r.record !== 'stream');
+      assert(JSON.stringify(asked) === JSON.stringify([1, 2, 3, 4, 5].map((n) => [n, arrivedAt(n)])),
+        `frameTime is asked once per frame, in order, with the frame's arrival (got ${JSON.stringify(asked)})`);
+      assert(JSON.stringify(timedPackets.map((p) => p.epochMs)) === JSON.stringify(frameTimes)
+        && timedPackets.every((p, i) => p.timingTicks64 === String(833_333n * BigInt(i + 1))),
+        `each packet carries the frame's time, and its arrival in 100 ns ticks (got ${JSON.stringify(timedPackets)})`);
+      assert(JSON.stringify(timedRecords.filter((r) => r.record === 'stream').map((h) => [h.stream, h.firstFrameIndex, h.firstEpochMs])) === JSON.stringify([[0, 1, grabbed(1)], [1, 3, grabbed(3)]])
+        && JSON.stringify(JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8')).streams.map((s) => s.firstEpochMs)) === JSON.stringify([grabbed(1), grabbed(3)]),
+        `each stream starts at its first frame's time (got ${JSON.stringify(timedRecords.filter((r) => r.record === 'stream'))})`);
+      assert([1, 2, 3, 4, 5].every((n) => timedDisk.files.get(`frame-0000${n}.png`)?.epochMs === frameTimes[n - 1]),
+        'each frame file is stamped with the frame\'s time');
+      assert(JSON.stringify(offered) === JSON.stringify([1, 2, 3, 4, 5].map((n) => [n, frameTimes[n - 1], n === 3 ? grabbed(3) : grabbed(1)])),
+        `onFrameWritten, which feeds TDMS, gets each frame at its time (got ${JSON.stringify(offered)})`);
+
       const frameFile = join(ringDir, 'frame-00001.png');
       await ringMod.nodeFrameFileWriter.write(frameFile, sized[0], 1_700_000_123_456.5);
       assert(readFileSync(frameFile).equals(sized[0]) && !existsSync(`${frameFile}.tmp`), 'the drive writer leaves the whole frame and no temporary file');
-      assert(Math.abs(statSync(frameFile).mtimeMs - 1_700_000_123_456.5) < 1, `the frame file's mtime is its arrival time (got ${statSync(frameFile).mtimeMs})`);
+      assert(Math.abs(statSync(frameFile).mtimeMs - 1_700_000_123_456.5) < 1, `the frame file's mtime is the frame's time it is given (got ${statSync(frameFile).mtimeMs})`);
     } finally {
       rmSync(ringDir, { recursive: true, force: true });
     }
@@ -1808,7 +1848,14 @@ try {
       const record = JSON.parse(readFileSync(join(runDir, 'capture.json'), 'utf8'));
       const ringJson = JSON.parse(readFileSync(join(runDir, 'ring.json'), 'utf8'));
       assert(record.frameCount === 2 && ringJson.ringBytes === 16 * MiB && ringJson.framesWritten === 2 && packets.length === 2, 'the capture assembles the frames the ring wrote');
-      assert(packets.every((packet) => Math.abs(statSync(join(runDir, packet.file)).mtimeMs - packet.epochMs) < 1), 'each streamed frame carries its arrival time as its mtime');
+      assert(packets.every((packet) => Math.abs(statSync(join(runDir, packet.file)).mtimeMs - packet.epochMs) < 1), 'each streamed frame carries its packet\'s time as its mtime');
+      // LBA-REQ-117: this ffmpeg (node) prints no metadata filter help, so it has not said it can list grab times: the
+      // frames are timed by their arrival, and capture-meta.json says so and why.
+      const desktopMeta = JSON.parse(readFileSync(join(runDir, 'capture-meta.json'), 'utf8'));
+      const unanswered = 'ffmpeg did not say whether it can list the time it grabs each frame (-hide_banner -h filter=metadata printed nothing within 5 s)';
+      assert(desktopMeta.frameClock === 'arrival' && desktopMeta.frameClockReason === unanswered && record.meta?.frameClock === 'arrival'
+        && record.meta?.frameClockReason === unanswered && !recorder.args.includes('-copyts'),
+        `a desktop capture records that its frames are timed by their arrival, and that ffmpeg did not answer (got ${JSON.stringify(desktopMeta)})`);
 
       // An ffmpeg that fails after sending frames fails the stop with its exit code and stderr, after its frames are on the drive.
       const runsBefore = readdirSync(join(root, 'captures'));
@@ -1872,7 +1919,7 @@ try {
         && JSON.stringify(tdmsJson.streams.map((s) => [s.stream, s.width, s.height, s.frames])) === '[[0,16,16,1],[1,24,24,1]]',
       `each stream writes its first frame as TDMS, in a series of its own (got ${JSON.stringify(tdmsJson)})`);
       assert(tdmsIndex.Frames[0].CaptureMs === Math.floor(packets[0].epochMs) && tdmsIndex.Frames[0].Width === 16 && tdmsIndex.Frames[0].Height === 16
-        && statSync(join(tdmsDir, 'images-00001.tdms')).size === tdmsIndex.Splits[0].ByteSize, 'the TDMS image is the first frame, at its arrival time');
+        && statSync(join(tdmsDir, 'images-00001.tdms')).size === tdmsIndex.Splits[0].ByteSize, 'the TDMS image is the first frame, at the frame\'s time');
       for (const [n, size] of [[0, 16], [1, 24]]) {
         const line = `TDMS: review ${join(runDir, 'tdms', `stream-${n}-${size}x${size}`, 'images-00001.tdms')} (stream ${n}, ${size}x${size}) in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`;
         assert(outputLines.includes(line), `the Output channel names the split of stream ${n} to open in Measurement Data Viewer (got ${JSON.stringify(outputLines.filter((l) => l.startsWith('TDMS')))})`);
@@ -1960,6 +2007,131 @@ try {
         assert(unset.args === '-y -f gdigrab -framerate 12 -i desktop -vsync passthrough -f image2pipe -c:v png pipe:1' && unset.meta.framesPerSecond === 12 && unset.record.fps === 12,
           `with captureMaxFps unset the maximum is 12, and an ffmpeg that names no version takes -vsync (got ${unset.args})`);
         delete configStore.labviewPath;
+      }
+
+      // LBA-REQ-117 (#19): an ffmpeg whose metadata filter has the direct option lists the time it grabbed each frame in
+      // frame-grab-times.txt, in the run folder it runs in, and each frame's time is that grab time. An ffmpeg that
+      // cannot, or a grab time that cannot be trusted when its frame arrives, times the frames by their arrival from
+      // then on; capture-meta.json and capture.json say which clock the frames use and why.
+      {
+        const launchCommand = registered.find((command) => command.id === 'labviewBenchmarkActor.captureLaunch');
+        configStore.labviewPath = process.execPath;
+        configStore.captureMaxFps = 12;
+        const metadataHelp = (direct) => [
+          'Filter metadata',
+          '  Manipulate video frame metadata.',
+          'metadata AVOptions:',
+          '   file              <string>     ..FV....... set file where to print metadata information',
+          ...(direct ? ['   direct            <boolean>    ..FV....... reduce buffering when printing to user-set file or pipe (default false)'] : []),
+          '',
+        ].join('\n');
+        // What ffmpeg lists for frames grabbed at these epoch milliseconds: from frame 0, an integer pts in microseconds.
+        const grabList = (times) => times.map((ms, k) => `frame:${String(k).padEnd(4)} pts:${String(ms * 1000).padEnd(7)} pts_time:${(ms / 1000).toFixed(6)}\nlba_frame=1\n`).join('');
+        const timedLaunch = async ({ direct, listed, capture = launchCommand }) => {
+          spawnSyncHandler = (command, args, options) => {
+            if (args?.[0] === '-version') return { stdout: 'ffmpeg version 8.1.2-full_build-www.gyan.dev Copyright (c) 2000-2025 the FFmpeg developers\n', stderr: '', status: 0 };
+            if (args?.includes('filter=metadata')) return { stdout: metadataHelp(direct), stderr: '', status: 0 };
+            return realChildProcess.spawnSync(command, args, options);
+          };
+          const before = runs();
+          const spawnsBefore = spawnCalls.length;
+          const linesBefore = outputLines.length;
+          pipeChunks = [png(15, 16), png(16, 16), png(17, 16)];
+          try {
+            await capture.handler();
+          } finally {
+            pipeChunks = [];
+            spawnSyncHandler = (...args) => realChildProcess.spawnSync(...args);
+          }
+          const dir = join(root, 'captures', [...runs()].find((name) => !before.has(name)));
+          const recorder = spawnCalls.slice(spawnsBefore).find((call) => call.args?.includes('gdigrab'));
+          // This ffmpeg sends its frames when Stop asks it to quit; it lists their grab times before, as ffmpeg does.
+          const grabMs = listed?.();
+          if (grabMs) writeFileSync(join(recorder.opts.cwd, 'frame-grab-times.txt'), grabList(grabMs));
+          writeFileSync(join(dir, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+          const stopAt = Date.now();
+          await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+          return {
+            dir,
+            recorder,
+            grabMs,
+            stopAt,
+            packets: readFileSync(join(dir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((r) => r.record !== 'stream'),
+            mtimes: [1, 2, 3].map((n) => statSync(join(dir, `frame-0000${n}.png`)).mtimeMs),
+            meta: JSON.parse(readFileSync(join(dir, 'capture-meta.json'), 'utf8')),
+            record: JSON.parse(readFileSync(join(dir, 'capture.json'), 'utf8')),
+            lines: outputLines.slice(linesBefore),
+          };
+        };
+        const grabArgs = '-copyts -vf settb=1/1000000,metadata=mode=add:key=lba_frame:value=1,metadata=mode=print:key=lba_frame:direct=1:file=frame-grab-times.txt -enc_time_base 1/1000000';
+        const frameTimeLines = (run) => JSON.stringify(run.lines.filter((line) => /^(frame times|capture stopped)/.test(line)));
+        try {
+          // Three frames grabbed 83 ms apart, the first 3 s before they reach the extension.
+          const grabbed = await timedLaunch({ direct: true, listed: () => { const first = Date.now() - 3000; return [first, first + 83, first + 166]; } });
+          assert(grabbed.recorder.args.join(' ') === `-y -f gdigrab -framerate 12 -i desktop -fps_mode passthrough ${grabArgs} -f image2pipe -c:v png pipe:1`
+            && grabbed.recorder.opts.cwd === grabbed.dir,
+            `an ffmpeg that can list grab times lists them in the run folder it runs in (got ${grabbed.recorder.args.join(' ')} in ${grabbed.recorder.opts.cwd})`);
+          assert(JSON.stringify(grabbed.packets.map((p) => p.epochMs)) === JSON.stringify(grabbed.grabMs)
+            && grabbed.mtimes.every((ms, i) => Math.abs(ms - grabbed.grabMs[i]) < 1)
+            && grabbed.record.frames.map((f) => f.tMs).join() === '0,83,166',
+            `each frame's time is when ffmpeg grabbed it, not its arrival 3 s later (got ${JSON.stringify(grabbed.packets.map((p) => p.epochMs))} for ${JSON.stringify(grabbed.grabMs)}, tMs ${grabbed.record.frames.map((f) => f.tMs).join()})`);
+          assert(grabbed.meta.frameClock === 'recorder' && grabbed.record.meta?.frameClock === 'recorder' && !('frameClockReason' in grabbed.meta)
+            && !('frameClockFallbackFrame' in grabbed.meta) && existsSync(join(grabbed.dir, 'frame-grab-times.txt')),
+            `capture-meta.json and capture.json say the frames are timed by ffmpeg, whose list stays in the run folder (got ${JSON.stringify(grabbed.meta)})`);
+          // Stop closes the list it read (seen where the process lists its open files).
+          if (existsSync('/proc/self/fd')) {
+            const list = realpathSync(join(grabbed.dir, 'frame-grab-times.txt'));
+            const open = readdirSync('/proc/self/fd').filter((fd) => { try { return readlinkSync(`/proc/self/fd/${fd}`) === list; } catch { return false; } });
+            assert(open.length === 0, `Stop closes frame-grab-times.txt (still open as fd ${open.join(', ')})`);
+          }
+          assert(grabbed.lines.includes(`frame times: when ffmpeg grabbed each frame, as it lists them in ${join(grabbed.dir, 'frame-grab-times.txt')} (LBA-REQ-117)`)
+            && grabbed.lines.some((line) => line.startsWith('capture stopped: 3 frames, 12.05 fps achieved (maximum 12 fps)')),
+            `the Output names the list, and the rate achieved comes from the grab times (got ${frameTimeLines(grabbed)})`);
+
+          // The list is missing when the first frame arrives: every frame is timed by its arrival, and the capture finishes.
+          const unlisted = await timedLaunch({ direct: true });
+          assert(unlisted.recorder.args.join(' ').includes(grabArgs) && unlisted.record.frameCount === 3
+            && unlisted.meta.frameClock === 'arrival' && unlisted.meta.frameClockFallbackFrame === 1 && unlisted.record.meta?.frameClock === 'arrival'
+            && /^frame-grab-times\.txt could not be read \(ENOENT/.test(unlisted.meta.frameClockReason),
+            `a missing list times every frame by its arrival and says why (got ${JSON.stringify(unlisted.meta)})`);
+          assert(unlisted.packets.every((p, i) => p.epochMs >= unlisted.stopAt - 1000 && Math.abs(unlisted.mtimes[i] - p.epochMs) < 1),
+            `the frames are timed by their arrival, after Stop asked ffmpeg to quit (got ${JSON.stringify(unlisted.packets.map((p) => p.epochMs))}, Stop at ${unlisted.stopAt})`);
+          assert(unlisted.lines.some((line) => /^frame times: from frame 1 on, each frame is timed by its arrival instead of by when ffmpeg grabbed it, because frame-grab-times\.txt could not be read \(ENOENT.*\) \(LBA-REQ-117\)$/.test(line)),
+            `the Output says from which frame and why (got ${frameTimeLines(unlisted)})`);
+
+          // A grab time later than the wall clock cannot be when the frame was grabbed: that frame and the ones after it
+          // are timed by their arrival, and the frame before it keeps its grab time.
+          const ahead = await timedLaunch({ direct: true, listed: () => { const first = Date.now() - 3000; return [first, Date.now() + 600_000, first + 166]; } });
+          assert(ahead.meta.frameClock === 'arrival' && ahead.meta.frameClockFallbackFrame === 2
+            && /^the frame's grab time is \d+\.\d ms after the wall clock$/.test(ahead.meta.frameClockReason)
+            && ahead.packets[0].epochMs === ahead.grabMs[0] && ahead.packets.slice(1).every((p) => p.epochMs >= ahead.stopAt - 1000 && p.epochMs < ahead.grabMs[1])
+            && ahead.record.frameCount === 3,
+            `a grab time in the future sends that frame and the later ones to their arrival (got ${JSON.stringify(ahead.meta)}, ${JSON.stringify(ahead.packets.map((p) => p.epochMs))})`);
+          assert(ahead.lines.some((line) => line.startsWith('frame times: from frame 2 on, each frame is timed by its arrival')),
+            `the Output says from which frame (got ${frameTimeLines(ahead)})`);
+
+          // Capture Desktop takes one frame a minute here, and its encoder hands a frame back only when the next one is
+          // grabbed, so a grab time may be more than a minute old when its frame arrives: up to a minute and two intervals.
+          configStore.desktopCaptureIntervalSeconds = 60;
+          const slow = await timedLaunch({ direct: true, capture: desktopCommand, listed: () => { const first = Date.now() - 100_000; return [first, first + 30_000, first + 60_000]; } });
+          assert(slow.recorder.args.join(' ') === `-y -f gdigrab -framerate 1/60 -i desktop -fps_mode passthrough ${grabArgs} -f image2pipe -c:v png pipe:1`
+            && slow.meta.frameClock === 'recorder' && JSON.stringify(slow.packets.map((p) => p.epochMs)) === JSON.stringify(slow.grabMs)
+            && slow.record.frames.map((f) => f.tMs).join() === '0,30000,60000',
+            `a desktop frame grabbed 100 s before it arrives keeps its grab time (got ${slow.recorder.args.join(' ')}, ${JSON.stringify(slow.meta)}, ${JSON.stringify(slow.packets.map((p) => p.epochMs))})`);
+
+          // An ffmpeg whose metadata filter has no direct option (before 4.3) keeps the arguments it had and lists
+          // nothing, so a list found in the run folder is not read.
+          const old = await timedLaunch({ direct: false, listed: () => { const first = Date.now() - 3000; return [first, first + 83, first + 166]; } });
+          const noGrabTimes = 'this ffmpeg cannot list the time it grabs each frame (its metadata filter has no direct option, which ffmpeg 4.3 added)';
+          assert(old.recorder.args.join(' ') === '-y -f gdigrab -framerate 12 -i desktop -fps_mode passthrough -f image2pipe -c:v png pipe:1'
+            && old.meta.frameClock === 'arrival' && old.meta.frameClockReason === noGrabTimes && !('frameClockFallbackFrame' in old.meta)
+            && old.record.meta?.frameClockReason === noGrabTimes && old.packets.every((p) => p.epochMs >= old.stopAt - 1000),
+            `an ffmpeg that cannot list grab times times the frames by their arrival (got ${old.recorder.args.join(' ')}, ${JSON.stringify(old.meta)})`);
+          assert(old.lines.includes(`frame times: when each frame arrives, because ${noGrabTimes} (LBA-REQ-117)`), `the Output says why (got ${frameTimeLines(old)})`);
+        } finally {
+          delete configStore.captureMaxFps;
+          delete configStore.labviewPath;
+        }
       }
 
       // LBA-REQ-116 (#17): a frame source that stalls or exits during a capture is told once, in a warning, the Output
@@ -2536,7 +2708,13 @@ try {
         assert([0, 160, 240].every((ms, i) => Math.abs(fractionalTimes[i] - fractionalTimes[0] - ms) < 1),
           `frames kept below the 12.5 fps maximum keep their own times (got ${fractionalTimes.map((t) => (t - fractionalTimes[0]).toFixed(1)).join(',')})`);
         assert(JSON.parse(readFileSync(join(fractionalDir, 'capture-meta.json'), 'utf8')).framesPerSecond === 12.5, 'the Wayland capture records its 12.5 fps maximum');
-        const fractionalMs = JSON.parse(readFileSync(join(fractionalDir, 'capture.json'), 'utf8')).frames.map((frame) => Number(frame.tMs));
+        // LBA-REQ-117: the Wayland frames are timed by their timestamps in the GNOME recording, from the capture's start.
+        const fractionalRecord = JSON.parse(readFileSync(join(fractionalDir, 'capture.json'), 'utf8'));
+        const fractionalMeta = JSON.parse(readFileSync(join(fractionalDir, 'capture-meta.json'), 'utf8'));
+        assert(fractionalMeta.frameClock === 'recording' && fractionalRecord.meta?.frameClock === 'recording' && !('frameClockReason' in fractionalMeta)
+          && !existsSync(join(fractionalDir, 'frame-grab-times.txt')),
+          `capture-meta.json and capture.json say the Wayland frames are timed by the recording (got ${JSON.stringify(fractionalMeta)})`);
+        const fractionalMs = fractionalRecord.frames.map((frame) => Number(frame.tMs));
         assert(fractionalMs.length === 3
           && outputLines.some((line) => line.startsWith('capture stopped: 3 frames, 8.33 fps achieved (maximum 12.5 fps) -> correlator @ frame ')),
         `the Output reports the 8.33 fps the recording gave, not the maximum (got ${JSON.stringify(outputLines.filter((line) => line.startsWith('capture stopped')).slice(-1))})`);

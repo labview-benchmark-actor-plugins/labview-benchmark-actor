@@ -93,8 +93,9 @@ export function assembleCaptureFromDir(dir: string, builder: CaptureBuilder, ext
   if (frameFiles.length === 0) {
     throw new Error('no frames were captured (is ffmpeg installed + did the capture run long enough?)');
   }
-  // Align each frame to REAL wall-clock via its PNG mtime (when ffmpeg wrote it), NOT startMs + i/fps -- that
-  // removes ffmpeg's startup lag so every frame takes its true nearest CPU/RAM/disk sample. The mtime and the
+  // Align each frame to REAL wall-clock via its PNG mtime, NOT startMs + i/fps -- that removes ffmpeg's startup lag so
+  // every frame takes its true nearest CPU/RAM/disk sample. The ring stamps each frame with the time ffmpeg grabbed it
+  // from the screen, or with its arrival when capture-meta.json's frameClock says so (LBA-REQ-117). The mtime and the
   // PowerShell sampler's UnixTimeMilliseconds share the one Windows clock, so they compare directly.
   const frames = frameFiles.map((image, i) => {
     const st = statSync(path.join(dir, image));
