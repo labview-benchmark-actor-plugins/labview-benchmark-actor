@@ -2152,10 +2152,15 @@ try {
       // a Capture is refused, not run beside it on the same drive, and a second Stop says it is already stopping.
       // The Output then names the first split each series lists, which is not images-00001 once recovery left it out.
       const realFinish = sinkProto.finish;
+      // The gate is made before Stop starts and entry to the hook is tracked on its own, so a finish that enters late
+      // still finds a gate the clean-up releases: a slow run fails, it never hangs the suite.
       let releaseFinish;
+      const finishGate = new Promise((resolve) => { releaseFinish = resolve; });
+      let finishEntered = false;
       sinkProto.finish = async function held() {
+        finishEntered = true;
         const summary = await realFinish.call(this);
-        await new Promise((resolve) => { releaseFinish = resolve; });
+        await finishGate;
         return { ...summary, streams: summary.streams.map((s) => ({ ...s, firstSplitPath: join(s.dir, 'images-00002.tdms') })) };
       };
       let finalizing;
@@ -2166,8 +2171,8 @@ try {
         finalizing = await capture([png(9, 16)], { stop: false });
         writeFileSync(join(finalizing, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
         stopping = registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
-        for (let waited = 0; releaseFinish === undefined && waited < 5000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
-        assert(typeof releaseFinish === 'function', 'Stop reaches the TDMS finish');
+        for (let waited = 0; !finishEntered && waited < 5000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
+        assert(finishEntered, 'Stop reaches the TDMS finish');
         const runsWhileFinalizing = runs();
         const spawnsWhileFinalizing = spawnCalls.length;
         // A Capture that is not refused would wait for frames that never come: fail within 5 s instead of hanging.
@@ -2186,9 +2191,23 @@ try {
         assert(infoMessages.slice(infosBeforeFinalizing).includes('The LabVIEW capture is already stopping.'),
           `a second Stop while the first is finishing says so (got ${JSON.stringify(infoMessages.slice(infosBeforeFinalizing))})`);
       } finally {
-        releaseFinish?.();
-        await stopping;
-        sinkProto.finish = realFinish;
+        releaseFinish();
+        try {
+          if (stopping) {
+            let cleanupTimer;
+            try {
+              const completed = await Promise.race([
+                stopping.then(() => true),
+                new Promise((resolve) => { cleanupTimer = setTimeout(resolve, 5000, false); }),
+              ]);
+              assert(completed, 'the finishing Stop settles within 5 s during test cleanup');
+            } finally {
+              clearTimeout(cleanupTimer);
+            }
+          }
+        } finally {
+          sinkProto.finish = realFinish;
+        }
       }
       const secondSplit = `TDMS: review ${join(finalizing, 'tdms', 'stream-0-16x16', 'images-00002.tdms')} (stream 0, 16x16) in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`;
       assert(outputLines.includes(secondSplit), `the Output names the first split the series lists (got ${JSON.stringify(outputLines.filter((l) => l.startsWith('TDMS: review')).slice(-2))})`);
