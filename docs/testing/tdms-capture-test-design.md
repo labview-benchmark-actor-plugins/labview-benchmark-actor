@@ -121,3 +121,16 @@ Run `node test/extension-activation.mjs`:
 - a series folder or a tdms folder moved away and replaced by a junction to it before `index.json` is renamed into place fails recovery (`TDMS_VERIFY`, naming that folder) and leaves the temporary `index.json` and the journal in the moved folder, and a series folder replaced so once `index.json` is in place keeps its journal; a series folder replaced by a new, empty folder (which `lstat` finds to be a folder, so only its identity tells it apart) fails recovery the same way, and nothing is written into the new folder;
 - a close failure at a rollover, and one after a torn split, names its folder;
 - a worker whose series folder is found replaced at finish lists it in `unpublished` and keeps the check's `TDMS_VERIFY` code in its reply, which the sink and `tdms.json` keep, while a finish that failed with any other code is `TDMS_FINISH`.
+
+## 7. Seventeenth review round
+
+`node test/capture-tdms.mjs` also checks that
+
+- a stream whose only frame could not be posted to the worker is not salvaged at Stop (`TDMS_OFFER`), so an earlier capture's journal in a folder of its name is left as it is, with no `index.json` written;
+- replay stops at a frame line whose split length is one byte past or short of the end of its pixels, keeping the frames before it, and at one whose byte length is negative even with its split length to match;
+- a split file replaced after the writer created it (another file now at its name) is not removed when the split's cleanup runs: the file at the name is kept, the writer's own index is removed, and the error says the split is no longer the file TDMS created;
+- a writer whose series folder is replaced once `index.json` is in place fails finish (`TDMS_VERIFY`, naming the folder), with `index.json` in the folder moved and the journal at the name left as it is;
+- a folder made at `index.json` after recovery listed the series folder fails recovery (`EISDIR`) with the split files and the journal unchanged;
+- an open split whose index ends inside its last entry, runs past it over bytes of no entry, holds an entry whose metadata is not its segment's, or one without its `TDSh` lead-in, is left out with its frames, and one whose index is shorter than journaled is left out before its split is read back;
+- the exact trace checks both folders again once the temporary `index.json` is open, and reads an open split and its index for the index check after a stop check before each block; a series folder replaced by a junction or another folder while the temporary `index.json` is opened gets nothing written to it, and the journal stays;
+- a worker whose last split fails to close at finish, in a series folder then found replaced, reports the close failure with its folder as the reason TDMS stopped and still lists the series unpublished.

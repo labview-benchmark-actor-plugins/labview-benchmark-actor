@@ -107,6 +107,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   stream folder and the `tdms` folder again before each change, leaving everything as it is once either was
   replaced (`TDMS_VERIFY`). A rollover whose close fails names its folder, and a finish that fails a check
   is reported as `TDMS_VERIFY`, not `TDMS_FINISH`.
+  Only a stream whose frame reached the worker is rebuilt at Stop. TDMS removes a file it created only while
+  its name still leads to it, and a stream folder replaced once `index.json` is in place is reported
+  unpublished (`TDMS_VERIFY`). A rebuild stops at a journal line whose split length does not end at its
+  frame, fails on a folder made at `index.json` after it listed the folder, leaves out an open split whose
+  index does not hold a whole entry for each segment ending at its journaled length, and checks both folders
+  again once the temporary `index.json` is open. A split whose close fails at finish is the reason TDMS
+  stopped ahead of its stream's failure to publish.
   `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's
