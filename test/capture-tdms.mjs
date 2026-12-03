@@ -963,6 +963,67 @@ try {
     assert.deepEqual(new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 }).finish(), empty);
     assert.deepEqual(readdirSync(dir), [], 'a writer given no frame leaves its folder empty');
   }
+  // LBA-REQ-110: a writer names its capture in index.owner.json only once it has made the series' journal itself, so a
+  // folder already holding a series, its splits or only its journal, never gets this capture's name. An owner file
+  // that cannot be written is removed, and no frame is journaled without it.
+  {
+    const empty = { NorthStarPath: '', Frames: [], Splits: [], Hits: [] };
+    let dir = freshDir();
+    const died = dying(dir);
+    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+    const files = filesOf(dir);
+    const refused = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, owner: 'capture-b' });
+    assert.throws(() => refused.append(T(6), goldenPng(1)), { code: 'EEXIST' });
+    assert.throws(() => refused.finish(), /was already in/);
+    died.release();
+    assert.deepEqual([await tdmsMod.tdmsSeriesOwnedBy(dir, 'capture-b'), filesOf(dir)], [false, files], 'a writer refused by an earlier series\' split does not name its capture');
+
+    dir = freshDir();
+    mkdirSync(dir);
+    writeFileSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE), '');
+    const late = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, owner: 'capture-b' });
+    assert.throws(() => late.append(T(1), goldenPng(1)), { code: 'EEXIST' });
+    assert.throws(() => late.finish(), /was already in/);
+    assert.deepEqual([existsSync(join(dir, tdmsMod.TDMS_OWNER_FILE)), readFileSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE), 'utf8')], [false, ''],
+      'nor one refused by an earlier series\' journal');
+
+    dir = freshDir();
+    let ownerFd;
+    const io = {
+      ...tdmsMod.nodeTdmsFileIo,
+      open: (file) => { const fd = tdmsMod.nodeTdmsFileIo.open(file); if (basename(file) === tdmsMod.TDMS_OWNER_FILE) ownerFd = fd; return fd; },
+      write: (fd, ...rest) => {
+        if (fd === ownerFd) throw Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO' });
+        return tdmsMod.nodeTdmsFileIo.write(fd, ...rest);
+      },
+    };
+    const unclaimed = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, owner: 'capture-c', io });
+    assert.throws(() => unclaimed.append(T(1), goldenPng(1)), { code: 'EIO' });
+    assert.deepEqual(unclaimed.finish(), empty, 'a frame whose owner file failed is not committed');
+    assert.deepEqual([existsSync(join(dir, tdmsMod.TDMS_OWNER_FILE)), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))], [false, false],
+      'and the owner file that failed is removed');
+  }
+  // LBA-REQ-110: index.json lists only splits that are still the files the writer created: a split or its index moved,
+  // removed or replaced before finish, after a rollover too, leaves the series unpublished, its journal kept for a
+  // recovery, which still finds every frame in the splits as they now are.
+  for (const [why, spoil] of [
+    ['a closed split replaced', (dir) => { copyFileSync(join(dir, 'images-00001.tdms'), join(dir, 'copy')); rmSync(join(dir, 'images-00001.tdms')); renameSync(join(dir, 'copy'), join(dir, 'images-00001.tdms')); return 'images-00001.tdms'; }],
+    ['a closed split\'s index replaced', (dir) => { copyFileSync(join(dir, 'images-00001.tdms_index'), join(dir, 'copy')); renameSync(join(dir, 'copy'), join(dir, 'images-00001.tdms_index')); return 'images-00001.tdms_index'; }],
+    ['the open split moved away', (dir) => { renameSync(join(dir, 'images-00002.tdms'), `${dir}-moved.tdms`); return 'images-00002.tdms'; }],
+  ]) {
+    const dir = freshDir();
+    const writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, capBytes: STREAM_HEADER_RGBA + SEGMENT_5x3 });
+    writer.append(T(1), goldenPng(1));
+    writer.append(T(2), goldenPng(2));
+    const name = spoil(dir);
+    assert.throws(() => writer.finish(), (error) => error instanceof tdmsMod.TdmsVerifyError && error.code === 'TDMS_VERIFY'
+      && error.message === `${name} is no longer the file TDMS wrote (it was moved, removed or replaced), so index.json is not written and the journal stays for recovery`,
+    `${why} before finish is not published`);
+    assert.deepEqual([readdirSync(dir).filter((n) => n.startsWith('index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))], [[], true],
+      `${why}: no index.json, nor the temporary file it was written to, and the journal stays`);
+    const recovered = await tdmsMod.recoverTdmsSeries(dir);
+    assert.equal(recovered.Frames.length, name === 'images-00002.tdms' ? 1 : 2, `${why}: recovery publishes the frames still in the series' splits`);
+  }
   {
     const finishedDir = freshDir();
     const finished = dying(finishedDir);
@@ -1125,6 +1186,79 @@ try {
         fsp.readdir = realReaddir;
       }
       assert.deepEqual([splitFilesOf(dir), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))], [kept, true], 'and no split is cut, and the journal stays');
+    }
+    {
+      // LBA-REQ-110: with no journal, whether index.json is missing or not taken is what its read finds, not the listing:
+      // an invalid index.json made after the folder was listed is not replaced, and recovery fails with TDMS_VERIFY.
+      const d = freshDir();
+      mkdirSync(d);
+      const realReaddir = fsp.readdir;
+      fsp.readdir = async (target, ...rest) => {
+        const names = await realReaddir.call(fsp, target, ...rest);
+        if (String(target) === d) {
+          fsp.readdir = realReaddir;
+          writeFileSync(join(d, 'index.json'), 'not a manifest');
+        }
+        return names;
+      };
+      try {
+        await assert.rejects(tdmsMod.recoverTdmsSeries(d), { code: 'TDMS_VERIFY' }, 'an invalid index.json made after the folder was listed fails recovery');
+      } finally {
+        fsp.readdir = realReaddir;
+      }
+      assert.deepEqual([readdirSync(d), readFileSync(join(d, 'index.json'), 'utf8')], [['index.json'], 'not a manifest'], 'and is left as it was');
+      // With neither a journal nor an index.json, no frame was committed: recovery returns an empty series and writes nothing.
+      const empty = freshDir();
+      mkdirSync(empty);
+      writeFileSync(join(empty, 'stray.txt'), 'not the series');
+      assert.deepEqual([await tdmsMod.recoverTdmsSeries(empty), readdirSync(empty)], [{ NorthStarPath: '', Frames: [], Splits: [], Hits: [] }, ['stray.txt']],
+        'a folder with neither file recovers an empty series, and no index.json is published');
+    }
+    {
+      // LBA-REQ-110: a read that returns fewer bytes than asked is not the end of a split or its index: recovery reads
+      // on until the bytes asked for are in, so a drive that hands back a few bytes a read recovers the same series.
+      const expected = splitNames(JSON.parse(JSON.stringify(await tdmsMod.recoverTdmsSeries(unfinished()))));
+      const d = unfinished();
+      const realOpen = fsp.open;
+      fsp.open = async (target, ...rest) => {
+        const handle = await realOpen.call(fsp, target, ...rest);
+        if (basename(String(target)).startsWith('images-')) {
+          const read = handle.read.bind(handle);
+          handle.read = (buffer, offset, length, position) => read(buffer, offset, Math.min(length, 7), position);
+        }
+        return handle;
+      };
+      let short;
+      try {
+        short = await tdmsMod.recoverTdmsSeries(d);
+      } finally {
+        fsp.open = realOpen;
+      }
+      assert.deepEqual([splitNames(JSON.parse(JSON.stringify(short))), existsSync(join(d, 'images-00003.tdms'))], [expected, true],
+        'short reads of a split and its index recover every split and frame a whole read does');
+    }
+    {
+      // LBA-REQ-110: the journal goes only while its name still leads to the journal replayed: one put at its name since
+      // (here once index.json is in place) is left as it is, and recovery fails with TDMS_VERIFY.
+      dir = unfinished();
+      const journalFile = join(dir, tdmsMod.TDMS_JOURNAL_FILE);
+      const realRename = fsp.rename;
+      fsp.rename = async (from, to, ...rest) => {
+        await realRename.call(fsp, from, to, ...rest);
+        if (String(to) === join(dir, 'index.json')) {
+          renameSync(journalFile, `${journalFile}.replayed`);
+          writeFileSync(journalFile, 'another journal\n');
+        }
+      };
+      try {
+        await assert.rejects(tdmsMod.recoverTdmsSeries(dir), {
+          code: 'TDMS_VERIFY',
+          message: `${tdmsMod.TDMS_JOURNAL_FILE} is no longer the journal recovery replayed (it was replaced), so it is left as it is`,
+        }, 'a journal replaced once index.json is in place fails recovery');
+      } finally {
+        fsp.rename = realRename;
+      }
+      assert.deepEqual([readFileSync(journalFile, 'utf8'), existsSync(join(dir, 'index.json'))], ['another journal\n', true], 'and the journal now at its name is kept');
     }
     {
       // A whole index.json that cannot be checked or opened for another reason than being missing (EIO) is not taken
@@ -1628,8 +1762,8 @@ try {
       'check', 'read images-00003.tdms', 'check', 'read images-00003.tdms', 'check', 'read images-00003.tdms_index',
       ...recheck, 'truncate images-00003.tdms', ...recheck, 'truncate images-00003.tdms_index',
       ...recheck, 'open index.json.tmp', ...recheck, 'write index.json.tmp', 'check', 'sync index.json.tmp', ...recheck, 'rename index.json.tmp',
-      ...recheck, 'rm images-00001.tdms', ...recheck, `rm ${tdmsMod.TDMS_JOURNAL_FILE}`,
-    ], 'every read and change on the drive is preceded by its own stop check: the series folder\'s and the tdms folder\'s checks, the journal\'s check, open, check through the handle and each read of a chunk (the last finds its end), what is at index.json once the journal is replayed, the one read-back chunk, the one block of the open split\'s segment heads and of its index\'s entries, and the temporary index.json\'s write and sync too; with a journal, index.json is not read; each cut, the temporary index.json, its write once it is open, its rename and each removal wait until both folders are checked again; index.json is written to a new file and renamed into place before a split file left out is removed, and before the journal goes; images-00004.tdms, never journaled, is not removed');
+      ...recheck, 'rm images-00001.tdms', ...recheck, `lstat ${tdmsMod.TDMS_JOURNAL_FILE}`, 'check', `rm ${tdmsMod.TDMS_JOURNAL_FILE}`,
+    ], 'every read and change on the drive is preceded by its own stop check: the series folder\'s and the tdms folder\'s checks, the journal\'s check, open, check through the handle and each read of a chunk (the last finds its end), what is at index.json once the journal is replayed, the one read-back chunk, the one block of the open split\'s segment heads and of its index\'s entries, and the temporary index.json\'s write and sync too; with a journal, index.json is not read; each cut, the temporary index.json, its write once it is open, its rename and each removal wait until both folders are checked again; index.json is written to a new file and renamed into place before a split file left out is removed, and before the journal goes, once what is at its name is checked to be the journal replayed; images-00004.tdms, never journaled, is not removed');
     // An open split whose index is shorter than journaled is left out by its size, before its split is read back.
     dir = unfinished();
     truncateSync(join(dir, 'images-00003.tdms_index'), STREAM_HEADER_RGBA);
@@ -1827,13 +1961,13 @@ try {
     }
 
     // A writer that died before any frame read back leaves a split with only its header, and no journal: nothing
-    // proves the split is the writer's, so it stays.
+    // proves the split is the writer's, so it stays, and with no frame committed no index.json is published.
     dir = freshDir();
     died = dying(dir, { failWrite: (n) => n === 4 });
     assert.throws(() => died.writer.append(T(1), goldenPng(1)), /EIO/);
     recovered = await tdmsMod.recoverTdmsSeries(dir);
     died.release();
-    assert.deepEqual([recovered.Frames, recovered.Splits, readdirSync(dir).sort()], [[], [], ['images-00001.tdms', 'images-00001.tdms_index', 'index.json']]);
+    assert.deepEqual([recovered.Frames, recovered.Splits, readdirSync(dir).sort()], [[], [], ['images-00001.tdms', 'images-00001.tdms_index']]);
     await assert.rejects(tdmsMod.recoverTdmsSeries(join(root, 'no-such-series')), { code: 'ENOENT' }, 'a series that never opened has nothing to recover');
   }
 
@@ -2276,6 +2410,18 @@ try {
     handle({ type: 'finish' });
     assert.deepEqual(posts[0], { type: 'finished', frames: 0, splits: 0, bytes: 0, streams: [], unpublished: [], closeFailures: [] }, 'a clean finish carries no error');
 
+    // LBA-REQ-110: each series the worker makes names the capture it is written for, so Stop can tell it from one
+    // already in the folder.
+    posts.length = 0;
+    const ownedRoot = freshDir();
+    handle = workerMod.createTdmsWorkerHandler({ dir: ownedRoot, owner: 'capture-a' }, (message) => posts.push(message));
+    handle({ type: 'frame', captureMs: 1000, png: goldenPng(1), stream: rgba });
+    const ownedSeries = join(ownedRoot, 'stream-0-5x3');
+    assert.deepEqual([posts[0].ok, await tdmsMod.tdmsSeriesOwnedBy(ownedSeries, 'capture-a'), await tdmsMod.tdmsSeriesOwnedBy(ownedSeries, 'capture-b')], [true, true, false],
+      'the worker\'s series names its capture, and no other');
+    handle({ type: 'finish' });
+    assert.deepEqual([posts[1].streams.length, await tdmsMod.tdmsSeriesOwnedBy(ownedSeries, 'capture-a')], [1, true], 'and still does once published, so Stop can read its index.json');
+
     // A split whose close fails at finish is still published, and the failure is reported.
     posts.length = 0;
     const realClose = tdmsMod.nodeTdmsFileIo.close;
@@ -2399,12 +2545,16 @@ try {
     };
     return { state, factory };
   };
-  // The sink shares a backlog word with the worker (LBA-SYS-REQ-005); the rest of its data is plain.
+  // The sink shares a backlog word with the worker (LBA-SYS-REQ-005), and names this capture as each series' owner
+  // (LBA-REQ-110); the rest of its data is plain.
   const plainData = (state) => {
-    const { backlog, ...rest } = state.data;
+    const { backlog, owner, ...rest } = state.data;
     assert.ok(backlog instanceof Int32Array && backlog.buffer instanceof SharedArrayBuffer && backlog.length === 1, 'the worker gets a shared backlog word');
+    assert.match(owner, /^[0-9a-f]{32}$/, 'the worker gets the capture its series are written for');
     return rest;
   };
+  // A series this capture's worker wrote: its owner file names the capture.
+  const owned = (state, options = {}) => ({ ...options, owner: state.data.owner });
   const packet = (epochMs, stream = 0) => ({ frameIndex: 1, stream, file: 'frame-00001.png', timingTicks64: '0', epochMs, bytes: 3, written: true });
   const streamHeader = (stream, width, height, colourType = 6) => ({ record: 'stream', stream, width, height, bitDepth: 8, colourType, interlace: 0, firstFrameIndex: 1, firstEpochMs: 0 });
   const H0 = streamHeader(0, 5, 3);
@@ -2641,7 +2791,7 @@ try {
     state.finishPostError = new Error('the TDMS worker is gone');
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
     sink.offer(packet(T(1)), Buffer.alloc(3), H0);
-    const series = dying(join(runDir, 'tdms', 'stream-0-5x3'), { stream: state.posts[0].message.stream });
+    const series = dying(join(runDir, 'tdms', 'stream-0-5x3'), owned(state, { stream: state.posts[0].message.stream }));
     series.writer.append(T(1), goldenPng(1));
     series.release();
     const summary = await sink.finish();
@@ -2665,6 +2815,20 @@ try {
     const summary = await sink.finish();
     assert.deepEqual([summary.stoppedCode, summary.streams, summary.unpublished, existsSync(join(earlier.writer.dir, 'index.json')), existsSync(join(earlier.writer.dir, tdmsMod.TDMS_JOURNAL_FILE))],
       ['TDMS_OFFER', [], [], false, true], 'a stream whose only frame was never handed to the worker is not salvaged: the series already in its folder is left as it is');
+  }
+  {
+    // LBA-REQ-110: nor is the folder of such a stream looked at: here a file at its name, which a recovery of the stream
+    // would name as failed.
+    const runDir = freshDir();
+    mkdirSync(join(runDir, 'tdms'), { recursive: true });
+    writeFileSync(join(runDir, 'tdms', 'stream-0-5x3'), 'not a series');
+    const { state, factory } = fakeBackend();
+    state.postError = new Error('the TDMS worker cannot take the frame');
+    state.finishPostError = new Error('the TDMS worker is gone');
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
+    sink.offer(packet(T(2)), Buffer.alloc(3), H0);
+    const summary = await sink.finish();
+    assert.deepEqual([summary.stoppedCode, summary.streams, summary.unpublished], ['TDMS_OFFER', [], []], 'the folder of a stream never handed a frame is not recovered');
   }
   {
     // LBA-REQ-110: the close failures the worker lists are kept in the summary and tdms.json, whatever stopped TDMS.
@@ -2828,7 +2992,7 @@ try {
     sink.offer(packet(T(2)), Buffer.alloc(1), H0);
     // What the worker wrote before it died: both frames read back and journaled, only the first acknowledged.
     const seriesDir = join(runDir, 'tdms', 'stream-0-5x3');
-    const died = dying(seriesDir, { stream: state.posts[0].message.stream, capBytes: undefined });
+    const died = dying(seriesDir, owned(state, { stream: state.posts[0].message.stream, capBytes: undefined }));
     died.writer.append(T(1), goldenPng(1));
     died.writer.append(T(2), goldenPng(2));
     state.reply({ type: 'frame', captureMs: T(1), ok: true, bytes: 60, decodeMs: 0, writeMs: 0 });
@@ -2842,6 +3006,40 @@ try {
     assert.deepEqual([existsSync(join(seriesDir, 'index.json')), existsSync(join(seriesDir, tdmsMod.TDMS_JOURNAL_FILE))], [true, false]);
   }
   {
+    // LBA-REQ-110: a frame posted does not make the series in its stream's folder this capture's. Here the folder holds
+    // an earlier capture's series, which the worker refused before it died: Stop neither recovers it nor removes its
+    // journal, and names it nowhere.
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const { state, factory } = fakeBackend();
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
+    const seriesDir = join(runDir, 'tdms', 'stream-0-5x3');
+    const earlier = dying(seriesDir, { stream: { stream: 0, width: 5, height: 3, bitDepth: 8, colourType: 6 }, owner: 'an earlier capture' });
+    earlier.writer.append(T(1), goldenPng(1));
+    earlier.release();
+    const before = filesOf(seriesDir);
+    sink.offer(packet(T(2)), Buffer.alloc(1), H0);
+    state.crash(new Error('the TDMS worker exited (code 1)'));
+    const summary = await sink.finish();
+    assert.deepEqual([summary.streams, summary.unpublished, summary.framesWritten, filesOf(seriesDir)], [[], [], 0, before],
+      'an earlier capture\'s series in a posted stream\'s folder is not recovered, and keeps its journal');
+  }
+  {
+    // LBA-REQ-110: the same for a worker past its deadline: an index.json another capture published in a posted
+    // stream's folder is not read as this capture's.
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const { state, factory } = fakeBackend();
+    state.closeHangs = true;
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 50 });
+    sink.offer(packet(T(1)), Buffer.alloc(1), H0);
+    const earlier = new tdmsMod.TdmsSeriesWriter(join(runDir, 'tdms', 'stream-0-5x3'), { stream: state.posts[0].message.stream });
+    earlier.append(T(1), goldenPng(1));
+    earlier.finish();
+    const summary = await sink.finish();
+    assert.deepEqual([summary.streams, summary.unpublished, summary.framesWritten], [[], [], 0], 'a published series that does not name this capture is not read');
+  }
+  {
     // LBA-REQ-110: a series the sink cannot recover after its worker died is named in tdms.json with why, and its
     // journal stays; a stream whose folder was never made had no frame written and is not named.
     const runDir = freshDir();
@@ -2852,6 +3050,7 @@ try {
     sink.offer(packet(T(2), 1), Buffer.alloc(1), H1);
     const seriesDir = join(runDir, 'tdms', 'stream-0-5x3');
     mkdirSync(join(seriesDir, tdmsMod.TDMS_JOURNAL_FILE), { recursive: true });
+    writeFileSync(join(seriesDir, tdmsMod.TDMS_OWNER_FILE), `${JSON.stringify({ Capture: state.data.owner })}\n`);
     state.crash(new Error('the TDMS worker exited (code 1)'));
     const summary = await sink.finish();
     assert.deepEqual([summary.unpublished.map((u) => u.dir), summary.streams, summary.stoppedCode], [[seriesDir], [], 'TDMS_WORKER'],
@@ -2869,7 +3068,7 @@ try {
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
     sink.offer(packet(T(1)), Buffer.alloc(1), H0);
     const elsewhere = freshDir();
-    const series = dying(join(elsewhere, 'stream-0-5x3'), { stream: state.posts[0].message.stream });
+    const series = dying(join(elsewhere, 'stream-0-5x3'), owned(state, { stream: state.posts[0].message.stream }));
     series.writer.append(T(1), goldenPng(1));
     series.release();
     const before = filesOf(series.writer.dir);
@@ -2893,7 +3092,7 @@ try {
     // Published at the stream folder's own path, then moved away and a junction to it put at its name: its index.json
     // names the files at that path, so only the folder's own check keeps it from being read.
     const streamDir = join(runDir, 'tdms', 'stream-0-5x3');
-    const other = new tdmsMod.TdmsSeriesWriter(streamDir, { stream: state.posts[0].message.stream });
+    const other = new tdmsMod.TdmsSeriesWriter(streamDir, owned(state, { stream: state.posts[0].message.stream }));
     other.append(T(1), goldenPng(1));
     other.finish();
     const elsewhere = freshDir();
@@ -2912,7 +3111,7 @@ try {
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 50 });
     sink.offer(packet(T(1)), Buffer.alloc(1), H0);
     const elsewhere = freshDir();
-    const other = new tdmsMod.TdmsSeriesWriter(join(elsewhere, 'stream-0-5x3'), { stream: state.posts[0].message.stream });
+    const other = new tdmsMod.TdmsSeriesWriter(join(elsewhere, 'stream-0-5x3'), owned(state, { stream: state.posts[0].message.stream }));
     other.append(T(1), goldenPng(1));
     other.finish();
     symlinkSync(elsewhere, join(runDir, 'tdms'), 'junction');
@@ -2969,10 +3168,10 @@ try {
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 50 });
     sink.offer(packet(T(1)), Buffer.alloc(1), H0);
     sink.offer(packet(T(2), 1), Buffer.alloc(1), H1);
-    const published = dying(join(runDir, 'tdms', 'stream-0-5x3'), { stream: state.posts[0].message.stream });
+    const published = dying(join(runDir, 'tdms', 'stream-0-5x3'), owned(state, { stream: state.posts[0].message.stream }));
     published.writer.append(T(1), goldenPng(1));
     published.writer.finish();
-    const writing = dying(join(runDir, 'tdms', 'stream-1-4x4'), { stream: GRAY_4x4 });
+    const writing = dying(join(runDir, 'tdms', 'stream-1-4x4'), owned(state, { stream: GRAY_4x4 }));
     writing.writer.append(T(2), grayPng);
     // An index.json that cannot be read (here a folder) is left out and named nowhere: no recovery ran on it.
     mkdirSync(join(writing.writer.dir, 'index.json'));
@@ -2980,7 +3179,7 @@ try {
     writing.release();
     assert.deepEqual([summary.streams.map((s) => [s.stream, s.frames]), summary.framesWritten, summary.framesNotWritten, summary.stoppedCode, summary.unpublished], [[[0, 1]], 1, 1, 'TDMS_FINISH', []],
       'the published series counts; the other is not touched while its worker may still write, and is not named as a failed recovery');
-    assert.deepEqual(readdirSync(writing.writer.dir).sort(), ['images-00001.tdms', 'images-00001.tdms_index', 'index.json', tdmsMod.TDMS_JOURNAL_FILE].sort());
+    assert.deepEqual(readdirSync(writing.writer.dir).sort(), ['images-00001.tdms', 'images-00001.tdms_index', 'index.json', tdmsMod.TDMS_JOURNAL_FILE, tdmsMod.TDMS_OWNER_FILE].sort());
   }
   {
     // LBA-REQ-110: reading the published index.json files also ends at the deadline: no other stream's is read after it.
@@ -2994,7 +3193,7 @@ try {
     const slowDir = join(runDir, 'tdms', 'stream-0-5x3');
     const nextDir = join(runDir, 'tdms', 'stream-1-4x4');
     for (const [dir, stream, ms, png] of [[slowDir, state.posts[0].message.stream, T(1), goldenPng(1)], [nextDir, GRAY_4x4, T(2), grayPng]]) {
-      const series = dying(dir, { stream });
+      const series = dying(dir, owned(state, { stream }));
       series.writer.append(ms, png);
       series.writer.finish();
     }
@@ -3079,7 +3278,7 @@ try {
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 50 });
     sink.offer(packet(T(1)), Buffer.alloc(1), H0);
     const seriesDir = join(runDir, 'tdms', 'stream-0-5x3');
-    const died = dying(seriesDir, { stream: state.posts[0].message.stream, capBytes: undefined });
+    const died = dying(seriesDir, owned(state, { stream: state.posts[0].message.stream, capBytes: undefined }));
     died.writer.append(T(1), goldenPng(1));
     state.crash(new Error('the TDMS worker exited (code 1)'));
     const summary = await sink.finish();
@@ -3097,9 +3296,9 @@ try {
     sink.offer(packet(T(2), 1), Buffer.alloc(1), H1);
     const slowDir = join(runDir, 'tdms', 'stream-0-5x3');
     const nextDir = join(runDir, 'tdms', 'stream-1-4x4');
-    const slow = dying(slowDir, { stream: state.posts[0].message.stream });
+    const slow = dying(slowDir, owned(state, { stream: state.posts[0].message.stream }));
     for (const [ms, png] of fiveFrames) slow.writer.append(ms, png);
-    const next = dying(nextDir, { stream: GRAY_4x4 });
+    const next = dying(nextDir, owned(state, { stream: GRAY_4x4 }));
     next.writer.append(T(2), grayPng);
     slow.release();
     next.release();

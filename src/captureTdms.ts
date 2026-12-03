@@ -13,7 +13,7 @@ import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
 import type { CaptureShortPacket, CaptureStreamHeader } from './captureRing';
-import { checkOwnFolder, readTdmsManifest, recoverTdmsSeries, tdmsCloseFailureReason, tdmsFrameRamBytes, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo } from './tdms';
+import { checkOwnFolder, readTdmsManifest, recoverTdmsSeries, tdmsCloseFailureReason, tdmsFrameRamBytes, tdmsSeriesOwnedBy, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo } from './tdms';
 import type { TdmsCloseFailure, TdmsRequest, TdmsResponse, TdmsStreamResult, TdmsUnpublished, TdmsWorkerData } from './tdmsWorker';
 
 export const CAPTURE_TDMS_SETTING = 'labviewBenchmarkActor.captureTdms';
@@ -164,6 +164,11 @@ export class CaptureTdmsSink {
   private readonly lastSecond = new Map<number, number>();
   /** The streams the worker was sent frames of, so their series can be found if it dies. */
   private readonly posted = new Map<number, TdmsStreamInfo>();
+  /**
+   * LBA-REQ-110: this capture, as the worker names it in each series it makes (TDMS_OWNER_FILE). A frame posted shows
+   * only which streams to look at; this shows which series there are this capture's.
+   */
+  private readonly owner = randomBytes(16).toString('hex');
   private inFlight = 0;
   /** The RAM each frame in flight needs (tdmsFrameRamBytes), in the order the worker answers them. */
   private readonly inFlightRam: number[] = [];
@@ -218,6 +223,7 @@ export class CaptureTdmsSink {
       minFreeBytes: options.minFreeBytes ?? 0,
       ...(options.capBytes ? { capBytes: options.capBytes } : {}),
       backlog: this.backlogFlag,
+      owner: this.owner,
     };
     this.backend = (options.backend ?? workerTdmsBackend)(data, (message) => this.receive(message), (error) => this.crash(error));
   }
@@ -268,8 +274,9 @@ export class CaptureTdmsSink {
     this.inFlightRamBytes += ram;
     try {
       this.backend.post({ type: 'frame', captureMs, png, stream: info }, [png.buffer]);
-      // Only a stream the worker was handed a frame of is salvaged at Stop: a folder of its name that the worker never
-      // wrote to (one left by an earlier capture, say) is not recovered as this capture's.
+      // Only a stream the worker was handed a frame of is looked at when Stop salvages, and only its series that names
+      // this capture (owner) is taken: a folder of its name the worker never wrote to, or refused (one left by an earlier
+      // capture, say), is not recovered as this capture's.
       this.posted.set(stream.stream, info);
     } catch (error) {
       this.inFlight -= 1;
@@ -424,7 +431,9 @@ export class CaptureTdmsSink {
 
   /**
    * The series of each stream the worker was sent frames of, in stream order: recovered from its journal when the
-   * worker is gone, else only an index.json already written. Takes no longer than the finish timeout; a series that
+   * worker is gone, else only an index.json already written. Only a series whose owner file names this capture
+   * (tdmsSeriesOwnedBy) is read or recovered: one the worker refused, or never made, is left as it is and named nowhere.
+   * Takes no longer than the finish timeout; a series that
    * cannot be read is left out, and one with no folder had no frame written. A series whose recovery fails is listed
    * in `unpublished` with its folder and why, its journal kept; one with no folder, or whose recovery the deadline
    * stopped, is not. Once the time is up no other stream is started, and recovery, or a read of index.json, stops
@@ -453,12 +462,14 @@ export class CaptureTdmsSink {
         if (aborted) return;
         const dir = path.join(this.dir, tdmsStreamDirName(info));
         try {
+          // A frame posted does not show that the worker made the series at its folder: it may have refused one already
+          // there (an earlier capture's) and died. Only a series whose owner file names this capture is read or
+          // recovered; any other is left as it is, and named nowhere.
+          await checkOwnFolder(dir, stop);
+          if (!(await tdmsSeriesOwnedBy(dir, this.owner, stop))) continue;
           let manifest;
           if (recover) manifest = await recoverTdmsSeries(dir, () => aborted);
-          else {
-            await checkOwnFolder(dir, stop);
-            manifest = await readTdmsManifest(dir, stop);
-          }
+          else manifest = await readTdmsManifest(dir, stop);
           if (manifest && !aborted) found.push(tdmsStreamResult(info, dir, manifest));
         } catch (error) {
           // Left out: its frames count as not written. A recovery the deadline stopped fails after the list is returned.
