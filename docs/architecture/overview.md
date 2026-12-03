@@ -133,7 +133,7 @@ multi-VM / Codespace topology.
   bridge is secret-safe (ADR-0032); proven live — the agent detected a real
   `password:` prompt (exit 42) and handed off without answering.
 
-### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107, LBA-REQ-108, LBA-REQ-109
+### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107, LBA-REQ-108, LBA-REQ-109, LBA-REQ-110, LBA-REQ-111
 - The agentic actor drives a run and emits a **schema-versioned run result**:
   an ordered metric time-series and an ordered set of captured pictures, all on
   one run clock. This schema is the contract between actor and viewer.
@@ -157,6 +157,18 @@ multi-VM / Codespace topology.
   `ring.json` records the ring's peak use and drain rate. Stop waits for the recorder to close before it
   finishes the ring, and fails when ffmpeg ended with an error, or had to be killed, instead of quitting, or
   when its output ended inside a frame (LBA-REQ-109).
+- The ring hands each frame it has written to a TDMS sink (on by default, `captureTdms`). The sink keeps the
+  first frame of each second, copies it once and posts it to a worker thread, which decodes the PNG to XRGB
+  and appends it to `images-00001.tdms` and its `.tdms_index` in the wei05 layout, journaling each frame it
+  has read back so that Stop can rebuild `index.json` if the worker dies before it writes it.
+  At most two frames wait; a busy worker skips frames instead of holding ring space, and RAM admission keeps
+  256 MiB for the worker. The TDMS series is what a human reviews in Measurement Data Viewer
+  (`wovalab.tdms-viewer`); `tdms.json` records what was written and why TDMS stopped, if it did (LBA-REQ-110).
+- Frames are separated into streams by PNG format (size, bit depth, colour type, interlace), read from the
+  IHDR the splitter already walks. `frames.jsonl` announces each stream with a short header before its first
+  packet; TDMS keeps one frame per second per stream in its own series, `tdms/stream-<n>-<W>x<H>/`, and every
+  split starts with a metadata-only segment that sets the stream's number, size and pixel format on group
+  `Images`, so a viewer knows each resolution before it reads an image (LBA-REQ-111).
 
 ### 3.4 Viewer view — addresses LBA-REQ-004, LBA-REQ-005
 - A single **selected-time** value is the source of truth. The draggable

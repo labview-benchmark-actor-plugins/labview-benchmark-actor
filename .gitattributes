@@ -78,3 +78,6 @@ cleanroom/ubuntu-labview/*.sh text eol=lf
 experiments/mprr-ring/contract/mprr-shared-contract.v1.json -text
 # Cross-plane parity: this file is packaged into the .vsix, so it must be byte-identical on every plane (#108).
 .wiki-canonical.json text eol=lf
+
+# Byte provenance: wei05's golden TDMS output and the PNGs it was built from keep their exact bytes (test/capture-tdms.mjs).
+test/fixtures/tdms/** -text

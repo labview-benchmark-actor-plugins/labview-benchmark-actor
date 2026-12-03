@@ -43,9 +43,102 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   canonical tool for a person to review TDMS files made from captures. They pin the `.vsix` SHA-256, say to
   turn off its **Auto Update**, and state that the mprr transport files named `.tdms` (`VHTRSEG1` segments,
   `DPKT2000` dual packets) are not TDMS and do not open in it (#147).
+- Captures can go to a drive you choose: `labviewBenchmarkActor.captureStorageRoot` (for example `D:\lba-captures`)
+  receives `captures/run-<uuid>/`, and a capture refuses to start, before anything launches, when that folder
+  is missing, not writable or below `labviewBenchmarkActor.captureMinFreeGiB` (default 50) (LBA-REQ-108, #3).
+- Capture Desktop and Capture LabVIEW Launch stream frames through RAM first: ffmpeg pipes PNG frames into a
+  `labviewBenchmarkActor.captureRingMiB` ring (default 256 MiB; the capture needs twice that free), each frame
+  keeps its arrival time as its file's modified time, and `frames.jsonl` and `ring.json` record every frame,
+  the ring's peak use and the drive's write rate. A drive that pauses costs ring space, not frames. Stop
+  fails, after writing the frames already received, when ffmpeg exits with an error or a signal, has to be
+  killed because it did not quit within 4 s, or its output ends inside a frame, and gives the last lines of its
+  stderr or the frame that was cut off. `capture.json`'s
+  dual-packet receipt (`dualPacket`) counts the frames the ring deferred or lost and then says
+  `authoritative: false` instead of claiming every frame arrived (LBA-REQ-109, #3).
+- The same captures write the first frame of each second as TDMS (`images-00001.tdms` and its
+  `.tdms_index`, whose image segments are byte for byte what wei05 `build` writes, and `index.json` in the wei05
+  layout) on a background thread, for review in
+  Measurement Data Viewer; the Output channel prints the first split of each series to open. TDMS needs 256 MiB more free RAM and
+  keeps its frames in flight within it, skips frames rather than slowing the capture, and holds back its own
+  drive writes while PNG frames wait for the drive. Each frame is fsynced and read back before it counts, and a
+  split that cannot be cut back after a failed write is left out of `index.json`. Each frame read back is
+  journaled, so a background thread that dies leaves series that Stop rebuilds with every frame it read back;
+  a file the rebuild cannot read or change (EIO, EACCES) stops it with every file kept for a later one, and a
+  stream whose `index.json` Stop cannot write, or cannot rebuild after the thread died, is listed in `tdms.json`
+  (`unpublished`) and the Output with its journal kept. A rebuild reads split names journaled on Windows or
+  Linux, and never follows or cuts back a link: a split file that is a link or has another name is left out,
+  and only its name in the series folder is removed. A GPU series that cannot be finished is a warning, and Stop still stops the capture.
+  TDMS stops with a warning, keeping the PNG capture, before the drive goes below `captureMinFreeGiB`, and
+  Stop waits at most 240 s for it (120 s for the thread, 120 s to read or rebuild its series and write
+  `tdms.json`), even if the system clock is set back meanwhile. A Capture command while another capture is
+  starting or still stopping is refused, and a capture that fails to start, even after ffmpeg started or when
+  the resource sampler cannot start, stops what it started and leaves a failed `capture-status.json`. A LabVIEW
+  that cannot be run, or an ffmpeg that stopped reading when Stop asks it to quit, is logged in the Output
+  and no longer ends the extension host. `index.json` and `tdms.json` are written to a new file, synced and
+  renamed into place, so they are never written through a link. The background thread creates its split,
+  index and journal files itself and never writes through or removes a file already at their names, and a
+  rebuild never takes an `index.json` that is a link or was replaced while it was read. A thread that met a
+  file at one of those names before it kept a frame writes no `index.json`, so a series already in the folder
+  stays usable. A rebuild reads its journal the same way and stops on one that is a link, removes only the
+  split files its journal names and its own temporary files, and rebuilds an `index.json` with an entry that
+  is not whole. A frame too big for a split of its own, header included, is refused before a split opens, and
+  a background thread that cannot be told to finish is reported in `tdms.json`. A frame that cannot be
+  handed to the background thread stops TDMS (`TDMS_OFFER`), and a frame that wraps the ring with no RAM left
+  to copy it fails the ring's drive writes like a failed write. A Stop while a capture is starting stops it
+  once it has started, and a `gpu.json` or `tdms.json` that cannot be written is named in the Output.
+  A stream that never kept a frame writes no `index.json`, a split that fails to close at Stop is listed in
+  `tdms.json` (`closeFailures`), TDMS never writes or rebuilds through a `tdms` or stream folder that is a
+  link or junction, stops at 32 streams (`TDMS_STREAMS`), reads `index.json` and journals 64 KiB at a time,
+  and rebuilds the series of a background thread that could not be told to finish. A stream whose only
+  journal line failed writes no `index.json` and leaves no journal, a rebuild does not take an `index.json`
+  with a frame outside the splits it lists, a split left out whose close fails is listed in `closeFailures`
+  as left out, and a rebuild of a day-long journal lets the extension host run every 1,024 records.
+  A rebuild does not take an `index.json` naming splits outside the series folder, and with no journal leaves
+  it as it is and reports it; it leaves out a closed split shorter than a frame in it, and replays the journal
+  as each 64 KiB is read. A split that stays in `index.json` after its close fails is reported as staying, and
+  a `tdms` or stream folder name taken by a file stops TDMS with that name (`TDMS_VERIFY`).
+  A `tdms` or stream folder replaced since TDMS made it gets no file, `index.json` or removal through it, a
+  rebuild stops at a journal line of both kinds or over 1 MiB and does not take a split path through `..`,
+  and a close failure that stops TDMS names its folder.
+  TDMS checks the `tdms` folder as well as the stream folder before each file it creates, publishes or
+  removes, so a `tdms` folder replaced by a junction to itself is refused, and a stream folder that already
+  holds an `index.json` gets no frame (`TDMS_VERIFY`). A rebuild uses the journal whenever there is one, even
+  beside a whole `index.json`, fails on a folder at `index.json` before it changes anything, and checks the
+  stream folder and the `tdms` folder again before each change, leaving everything as it is once either was
+  replaced (`TDMS_VERIFY`). A rollover whose close fails names its folder, and a finish that fails a check
+  is reported as `TDMS_VERIFY`, not `TDMS_FINISH`.
+  Only a stream whose frame reached the worker is rebuilt at Stop. TDMS removes a file it created only while
+  its name still leads to it, and a stream folder replaced once `index.json` is in place is reported
+  unpublished (`TDMS_VERIFY`). A rebuild stops at a journal line whose split length does not end at its
+  frame, fails on a folder made at `index.json` after it listed the folder, leaves out an open split whose
+  index does not hold a whole entry for each segment ending at its journaled length, and checks both folders
+  again once the temporary `index.json` is open. A split whose close fails at finish is the reason TDMS
+  stopped ahead of its stream's failure to publish.
+  Each stream folder TDMS writes gets an `index.owner.json` naming the capture, and Stop reads or rebuilds only
+  a stream whose owner file names this capture, so a stream an earlier capture left is never counted. Finish
+  writes no `index.json` once a split or its `.tdms_index` was moved or replaced, and keeps the journal. A
+  rebuild reads on after a short read, tells a missing `index.json` from one it refuses, and removes the
+  journal only while it is still the one it replayed.
+  `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
+- Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
+  depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's
+  frames; a frame in a 1,025th format stops the ring after the frames before it. Each stream gets its own TDMS series in `tdms/stream-<n>-<width>x<height>/`, one frame per second
+  per stream, and every split starts with a short header that sets `Stream`, `Width`, `Height`,
+  `PixelFormat` and `SourceFormat` on group `Images`, so Measurement Data Viewer shows the resolution before
+  any image. The Output channel prints one file to open per stream (LBA-REQ-111, #3).
+- A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
+  `System-Requirements-Specification`), holds what the system around the extension shall do: capture storage
+  on the operator's drive and its checks, frames in RAM before the drive, RAM admission, the capture never
+  slowed by TDMS, review in Measurement Data Viewer 0.6.0, each stream's resolution before its frames, and the
+  wei05 layout (LBA-SYS-REQ-001 to LBA-SYS-REQ-008). LBA-REQ-108 to LBA-REQ-111 now state what the extension
+  shall do and name their system requirements; #6 moves the older system-level rows of the SRS.
 
 ### Fixed
 
+- Captures past frame 99,999 (8,333 s at 12 fps) keep their frame order. ffmpeg names the next frame
+  `frame-100000.png`, and a text sort put it between `frame-10000.png` and `frame-10001.png`, so in a
+  120,000-frame capture 110,000 frames got the wrong `index` and the frames before the boundary negative
+  `tMs`. `capture.json` and the Wayland finalize step now order frames by their number (LBA-REQ-107, #1).
 - `localModelLoop` local timing with thinking models (#143): "first token" is now the first streamed token of
   any kind (Ollama `message.thinking` included), a new "answer started" cue marks the first content or tool
   call, and tokens/s is output tokens over first token to done on both sides. Before, the local rate was
@@ -54,6 +147,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   and `capture.json` never stores an exact twin (same kind, instant and frame). The default clip of
   **Export Clip Between Markers**, `export_capture_clip` and `node out/captureClip.js` counts existing twins
   once, so captures recorded with 1.6.7 still give the right clip (#138).
+- The T-110 test design no longer overflows its wiki test page, which holds at most 16 KiB: it moved to
+  `docs/testing/tdms-capture-test-design.md`, published as its own wiki page, and the T-110 row of the test
+  plan names both test scripts and links it (#13).
 
 ## [1.6.7] - 2026-11-23
 
