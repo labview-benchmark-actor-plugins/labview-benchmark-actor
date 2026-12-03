@@ -225,9 +225,16 @@ capture, made while Desktop Execution Trace Toolkit (DETT) traced the VI runs. T
      with the trace DETT saved in the run folder (`Main Application Instance.det` in 1.6.7), prints the verdict:
      the taskbar-clock tiles and the indicator tile it chose, matched and expected counts with min, p50, p95 and
      max, #19's thresholds at the capture's frame-rate setting (`captureMaxFps`; `fps` in 1.6.7) and PASS or
-     FAIL for each. It exits 0 for PASS, 1 for FAIL and 2 for a refused input.
-  3. Check the chosen tiles against the screen: the taskbar clock of each monitor and the DETT indicator. If a
-     choice is wrong, run step 2 again with `--clock-tile r,c` (once per clock) and `--indicator-tile r,c`.
+     FAIL for each. It exits 0 for PASS and 1 for a measured FAIL. It exits 2 for input it refuses or cannot
+     measure, and the message names the cause and the remedy: no frame-rate setting (pass `--fps n` with the
+     setting the capture ran at); no pair of consecutive frames, also inside `--window-ms` (widen the window or
+     leave it out); no whole second inside the frames (a longer capture or a wider window); no run-close event
+     inside the frames (check that DETT traced this capture); or no tile that meets the selection rule (use the
+     overrides of step 3; the output lists the closest tiles as `candidates`).
+  3. Check the chosen tiles against the screen: the taskbar clock of each monitor and the DETT indicator. Tile
+     r,c is the 64-px square at x = 64c, y = 64r of the frame. If a choice is wrong or missing, run step 2 again
+     with `--clock-tile r,c` (once per clock) and `--indicator-tile r,c`; an override tile is measured, so one
+     that matches nothing is a FAIL.
      `--window-ms from,to` keeps only the frames in that span; with `--window-ms 105000,165000` and each clock
      tile's `everyChange`, the 1.6.7 capture gives the hand-run statistics behind #19's 1.6.7 rows.
 - **Post only the JSON verdict to Discussion #149.** It holds aggregates only: no frame list, path or name.

@@ -9,7 +9,8 @@
 //   - the PNG reader (round trips through every filter, refusals) and the tile thresholds;
 //   - a synthetic run folder of generated PNGs, through the API and the three CLIs: the clock and indicator latencies
 //     are recovered exactly, the busy tile is never chosen, and no output holds a path, a frame name or the user name;
-//   - the clock mapping, the window rule and a 1.6.7-like capture that must FAIL.
+//   - the clock mapping, the window rule, the indicator's choice among changes before and after an event, the
+//     refusal (exit 2) of input that cannot be measured, and a 1.6.7-like capture that must FAIL.
 // Prints one line per failure, the robustness counts and `dett-timing selftest: N/N passed`; exits 1 on any failure.
 
 import { spawnSync } from 'node:child_process';
@@ -660,30 +661,122 @@ try {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The clock mapping, the window rule and a 1.6.7-like capture.
+// The clock mapping, the window rule, the indicator's choice, refusals and a 1.6.7-like capture.
 
 function tilesDoc(frames, fps = 12) {
   return { schema: TILES_SCHEMA, startMs: 0, fps, fpsSource: 'fps', frameClock: null, tileRows: 33, tileCols: 90, sizeChanges: 0, frames };
 }
 
+// A capture that PASSes at 12 fps: frames every 100 ms, the clock tile [18, 89] changing clockPhase ms into every
+// second and the indicator tile [6, 65] indicatorLag ms after each run-close event (null: never); extra adds
+// [tMs, tile] changes.
+function measurable({ spanMs = 20000, clockPhase = 50, events = [3000, 6000, 9000, 12000, 15000], indicatorLag = 150, extra = [] } = {}) {
+  const byTime = new Map();
+  const at = (tMs, tile = null) => {
+    if (!byTime.has(tMs)) byTime.set(tMs, { tMs, tiles: [] });
+    if (tile !== null) byTime.get(tMs).tiles.push(tile);
+  };
+  for (let t = 0; t <= spanMs; t += 100) at(t);
+  if (clockPhase !== null) for (let t = clockPhase; t <= spanMs; t += 1000) at(t, [18, 89]);
+  if (indicatorLag !== null) for (const e of events) at(e + indicatorLag, [6, 65]);
+  for (const [tMs, tile] of extra) at(tMs, tile);
+  return { doc: tilesDoc([...byTime.values()].sort((a, b) => a.tMs - b.tMs)), events: events.map((epochMs) => ({ eventType: 26, epochMs })) };
+}
+
+const lvTimeStamp = (epochMs) => `${LABVIEW_EPOCH_OFFSET_S + BigInt(Math.floor(epochMs / 1000))}.${String(epochMs % 1000).padStart(3, '0')}`;
+
+// The crosscheck CLI over a tiles document and events (whole epoch ms), through --events.
+function crosscheckCli(doc, events, args = []) {
+  const dir = mkdtempSync(join(tmpdir(), 'dett-timing-'));
+  try {
+    writeFileSync(join(dir, 'tiles.json'), JSON.stringify(doc));
+    const eventsDoc = { schema: DETT_EVENTS_SCHEMA, events: events.map((e) => ({ eventType: e.eventType, timeStamp: lvTimeStamp(e.epochMs) })) };
+    writeFileSync(join(dir, 'events.json'), JSON.stringify(eventsDoc));
+    const run = cli('crosscheck.mjs', ['--tiles', join(dir, 'tiles.json'), '--events', join(dir, 'events.json'), ...args]);
+    assertNoLeak(run.stdout + run.stderr, dir, 'crosscheck');
+    return { status: run.status, out: JSON.parse(run.stdout) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 check('crosscheck: phase 900 is a latency of -100 ms; every-change keeps 900', () => {
-  const frames = range(100).map((k) => ({ tMs: k * 100, tiles: [] }));
-  for (let s = 0; s < 10; s += 1) frames.push({ tMs: s * 1000 + 900, tiles: [[18, 89]] });
-  frames.sort((a, b) => a.tMs - b.tMs);
-  const v = crosscheck(tilesDoc(frames), []);
+  const { doc, events } = measurable({ clockPhase: 900 });
+  const v = crosscheck(doc, events);
   const clock = v.clock.tiles[0];
-  assertEq([v.clock.autoTiles, clock.p50Ms, clock.everyChange.p50Ms, clock.pass], [[[18, 89]], -100, 900, true], 'mapped latency');
-  assertEq([v.verdict, v.indicator.tile], ['FAIL', null], 'no indicator, no PASS');
+  assertEq([v.verdict, v.clock.autoTiles, clock.p50Ms, clock.everyChange.p50Ms, clock.pass], ['PASS', [[18, 89]], -100, 900, true], 'mapped latency');
+  assertEq(crosscheckCli(doc, events).status, 0, 'the CLI exits 0 for PASS');
 });
 
 check('crosscheck: the window keeps only pairs inside it; baselines never count', () => {
-  const frames = [0, 100, 200, 300, 400].map((tMs) => ({ tMs, tiles: tMs === 0 ? [] : [[1, 1]] }));
-  assertEq(crosscheck(tilesDoc(frames), [], { windowMs: [100, 300] }).capture.framesUsed, 2, 'the first frame in the window has no pair');
-  frames[2].baseline = true;
-  assertEq(crosscheck(tilesDoc(frames), [], { windowMs: [100, 300] }).capture.framesUsed, 1, 'a baseline is not a pair');
+  const { doc, events } = measurable();
+  const inside = doc.frames.filter((f) => f.tMs >= 2000 && f.tMs <= 18000).length;
+  const v = crosscheck(doc, events, { windowMs: [2000, 18000] });
+  assertEq([v.verdict, v.capture.framesInWindow, v.capture.framesUsed], ['PASS', inside, inside - 1], 'the first frame in the window has no pair');
+  doc.frames.find((f) => f.tMs === 10000).baseline = true;
+  assertEq(crosscheck(doc, events, { windowMs: [2000, 18000] }).capture.framesUsed, inside - 2, 'a baseline is not a pair');
   assertEq(thresholdsFor(0), null, 'no thresholds without a frame rate');
   assertThrows(() => parseArgs(['--tiles', 'x', '--det', 'y', '--window-ms', '9,1']), CrosscheckError, 'usage', 'a window that ends before it starts');
-  assertThrows(() => crosscheck({ ...tilesDoc(frames), schema: 'other' }, []), CrosscheckError, 'bad-tiles', 'not a tiles document');
+  assertThrows(() => crosscheck({ ...doc, schema: 'other' }, events), CrosscheckError, 'bad-tiles', 'not a tiles document');
+});
+
+check('crosscheck: an event whose window holds only earlier changes takes the first of them', () => {
+  const { doc, events } = measurable({ events: [5000], indicatorLag: null, extra: [[4750, [6, 65]], [4960, [6, 65]]] });
+  const v = crosscheck(doc, events, { clockTiles: [[18, 89]], indicatorTile: [6, 65] });
+  assertEq([v.indicator.matched, v.indicator.expected, v.indicator.minMs, v.indicator.maxMs], [1, 1, -250, -250], 'the change at -250 ms, not the one at -40 ms');
+});
+
+check('crosscheck: the first change at or after the event wins over earlier ones', () => {
+  const extra = [4750, 4960, 5120, 5400].map((tMs) => [tMs, [6, 65]]);
+  const { doc, events } = measurable({ events: [5000], indicatorLag: null, extra });
+  const v = crosscheck(doc, events, { clockTiles: [[18, 89]], indicatorTile: [6, 65] });
+  assertEq([v.indicator.matched, v.indicator.minMs, v.indicator.maxMs], [1, 120, 120], 'the change at +120 ms');
+});
+
+check('crosscheck: no frame-rate setting is refused (exit 2) and points at --fps', () => {
+  const { doc, events } = measurable();
+  doc.fps = null;
+  const error = assertThrows(() => crosscheck(doc, events), CrosscheckError, 'no-frame-rate', 'no frame-rate setting');
+  assert(error.message.includes('--fps n'), `the remedy: ${error.message}`);
+  assertEq(crosscheck(doc, events, { fps: 12 }).verdict, 'PASS', '--fps supplies the setting');
+  const run = crosscheckCli(doc, events);
+  assertEq([run.status, run.out.error.code], [2, 'no-frame-rate'], 'the CLI refuses it');
+});
+
+check('crosscheck: no pair of consecutive frames, also inside --window-ms, is refused (exit 2)', () => {
+  const { doc, events } = measurable();
+  assertThrows(() => crosscheck({ ...doc, frames: doc.frames.slice(0, 1) }, events), CrosscheckError, 'no-frame-pairs', 'a single frame');
+  const baselines = { ...doc, frames: doc.frames.map((f) => ({ ...f, baseline: true })) };
+  assertThrows(() => crosscheck(baselines, events), CrosscheckError, 'no-frame-pairs', 'only baselines');
+  const error = assertThrows(() => crosscheck(doc, events, { windowMs: [5000, 5040] }), CrosscheckError, 'no-frame-pairs', 'a window with one frame');
+  assert(error.message.includes('--window-ms 5000,5040') && error.message.includes('widen the window'), `the remedy: ${error.message}`);
+  const run = crosscheckCli(doc, events, ['--window-ms', '5010,5040']);
+  assertEq([run.status, run.out.error.code], [2, 'no-frame-pairs'], 'the CLI refuses a window without a frame');
+});
+
+check('crosscheck: no clock or indicator tile meeting the selection rule is refused (exit 2) and points at the overrides', () => {
+  const noClock = measurable({ clockPhase: null });
+  const clockError = assertThrows(() => crosscheck(noClock.doc, noClock.events), CrosscheckError, 'no-tile', 'no clock tile');
+  assert(clockError.message.includes('--clock-tile r,c') && !clockError.message.includes('--indicator-tile'), `the clock remedy: ${clockError.message}`);
+  const noIndicator = measurable({ indicatorLag: null });
+  const indicatorError = assertThrows(() => crosscheck(noIndicator.doc, noIndicator.events), CrosscheckError, 'no-tile', 'no indicator tile');
+  assert(indicatorError.message.includes('--indicator-tile r,c') && !indicatorError.message.includes('--clock-tile'), `the indicator remedy: ${indicatorError.message}`);
+  const run = crosscheckCli(noIndicator.doc, noIndicator.events);
+  assertEq([run.status, run.out.error.code, run.out.candidates.clock[0].tile], [2, 'no-tile', [18, 89]], 'the CLI refuses it and lists the candidates');
+  const v = crosscheck(noIndicator.doc, noIndicator.events, { indicatorTile: [6, 65] });
+  assertEq([v.verdict, v.indicator.matched, v.reasons], ['FAIL', 0, ['indicator tile 6,65: no run-close event matched']], 'an override tile is measured');
+});
+
+check('crosscheck: frames without a whole second or a run-close event inside them are refused (exit 2)', () => {
+  const { doc, events } = measurable();
+  const short = { ...doc, frames: doc.frames.filter((f) => f.tMs <= 1500) };
+  assertThrows(() => crosscheck(short, events), CrosscheckError, 'no-whole-second', 'frames spanning 1.5 s');
+  const elsewhere = measurable({ events: [30000], indicatorLag: null });
+  const error = assertThrows(() => crosscheck(elsewhere.doc, elsewhere.events), CrosscheckError, 'no-events', 'a trace of another run');
+  assert(error.message.includes('the trace holds 1') && error.message.includes('check that DETT traced this capture'), `the remedy: ${error.message}`);
+  assertThrows(() => crosscheck(doc, []), CrosscheckError, 'no-events', 'no event at all');
+  const run = crosscheckCli(doc, [], ['--clock-tile', '18,89', '--indicator-tile', '6,65']);
+  assertEq([run.status, run.out.error.code], [2, 'no-events'], 'overrides cannot measure without events');
 });
 
 check('crosscheck: a 1.6.7-like capture (clock +540 ms, indicator +600 ms) FAILs at 12 fps', () => {

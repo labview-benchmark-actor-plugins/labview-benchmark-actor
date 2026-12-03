@@ -22,8 +22,12 @@
 // <= 100 ms and p95 <= 1000/fps + 60 ms, indicator p95 <= 1000/fps + 150 ms. --window-ms from,to keeps only the
 // frames with tMs in [from, to], and only pairs of consecutive frames both inside it, as the prototype did.
 //
-// Prints one JSON verdict of aggregates (no per-frame data, absolute times or paths) and exits 0 for PASS, 1 for
-// FAIL and 2 for a usage error or refused input ({ error: { code, offset, message } }).
+// Prints one JSON verdict of aggregates (no per-frame data, absolute times or paths) and exits 0 for PASS and 1 for
+// a measured FAIL. It exits 2 and prints { error: { code, offset, message } } for a usage error and for input it
+// refuses or cannot measure, the message naming the cause and the remedy: no frame-rate setting (no-frame-rate),
+// no pair of consecutive frames, also inside --window-ms (no-frame-pairs), no whole second (no-whole-second) or
+// run-close event (no-events) inside the frames, or no clock or indicator tile chosen (no-tile, which points at
+// --clock-tile and --indicator-tile and also prints the closest candidates).
 
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -40,11 +44,12 @@ export const INDICATOR_RULE = Object.freeze({ minMatchedShare: 0.9, minNearEvent
 const CANDIDATES_SHOWN = 10;
 
 export class CrosscheckError extends Error {
-  constructor(code, detail) {
+  constructor(code, detail, candidates = null) {
     super(`${code}: ${detail}`);
     this.name = 'CrosscheckError';
     this.code = code;
     this.offset = null;
+    this.candidates = candidates;
   }
 }
 
@@ -109,6 +114,14 @@ export function eventsFromDocument(doc) {
   });
 }
 
+// The whole seconds expected of a clock: those in which a change at any latency in (-200, +800] would fall inside
+// the frames.
+function wholeSeconds(startMs, firstT, lastT) {
+  const first = Math.ceil((startMs + firstT - CLOCK_LATENCY_MS.above) / 1000);
+  const last = Math.floor((startMs + lastT - CLOCK_LATENCY_MS.atMost) / 1000);
+  return { first, last, count: Math.max(0, last - first + 1) };
+}
+
 // The taskbar-clock measure of one tile's change times (ascending, ms since startMs).
 function clockMetrics(times, startMs, firstT, lastT) {
   const phases = [];
@@ -122,12 +135,10 @@ function clockMetrics(times, startMs, firstT, lastT) {
     const second = Math.round((a - latency) / 1000);
     if (!firstBySecond.has(second)) firstBySecond.set(second, latency);
   }
-  // A whole second is expected when a change at any latency in (-200, +800] would fall inside the frames.
-  const firstSecond = Math.ceil((startMs + firstT - CLOCK_LATENCY_MS.above) / 1000);
-  const lastSecond = Math.floor((startMs + lastT - CLOCK_LATENCY_MS.atMost) / 1000);
-  const expected = Math.max(0, lastSecond - firstSecond + 1);
+  const seconds = wholeSeconds(startMs, firstT, lastT);
+  const expected = seconds.count;
   const latencies = [];
-  for (const [second, latency] of firstBySecond) if (second >= firstSecond && second <= lastSecond) latencies.push(latency);
+  for (const [second, latency] of firstBySecond) if (second >= seconds.first && second <= seconds.last) latencies.push(latency);
   const stats = summarize(latencies);
   const durationS = (lastT - firstT) / 1000;
   const changesPerSecond = durationS > 0 ? times.length / durationS : null;
@@ -149,8 +160,11 @@ function indicatorMetrics(times, expectedEvents, allEvents) {
       const v = times[i] - e;
       if (v < from) continue;
       if (v > to) break;
-      best = v;
-      if (v >= 0) break;
+      if (v >= 0) {
+        best = v;
+        break;
+      }
+      if (best === null) best = v;
     }
     if (best !== null) latencies.push(best);
   }
@@ -179,7 +193,7 @@ function statsJson(stats) {
 }
 
 function clockJson(tile, m, thresholds) {
-  const pass = thresholds !== null && m.matched > 0 && m.stats.p50 <= thresholds.clockP50Ms && m.stats.p95 <= thresholds.clockP95Ms;
+  const pass = m.matched > 0 && m.stats.p50 <= thresholds.clockP50Ms && m.stats.p95 <= thresholds.clockP95Ms;
   return {
     tile,
     changes: m.changes,
@@ -197,6 +211,7 @@ function clockJson(tile, m, thresholds) {
 /**
  * The Stage 6 verdict. tilesDoc is a frame-tiles.mjs document, events a list of { eventType, epochMs }.
  * Options: fps (overrides the document's setting), windowMs [from, to], clockTiles [[r, c], ...], indicatorTile [r, c].
+ * Throws a CrosscheckError for input it refuses or cannot measure (see the header).
  */
 export function crosscheck(tilesDoc, events, { fps = null, windowMs = null, clockTiles = null, indicatorTile = null } = {}) {
   validateTiles(tilesDoc);
@@ -208,7 +223,12 @@ export function crosscheck(tilesDoc, events, { fps = null, windowMs = null, cloc
   const frameRate = fps ?? tilesDoc.fps ?? null;
   const fpsSource = fps !== null ? 'option' : tilesDoc.fps === null || tilesDoc.fps === undefined ? null : tilesDoc.fpsSource ?? null;
   const thresholds = thresholdsFor(frameRate);
+  if (thresholds === null) {
+    throw new CrosscheckError('no-frame-rate', 'the tiles document has no usable frame-rate setting (captureMaxFps, or fps in '
+      + "1.6.7), and #19's thresholds depend on it: pass --fps n with the setting the capture ran at");
+  }
   const { startMs, frames } = tilesDoc;
+  const windowText = windowMs === null ? null : `--window-ms ${windowMs[0]},${windowMs[1]}`;
 
   const inWindow = (t) => windowMs === null || (t >= windowMs[0] && t <= windowMs[1]);
   const changeTimes = new Map();
@@ -229,18 +249,31 @@ export function crosscheck(tilesDoc, events, { fps = null, windowMs = null, cloc
       changeTimes.get(key).times.push(frame.tMs);
     }
   });
+  if (framesUsed === 0) {
+    throw new CrosscheckError('no-frame-pairs', windowText === null
+      ? `the capture has no pair of consecutive frames (${frames.length} frames; a frame after a gap or a size change `
+        + 'starts over), so no change can be timed: capture a run with at least two frames in a row'
+      : `${windowText} holds no pair of consecutive frames (it holds ${framesInWindow} of the ${frames.length} frames), `
+        + 'so no change can be timed: widen the window or leave it out');
+  }
   for (const entry of changeTimes.values()) entry.times.sort((a, b) => a - b);
   const timesOf = (tile) => changeTimes.get(tileKey(tile))?.times ?? [];
 
+  if (wholeSeconds(startMs, firstT, lastT).count === 0) {
+    throw new CrosscheckError('no-whole-second', `the frames span ${round3(lastT - firstT)} ms, which holds no whole second the `
+      + `taskbar clock can be timed in: ${windowText === null ? 'use a longer capture' : 'widen --window-ms'}`);
+  }
   const byType = {};
   for (const event of events) byType[event.eventType] = (byType[event.eventType] ?? 0) + 1;
   const runClose = events.filter((e) => e.eventType === RUN_CLOSE_EVENT_TYPE).map((e) => e.epochMs - startMs).sort((a, b) => a - b);
-  const observable = framesInWindow > 0
-    ? runClose.filter((e) => e + INDICATOR_WINDOW_MS.from >= firstT && e + INDICATOR_WINDOW_MS.to <= lastT)
-    : [];
+  const observable = runClose.filter((e) => e + INDICATOR_WINDOW_MS.from >= firstT && e + INDICATOR_WINDOW_MS.to <= lastT);
+  if (observable.length === 0) {
+    throw new CrosscheckError('no-events', `no run-close event (DETT type ${RUN_CLOSE_EVENT_TYPE}) has its whole `
+      + `[${INDICATOR_WINDOW_MS.from}, +${INDICATOR_WINDOW_MS.to}] ms window inside the frames (the trace holds ${runClose.length}): `
+      + `check that DETT traced this capture${windowText === null ? '' : ', or widen --window-ms'}`);
+  }
 
-  const haveFrames = framesInWindow > 0;
-  const clockOf = (tile) => clockMetrics(timesOf(tile), startMs, haveFrames ? firstT : 0, haveFrames ? lastT : 0);
+  const clockOf = (tile) => clockMetrics(timesOf(tile), startMs, firstT, lastT);
   const indicatorOf = (tile) => indicatorMetrics(timesOf(tile), observable, runClose);
   const clockCandidates = [...changeTimes.values()].map(({ tile }) => ({ tile, m: clockOf(tile) }));
   const indicatorCandidates = [...changeTimes.values()].map(({ tile }) => ({ tile, m: indicatorOf(tile) }));
@@ -250,35 +283,46 @@ export function crosscheck(tilesDoc, events, { fps = null, windowMs = null, cloc
     || nullsLast(a.m.stats.spread, b.m.stats.spread) || b.m.matched - a.m.matched || byTile(a, b);
   indicatorCandidates.sort(indicatorRank);
   const autoIndicator = indicatorCandidates.length > 0 && indicatorCandidates[0].m.meetsRule ? indicatorCandidates[0].tile : null;
-
-  const reasons = [];
-  if (thresholds === null) reasons.push('no frame-rate setting: the thresholds need captureMaxFps or fps (or --fps)');
-  if (framesUsed === 0) reasons.push('no pair of consecutive frames to compare');
+  const clockRank = (a, b) => Number(b.m.meetsRule) - Number(a.m.meetsRule) || b.m.coverage - a.m.coverage
+    || nullsLast(a.m.stats.spread, b.m.stats.spread) || byTile(a, b);
+  const candidates = {
+    clock: [...clockCandidates].sort(clockRank).slice(0, CANDIDATES_SHOWN).map(({ tile, m }) => ({
+      tile, changes: m.changes, changesPerSecond: round3(m.changesPerSecond), coverage: round3(m.coverage), spreadMs: round3(m.stats.spread), p50Ms: round3(m.stats.p50), meetsRule: m.meetsRule,
+    })),
+    indicator: indicatorCandidates.slice(0, CANDIDATES_SHOWN).map(({ tile, m }) => ({
+      tile, changes: m.changes, matched: m.matched, expected: m.expected, nearEventShare: round3(m.nearEventShare), spreadMs: round3(m.stats.spread), p50Ms: round3(m.stats.p50), meetsRule: m.meetsRule,
+    })),
+  };
 
   const clockChosen = clockTiles ?? autoClock;
+  const indicatorChosen = indicatorTile ?? autoIndicator;
+  if (clockChosen.length === 0 || indicatorChosen === null) {
+    const missing = [];
+    if (clockChosen.length === 0) missing.push('no taskbar-clock tile met the selection rule: pass --clock-tile r,c once per clock');
+    if (indicatorChosen === null) missing.push('no indicator tile met the selection rule: pass --indicator-tile r,c');
+    throw new CrosscheckError('no-tile', `${missing.join('; ')} (tile r,c is the 64-px square at x = 64c, y = 64r of the frame; `
+      + 'candidates lists the closest tiles)', candidates);
+  }
+
+  const reasons = [];
   const clockEntries = clockChosen.map((tile) => clockJson(tile, clockOf(tile), thresholds));
-  if (clockChosen.length === 0) reasons.push('no clock tile: none met the selection rule (use --clock-tile r,c)');
   for (const entry of clockEntries) {
     const name = `clock tile ${tileKey(entry.tile)}`;
     if (entry.matched === 0) reasons.push(`${name}: no change in any expected whole second`);
-    else if (thresholds !== null) {
+    else {
       if (entry.p50Ms > thresholds.clockP50Ms) reasons.push(`${name}: p50 ${entry.p50Ms} ms > ${round3(thresholds.clockP50Ms)} ms`);
       if (entry.p95Ms > thresholds.clockP95Ms) reasons.push(`${name}: p95 ${entry.p95Ms} ms > ${round3(thresholds.clockP95Ms)} ms`);
     }
   }
-  const clockPass = thresholds !== null && clockEntries.length > 0 && clockEntries.every((e) => e.pass);
+  const clockPass = clockEntries.every((e) => e.pass);
 
-  const indicatorChosen = indicatorTile ?? autoIndicator;
-  const im = indicatorChosen === null ? null : indicatorOf(indicatorChosen);
-  if (indicatorChosen === null) reasons.push('no indicator tile: none met the selection rule (use --indicator-tile r,c)');
-  else if (im.matched === 0) reasons.push(`indicator tile ${tileKey(indicatorChosen)}: no run-close event matched`);
-  else if (thresholds !== null && im.stats.p95 > thresholds.indicatorP95Ms) {
+  const im = indicatorOf(indicatorChosen);
+  if (im.matched === 0) reasons.push(`indicator tile ${tileKey(indicatorChosen)}: no run-close event matched`);
+  else if (im.stats.p95 > thresholds.indicatorP95Ms) {
     reasons.push(`indicator tile ${tileKey(indicatorChosen)}: p95 ${round3(im.stats.p95)} ms > ${round3(thresholds.indicatorP95Ms)} ms`);
   }
-  const indicatorPass = thresholds !== null && im !== null && im.matched > 0 && im.stats.p95 <= thresholds.indicatorP95Ms;
+  const indicatorPass = im.matched > 0 && im.stats.p95 <= thresholds.indicatorP95Ms;
 
-  const clockRank = (a, b) => Number(b.m.meetsRule) - Number(a.m.meetsRule) || b.m.coverage - a.m.coverage
-    || nullsLast(a.m.stats.spread, b.m.stats.spread) || byTile(a, b);
   return {
     schema: VERDICT_SCHEMA,
     verdict: clockPass && indicatorPass ? 'PASS' : 'FAIL',
@@ -286,7 +330,7 @@ export function crosscheck(tilesDoc, events, { fps = null, windowMs = null, cloc
     fps: frameRate,
     fpsSource,
     frameClock: tilesDoc.frameClock ?? null,
-    thresholds: thresholds === null ? null : {
+    thresholds: {
       frameIntervalMs: round3(thresholds.frameIntervalMs),
       clockP50Ms: thresholds.clockP50Ms,
       clockP95Ms: round3(thresholds.clockP95Ms),
@@ -297,7 +341,7 @@ export function crosscheck(tilesDoc, events, { fps = null, windowMs = null, cloc
       framesInWindow,
       framesUsed,
       windowMs: windowMs === null ? null : [windowMs[0], windowMs[1]],
-      spanMs: haveFrames ? round3(lastT - firstT) : 0,
+      spanMs: round3(lastT - firstT),
       tileRows: tilesDoc.tileRows,
       tileCols: tilesDoc.tileCols,
       sizeChanges: isCount(tilesDoc.sizeChanges) ? tilesDoc.sizeChanges : null,
@@ -308,21 +352,14 @@ export function crosscheck(tilesDoc, events, { fps = null, windowMs = null, cloc
       selection: indicatorTile === null ? 'auto' : 'override',
       autoTile: autoIndicator,
       tile: indicatorChosen,
-      changes: im?.changes ?? 0,
-      matched: im?.matched ?? 0,
-      expected: im?.expected ?? observable.length,
-      nearEventShare: round3(im?.nearEventShare ?? null),
-      ...statsJson(im?.stats ?? summarize([])),
+      changes: im.changes,
+      matched: im.matched,
+      expected: im.expected,
+      nearEventShare: round3(im.nearEventShare),
+      ...statsJson(im.stats),
       pass: indicatorPass,
     },
-    candidates: {
-      clock: [...clockCandidates].sort(clockRank).slice(0, CANDIDATES_SHOWN).map(({ tile, m }) => ({
-        tile, changes: m.changes, changesPerSecond: round3(m.changesPerSecond), coverage: round3(m.coverage), spreadMs: round3(m.stats.spread), p50Ms: round3(m.stats.p50), meetsRule: m.meetsRule,
-      })),
-      indicator: indicatorCandidates.slice(0, CANDIDATES_SHOWN).map(({ tile, m }) => ({
-        tile, changes: m.changes, matched: m.matched, expected: m.expected, nearEventShare: round3(m.nearEventShare), spreadMs: round3(m.stats.spread), p50Ms: round3(m.stats.p50), meetsRule: m.meetsRule,
-      })),
-    },
+    candidates,
   };
 }
 
@@ -404,7 +441,10 @@ function main(argv) {
         process.stderr.write('usage: node crosscheck.mjs --tiles tiles.json (--det trace.det | --events events.json) '
           + '[--clock-tile r,c]... [--indicator-tile r,c] [--fps n] [--window-ms from,to]\n');
       }
-      process.stdout.write(`${JSON.stringify({ error: error instanceof CrosscheckError ? { code: error.code, offset: null, message: error.message } : errorJson(error) })}\n`);
+      process.stdout.write(`${JSON.stringify({
+        error: error instanceof CrosscheckError ? { code: error.code, offset: null, message: error.message } : errorJson(error),
+        ...(error instanceof CrosscheckError && error.candidates !== null ? { candidates: error.candidates } : {}),
+      })}\n`);
       return 2;
     }
     process.stdout.write(`${JSON.stringify({ error: { code: 'internal', offset: null, message: error?.name ?? 'Error' } })}\n`);
