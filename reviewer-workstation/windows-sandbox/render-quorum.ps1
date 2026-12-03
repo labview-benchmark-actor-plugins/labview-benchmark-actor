@@ -11,7 +11,7 @@
   sign-release.ps1 already signs and verifies the quorum; this script re-signs or re-verifies on its own.
 .EXAMPLE
   .\render-quorum.ps1 all -Version 2.0.0 -Attestation D:\lba-release\2.0.0\attestation-2.0.0.json -CandidateRepo D:\lba-release\2.0.0\cand `
-    -Kit D:\lba-sandbox\kit -KeyDir $HOME\ecosystem-work\reviewer\secret\2.0.0 -Out D:\lba-release\2.0.0\results\quorum
+    -Kit D:\lba-sandbox\kit -KeyDir $HOME\lba-reviewer\secret\2.0.0 -Out D:\lba-release\2.0.0\results\quorum
 #>
 [CmdletBinding()]
 param(

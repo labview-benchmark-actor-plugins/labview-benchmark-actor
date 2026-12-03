@@ -24,7 +24,7 @@
 .EXAMPLE
   .\sign-release.ps1 -Version 2.0.0 -Commit <40-hex> -Vsix D:\lba-release\2.0.0\labview-benchmark-actor-2.0.0.vsix `
     -Attestation D:\lba-release\2.0.0\attestation-2.0.0.json -CandidateRepo D:\lba-release\2.0.0\cand -Kit D:\lba-sandbox\kit `
-    -KeyDir $HOME\ecosystem-work\reviewer\secret\2.0.0 -Notes 'Tree view, panel and status bar render; no errors' -Out D:\lba-release\2.0.0\results\sign
+    -KeyDir $HOME\lba-reviewer\secret\2.0.0 -Notes 'Tree view, panel and status bar render; no errors' -Out D:\lba-release\2.0.0\results\sign
 #>
 [CmdletBinding()]
 param(

@@ -310,5 +310,5 @@ key material). Then:
 | Release agreement (committed) | `tools/release-governance/release-agreement.json` |
 | Marketplace publish credential | none stored: Trusted Publishing policy on the `svelderrainruiz` publisher for `extension-release.yml` + environment `marketplace` |
 | `ext-v*` tag push | the operator's approval (he approves every LBA deployment; the `marketplace` environment approval is his alone, and the agent never calls `pending_deployments`) |
-| Reviewer keys (Sandbox) | `%USERPROFILE%\ecosystem-work\reviewer\secret\X.Y.Z\` (owner-only ACL; read-only map) |
+| Reviewer keys (Sandbox) | `%USERPROFILE%\lba-reviewer\secret\X.Y.Z\` (owner-only ACL; read-only map) |
 | Sandbox results | `D:\lba-release\X.Y.Z\results\` |

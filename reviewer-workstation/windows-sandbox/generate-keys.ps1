@@ -12,7 +12,7 @@
   key. -KeyDir must be new or empty and outside every repository; nothing here overwrites a key.
 .EXAMPLE
   .\generate-keys.ps1 -Version 2.0.0 -CandidateRepo D:\lba-release\2.0.0\cand -Kit D:\lba-sandbox\kit `
-    -KeyDir $HOME\ecosystem-work\reviewer\secret\2.0.0 -Out D:\lba-release\2.0.0\results\keys
+    -KeyDir $HOME\lba-reviewer\secret\2.0.0 -Out D:\lba-release\2.0.0\results\keys
 #>
 [CmdletBinding()]
 param(
