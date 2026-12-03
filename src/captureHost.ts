@@ -24,8 +24,17 @@ export function ffmpegRunnable(cmd: string): boolean {
 
 /** LBA-REQ-112: what `<ffmpeg> -version` prints, or '' when it cannot say; ffmpegPassthroughArgs picks the option from it. */
 export function ffmpegVersionText(cmd: string): string {
+  return ffmpegOutput(cmd, ['-version']);
+}
+
+/** LBA-REQ-117: what `<ffmpeg> -hide_banner -h filter=metadata` prints, or '' when it cannot say; ffmpegFrameGrabTimesSupported reads it. */
+export function ffmpegMetadataFilterHelpText(cmd: string): string {
+  return ffmpegOutput(cmd, ['-hide_banner', '-h', 'filter=metadata']);
+}
+
+function ffmpegOutput(cmd: string, args: string[]): string {
   try {
-    const result = spawnSync(cmd, ['-version'], { windowsHide: true, timeout: 5000, encoding: 'utf8' });
+    const result = spawnSync(cmd, args, { windowsHide: true, timeout: 5000, encoding: 'utf8' });
     return typeof result.stdout === 'string' ? result.stdout : '';
   } catch {
     return '';

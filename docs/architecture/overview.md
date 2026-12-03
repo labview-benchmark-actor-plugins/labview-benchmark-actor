@@ -133,7 +133,7 @@ multi-VM / Codespace topology.
   bridge is secret-safe (ADR-0032); proven live — the agent detected a real
   `password:` prompt (exit 42) and handed off without answering.
 
-### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107, LBA-REQ-108, LBA-REQ-109, LBA-REQ-110, LBA-REQ-111, LBA-REQ-112, LBA-REQ-116
+### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107, LBA-REQ-108, LBA-REQ-109, LBA-REQ-110, LBA-REQ-111, LBA-REQ-112, LBA-REQ-116, LBA-REQ-117
 - The agentic actor drives a run and emits a **schema-versioned run result**:
   an ordered metric time-series and an ordered set of captured pictures, all on
   one run clock. This schema is the contract between actor and viewer.
@@ -149,7 +149,7 @@ multi-VM / Codespace topology.
   read the same folder (LBA-REQ-108).
 - A desktop or LabVIEW-launch capture streams through RAM first: ffmpeg pipes PNG frames into one
   preallocated `captureRingMiB` ring (admitted only when twice its size is free), each frame gets a short
-  packet with its arrival time, and a drain writes the oldest frame to the run folder and releases its bytes
+  packet with its time (LBA-REQ-117) and its arrival tick, and a drain writes the oldest frame to the run folder and releases its bytes
   only after the write. A frame that does not fit keeps its short packet in `frames.jsonl` but leaves a gap
   in the frame files, which assembly and clips skip at the real frame times, while the dual-packet receipt
   in `capture.json` counts it as a missing long payload; `frames.jsonl` receives
@@ -172,7 +172,7 @@ multi-VM / Codespace topology.
 - A LabVIEW-launch capture's rate is what the host ingests, up to `captureMaxFps` (default 12, at least 1, no
   upper limit): ffmpeg grabs at the maximum and passes through only the frames it grabbed, so the ring, the
   drive and TDMS never carry copies. `capture-meta.json` records the maximum and the Output channel reports
-  the achieved rate from the frames' arrival times (LBA-REQ-112).
+  the achieved rate from the frames' times (LBA-REQ-112).
 - A frame source that stops or stalls is reported while the capture runs. A watch counts the frames the ring
   takes in and looks at the count once a second from the handover: no frame for longer than max(5 s, 10 frame
   periods) marks the source stalled, the next frame marks it running again, and a recorder that exits before
@@ -181,6 +181,15 @@ multi-VM / Codespace topology.
   frames, `lastFrameAt`, reason, exit), rewritten at a tick only when it changed, never once per frame. The
   recorder is not restarted; Stop assembles the frames it sent. The GNOME Shell recorder's frames are only
   seen at Stop, so on Wayland only its exit is reported (LBA-REQ-116).
+- Each frame is timed when ffmpeg grabbed it from the screen, not when its PNG reached the extension, which
+  is 0.35 to 0.9 s later at a 12 fps maximum. When its metadata filter has the `direct` option (ffmpeg 4.3 and
+  later), ffmpeg runs in the run folder and lists each frame's wall-clock grab time in
+  `frame-grab-times.txt` as the frame passes; a stamper gives ring frame k the listed frame k-1's time, and the
+  ring puts it in the short packet, the stream header and the file's mtime, so TDMS, `capture.json` and clips
+  follow it. The first grab time it cannot trust (not listed yet, out of order, ahead of the clock or too old)
+  times that frame and every later one by its arrival, so one capture never mixes the two clocks.
+  `capture-meta.json` and `capture.json` record `frameClock` (`recorder`, `arrival` with the reason, or
+  `recording` on GNOME Wayland). The stall watch still counts arrivals (LBA-REQ-117).
 
 ### 3.4 Viewer view — addresses LBA-REQ-004, LBA-REQ-005
 - A single **selected-time** value is the source of truth. The draggable
