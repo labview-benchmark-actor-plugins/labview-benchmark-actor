@@ -73,8 +73,10 @@ kept as `visual-verdict-<v>.json` in `-Out`, and no quorum is signed. Exit 0 alw
 
 ## Keys
 
-Reviewer keys are exact-version. `generate-keys.ps1` creates `-KeyDir` with an owner-only ACL (the user and SYSTEM),
-maps it read-write for that run only, enrolls the visual and quorum keys inside the Sandbox, and writes only the
+Reviewer keys are exact-version. `generate-keys.ps1` creates `-KeyDir` (or takes an existing empty one) and replaces
+its ACL with an owner-only one: protected, owned by the user, and allow full control for the user and SYSTEM only.
+It re-reads and verifies that ACL before anything is mapped or generated (any other rule exits 6), then maps it
+read-write for that run only, enrolls the visual and quorum keys inside the Sandbox, and writes only the
 public allowlist entries to the results. The key folder may not sit inside, or contain, the candidate, this checkout,
 the results or any other mapped folder, and keys are never overwritten. A key file (`.pem`, `.key`, `.p8`, `.pfx`,
 `.p12`) or any file from the key folder is refused as an input: keys reach a Sandbox only through the `C:\keys` map.
@@ -132,5 +134,6 @@ no key path is copied in, that `release-stage-win.ps1` keeps the hyperv order, t
 a signed decision other than `-Verdict` is refused (exit 5) and a UI record of another decision is deleted, that a stale
 step `.exit` file is never read as a new step's result, that a `node.exe` without the `.nvmrc` ProductVersion is
 refused, that the painted-clock harness refuses an existing `-Results` folder and leaves its files
-untouched, and that `-WhatIf` calls no `wsb`. The pwsh cases need pwsh on Windows and are reported as skipped elsewhere. Run it inside
+untouched, that an existing key folder with another user's rule ends with exactly the owner-only ACL and that the ACL
+check refuses any other rule, a deny rule, inheritance or another owner (exit 6), and that `-WhatIf` calls no `wsb`. The pwsh cases need pwsh on Windows and are reported as skipped elsewhere. Run it inside
 a Sandbox or on the Linux workstation, as all repository code.

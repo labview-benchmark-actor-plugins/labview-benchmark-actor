@@ -729,6 +729,66 @@ function Assert-LbaKeyDirOutsideRepos {
   }
 }
 
+# The key folder's ACL is exactly: protected (no inherited rule), owned by the user, and one allow FullControl rule
+# (container and object inherit) for the user and one for SYSTEM. Get-LbaKeyDirAclProblem lists every difference.
+function Get-LbaKeyDirAclProblem {
+  [CmdletBinding()] param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$UserSid)
+  $want = @($UserSid, 'S-1-5-18' | Select-Object -Unique)
+  $sidType = [Security.Principal.SecurityIdentifier]
+  $problems = @()
+  try { $acl = Get-Acl -LiteralPath $Path } catch { return @("its ACL cannot be read: $($_.Exception.Message)") }
+  if (-not $acl.AreAccessRulesProtected) { $problems += 'inheritance is not disabled' }
+  $owner = $acl.GetOwner($sidType)
+  if (-not $owner -or $owner.Value -ne $UserSid) { $problems += "the owner is $(if ($owner) { $owner.Value } else { 'unknown' }), not $UserSid" }
+  $seen = @()
+  foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+    $sid = $rule.IdentityReference.Value
+    $ok = ($want -contains $sid) -and ($seen -notcontains $sid) -and
+      $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and -not $rule.IsInherited -and
+      $rule.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl -and
+      $rule.InheritanceFlags -eq ([Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit') -and
+      $rule.PropagationFlags -eq [Security.AccessControl.PropagationFlags]::None
+    if ($ok) { $seen += $sid } else { $problems += "unexpected rule: $($rule.AccessControlType) $sid $($rule.FileSystemRights) ($($rule.InheritanceFlags); $($rule.PropagationFlags); inherited $($rule.IsInherited))" }
+  }
+  foreach ($sid in $want) { if ($seen -notcontains $sid) { $problems += "no allow FullControl rule for $sid" } }
+  return $problems
+}
+
+function Assert-LbaKeyDirAcl {
+  [CmdletBinding()] param([Parameter(Mandatory)][string]$Path, [string]$UserSid = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value))
+  $problems = @(Get-LbaKeyDirAclProblem -Path $Path -UserSid $UserSid)
+  if ($problems.Count) { throw "LBA_HOST: the ACL of the key folder $Path is not owner-only: $($problems -join '; ')" }
+}
+
+# Replaces the key folder's ACL with the owner-only one, whatever it held before (explicit rules for other users
+# included), then re-reads and verifies it. The access rules are written first, so the user holds the right to take
+# ownership when the owner is written.
+function Protect-LbaKeyDir {
+  [CmdletBinding()] param([Parameter(Mandatory)][string]$Path, [string]$UserSid = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value))
+  $dir = Get-Item -LiteralPath $Path -Force
+  if (-not $dir.PSIsContainer) { throw "LBA_HOST: the key folder $Path is not a folder" }
+  $null = Get-Acl -LiteralPath $Path # loads the access-control assembly on PowerShell 7
+  $extensions = 'System.IO.FileSystemAclExtensions' -as [type]
+  $apply = {
+    param($sec)
+    if ($extensions) { $extensions::SetAccessControl([IO.DirectoryInfo]$dir, [Security.AccessControl.DirectorySecurity]$sec) } else { $dir.SetAccessControl($sec) }
+  }
+  try {
+    $access = New-Object Security.AccessControl.DirectorySecurity
+    $access.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @($UserSid, 'S-1-5-18' | Select-Object -Unique)) {
+      $access.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)),
+        [Security.AccessControl.FileSystemRights]::FullControl, [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+        [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)))
+    }
+    & $apply $access
+    $owner = New-Object Security.AccessControl.DirectorySecurity
+    $owner.SetOwner((New-Object Security.Principal.SecurityIdentifier($UserSid)))
+    & $apply $owner
+  } catch { throw "LBA_HOST: the ACL of the key folder $Path could not be set: $($_.Exception.Message)" }
+  Assert-LbaKeyDirAcl -Path $Path -UserSid $UserSid
+}
+
 # Reads a JSON file the Sandbox wrote into the results folder.
 function Read-LbaResultJson {
   [CmdletBinding()] param([Parameter(Mandatory)][string]$Name)
@@ -745,5 +805,5 @@ Export-ModuleMember -Function Start-LbaPlan, Test-LbaDryRun, Add-LbaStep, Get-Lb
   Get-LbaWsbCommand, Assert-LbaNoNetwork, New-LbaWsbConfig, Assert-LbaNotKeyFile, Assert-LbaNoPrivateKey, Resolve-LbaKit, Get-LbaStationMaps,
   Enter-LbaSandboxLock, Exit-LbaSandboxLock, Start-LbaSandbox, Stop-LbaSandbox, Connect-LbaSandbox, Invoke-LbaSandbox, Wait-LbaSandboxStep, Wait-LbaSandboxLog,
   Use-LbaStation, Invoke-LbaStation, Read-LbaResultJson, Get-LbaStation, Assert-LbaLbabusPin, Invoke-LbaBootstrap, Invoke-LbaStagePlan, Invoke-LbaInstall,
-  Assert-LbaStagedFrame, Assert-LbaKeyDirOutsideRepos, Write-LbaControlFile, Invoke-LbaStageVsix, Invoke-LbaGuard, Invoke-LbaConfigureVisual,
+  Assert-LbaStagedFrame, Assert-LbaKeyDirOutsideRepos, Get-LbaKeyDirAclProblem, Assert-LbaKeyDirAcl, Protect-LbaKeyDir, Write-LbaControlFile, Invoke-LbaStageVsix, Invoke-LbaGuard, Invoke-LbaConfigureVisual,
   Set-LbaSandboxTarget, Invoke-LbaUiVerdict, Invoke-LbaCliVerdict, Wait-LbaManualVerdict, Save-LbaSandboxVerdict, Assert-LbaVerdictDecision, Stop-LbaUnlessPass, Test-LbaSandboxVerdict, Invoke-LbaQuorumSign, Test-LbaSandboxQuorum

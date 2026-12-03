@@ -402,6 +402,73 @@ test('S14', 'the painted-clock harness refuses an existing -Results folder befor
   assert.ok(!r.wsbCalled, 'the harness called wsb');
 }, { needsPwsh: true });
 
+// The key folder's ACL, read back as JSON: protected flag, owner SID and every access rule.
+const aclJson = String.raw`$a = Get-Acl -LiteralPath $d; $t = [Security.Principal.SecurityIdentifier]
+[pscustomobject]@{ protected = $a.AreAccessRulesProtected; owner = $a.GetOwner($t).Value; rules = @($a.GetAccessRules($true, $true, $t) | ForEach-Object { '{0} {1} {2} {3} {4} {5}' -f $_.AccessControlType, $_.IdentityReference.Value, $_.FileSystemRights, $_.InheritanceFlags, $_.PropagationFlags, $_.IsInherited }) } | ConvertTo-Json -Compress`;
+function aclScript(body) {
+  const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'\nImport-Module '${join(here, 'LbaSandbox.psm1')}' -Force\n${body}`], { encoding: 'utf8' });
+  const lines = (r.stdout || '').trim().split(/\r?\n/).filter((l) => l.startsWith('{'));
+  return { ...r, json: lines.map((l) => JSON.parse(l)) };
+}
+const fullRule = (sid) => `Allow ${sid} FullControl ContainerInherit, ObjectInherit None False`;
+
+test('S15', 'an existing empty -KeyDir with an explicit Users rule ends protected, owned by the user, with exactly the user and SYSTEM rules', () => {
+  const dir = join(work, 'acl-existing');
+  mkdirSync(dir, { recursive: true });
+  const r = aclScript(`$d = '${dir}'
+& icacls.exe $d /grant '*S-1-5-32-545:(OI)(CI)(RX)' | Out-Null
+${aclJson}
+Protect-LbaKeyDir -Path $d -UserSid 'S-1-5-32-544'
+${aclJson}`);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const [before, after] = r.json;
+  assert.ok(before.rules.some((x) => x.includes('S-1-5-32-545')), 'the fixture has the Users rule');
+  assert.equal(after.protected, true);
+  assert.equal(after.owner, 'S-1-5-32-544');
+  assert.deepEqual(after.rules.sort(), [fullRule('S-1-5-18'), fullRule('S-1-5-32-544')].sort());
+  // generate-keys itself, on an existing empty -KeyDir with the same Users rule, leaves only the user's and SYSTEM's rules.
+  const keyDir = join(work, 'acl-generate');
+  mkdirSync(keyDir, { recursive: true });
+  assert.equal(spawnSync('icacls.exe', [keyDir, '/grant', '*S-1-5-32-545:(OI)(CI)(RX)'], { encoding: 'utf8' }).status, 0);
+  const g = ps('generate-keys', { ...ARGS['generate-keys'](), KeyDir: keyDir }, { flags: [] });
+  assert.notEqual(g.status, 6, g.stderr + g.stdout);
+  const k = aclScript(`$d = '${keyDir}'\n${aclJson}\n[pscustomobject]@{ me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } | ConvertTo-Json -Compress`);
+  const [acl, { me }] = k.json;
+  assert.equal(acl.protected, true);
+  assert.equal(acl.owner, me);
+  assert.deepEqual(acl.rules.sort(), [...new Set([me, 'S-1-5-18'])].map(fullRule).sort());
+}, { needsPwsh: true });
+
+test('S16', 'the key-folder ACL check refuses an extra rule, a deny rule, inherited rules and another owner (LBA_HOST, exit 6)', () => {
+  const dir = join(work, 'acl-check');
+  mkdirSync(dir, { recursive: true });
+  const r = aclScript(`$d = '${dir}'
+function Check([string]$name, [string]$sid = 'S-1-5-32-544') {
+  try { Assert-LbaKeyDirAcl -Path $d -UserSid $sid; [pscustomobject]@{ case = $name; error = '' } | ConvertTo-Json -Compress }
+  catch { [pscustomobject]@{ case = $name; error = $_.Exception.Message } | ConvertTo-Json -Compress }
+}
+Protect-LbaKeyDir -Path $d -UserSid 'S-1-5-32-544'
+Check 'owner-only'
+Check 'other owner' 'S-1-5-32-545'
+& icacls.exe $d /grant '*S-1-5-32-545:(OI)(CI)(RX)' | Out-Null
+Check 'extra rule'
+Protect-LbaKeyDir -Path $d -UserSid 'S-1-5-32-544'
+& icacls.exe $d /deny '*S-1-5-32-545:(W)' | Out-Null
+Check 'deny rule'
+Protect-LbaKeyDir -Path $d -UserSid 'S-1-5-32-544'
+& icacls.exe $d /inheritance:e | Out-Null
+Check 'inherited'`);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const got = Object.fromEntries(r.json.map((x) => [x.case, x.error]));
+  assert.equal(got['owner-only'], '');
+  assert.match(got['other owner'], /^LBA_HOST: the ACL of the key folder .* is not owner-only: .*the owner is S-1-5-32-544, not S-1-5-32-545/);
+  assert.match(got['extra rule'], /^LBA_HOST: .*unexpected rule: Allow S-1-5-32-545/);
+  assert.match(got['deny rule'], /^LBA_HOST: .*unexpected rule: Deny S-1-5-32-545/);
+  assert.match(got['inherited'], /^LBA_HOST: .*inheritance is not disabled/);
+  const exitCode = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `Import-Module '${join(here, 'LbaSandbox.psm1')}' -Force\nStart-LbaPlan\nInvoke-LbaMain { Assert-LbaKeyDirAcl -Path '${dir}' -UserSid 'S-1-5-32-544' }`], { encoding: 'utf8' }).status;
+  assert.equal(exitCode, 6);
+}, { needsPwsh: true });
+
 let passed = 0;
 let skipped = 0;
 try {
