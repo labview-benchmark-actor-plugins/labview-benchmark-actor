@@ -89,7 +89,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   A stream that never kept a frame writes no `index.json`, a split that fails to close at Stop is listed in
   `tdms.json` (`closeFailures`), TDMS never writes or rebuilds through a `tdms` or stream folder that is a
   link or junction, stops at 32 streams (`TDMS_STREAMS`), reads `index.json` and journals 64 KiB at a time,
-  and rebuilds the series of a background thread that could not be told to finish.
+  and rebuilds the series of a background thread that could not be told to finish. A stream whose only
+  journal line failed writes no `index.json` and leaves no journal, a rebuild does not take an `index.json`
+  with a frame outside the splits it lists, a split left out whose close fails is listed in `closeFailures`
+  as left out, and a rebuild of a day-long journal lets the extension host run every 1,024 records.
   `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's
