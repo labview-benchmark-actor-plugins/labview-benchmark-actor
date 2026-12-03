@@ -150,8 +150,8 @@ progressively.
 | LBA-REQ-111 | The extension shall separate the frames of every desktop and LabVIEW-launch capture into streams by PNG format and announce each stream with a short header before its first frame, in `frames.jsonl` and at the start of every TDMS split of that stream. | A capture can change resolution while it runs, and a viewer that depends on the resolution for display must know it before it reads an image (#3, operator steer). | Size, bit depth, colour type and interlace each start a new stream and a format seen before rejoins its stream; `frames.jsonl` holds each stream's header before its first packet and `ring.json` counts each stream; each stream has its own TDMS series in `tdms/stream-<n>-<W>x<H>/`, and every split starts with a metadata-only segment setting `Stream`, `Width`, `Height`, `PixelFormat` and `SourceFormat` on group `Images`, followed by image segments byte for byte as wei05 `build` writes them; the Output channel names each stream's split. | Test (T-111) |
 | LBA-REQ-112 | The extension shall take as many frames of a LabVIEW-launch capture as the host ingests, up to the maximum frame rate set in `labviewBenchmarkActor.captureMaxFps`, and write no copy of a frame to reach that rate. | A fixed 12 fps made ffmpeg pad a slow host's capture with copies of frames, which cost the ring, the drive and TDMS without adding information, and gave the operator no way to keep the capture from starving the workload it measures (#8, operator steer). | `captureMaxFps` is a number of at least 1 with no upper limit (default 12; fractions such as 12.5 and 1.3 allowed), and any other value is refused before a run folder or process exists; ffmpeg grabs at `-framerate <maximum>` and writes only the frames it grabbed (`-fps_mode passthrough` from ffmpeg 5.1, `-vsync passthrough` before or when the version is unknown), for Capture Desktop as well; GNOME Wayland records at the maximum rounded up, and Stop keeps at most one of its frames in each 1/maximum slot, with no copy and no resampling, each timed by its own timestamp in the recording; `capture-meta.json` and `capture.json` record the maximum, and the Output channel names it, the passthrough option and the rate achieved. | Test (T-112) |
 | LBA-REQ-113 | The extension shall record, in every GPU sample of a capture, each NVIDIA GPU's dedicated memory in use with the card's dedicated memory total and the card's temperature as the NVIDIA driver reports it, and say which of them a GPU or its driver did not give. | The operator reviews what a workload does to the GPU: how much of the card's own memory it fills and how hot the card runs, as the driver reports them; memory used without the total cannot show how full the card is, and the memory temperature is not what he asked for (#9, operator steer). | Each one-shot nvidia-smi sample asks for `temperature.gpu` and `memory.total` after `utilization.gpu`, `memory.used` and `power.draw` (never `temperature.memory`); `[N/A]` stays null, and at Stop each GPU in `gpu.json` lists in `neverReported` the sampled fields it never gave a number for; when nvidia-smi rejects a field of the full query (its `is not a valid field to query` line or exit code 2) but answers the base one, every later sample asks the base query and `queryFallback` names `temperature.gpu`, `memory.total` and nvidia-smi's reason, which `capture.json` and the Output channel carry, while any other failure is one failed sample and the next sample asks the full query again; the frame correlator shows each GPU's dedicated memory with the total in its label and the share beside the value, and the temperature in °C as its own curve, saying "not reported by this GPU" or "not sampled" instead of a number, judged from all of the GPU's samples, not only those nearest the frames. | Test (T-113) |
-| LBA-REQ-114 | The extension shall add a frame-correlator marker only when the user asks for one, at the frame under the reference line, with the label the user typed. | A click on the timeline put a marker where the pointer was, with no label, and the field's double-click wrote two in 1.6.7; the person reviewing a capture places a marker on purpose and names it (#10). | The **Add marker** button, Enter in the label field, and M while the field does not have focus each add one `user-marker` at the reference-line frame, with that frame's `tMs` and image; the label is trimmed and at most 80 characters (the `validateMarkerLabel` check that agent cues use), a longer one is refused, and the field shows the characters left and clears after each marker; while the field has focus every key edits the field only; a click, drag or double-click on the timeline only moves the reference line; markers stored as `user-click` stay readable. | Test (T-114) |
-| LBA-REQ-115 | The extension shall let the user remove any marker of a capture, from the frame correlator with Undo or from a capture on disk, and let an agent remove one marker through MCP. | Nothing removed a marker: a stray click or a 1.6.7 double-click twin stayed in `capture.json` and in every clip, and an agent could not take back its own cue (#10). | The correlator lists every marker in time order (frame, time, kind, label, ×), twins as separate rows; a row or a pin selects its marker; ×, Delete and Backspace remove the selected marker at once and offer Undo; Undo and Ctrl+Z put back the latest removal first, with its id, label and place in `capture.json`; [ and ] go to the previous and next marker; the host removes the first stored marker with the same `id`, `kind`, `instantMs` and `frameIndex`, leaves `capture.json` unchanged when none matches, and names each removal and restore in the Output channel; **Remove Capture Markers…** lists the markers of the latest or a picked capture with exact twins preselected and removes the chosen ones in one write, or nothing when the markers changed while the pick was open; the MCP tool `remove_capture_marker` removes one marker by `id` or `markerIndex` and refuses an id that several markers have. | Test (T-115) |
+| LBA-REQ-114 | The extension shall add a frame-correlator marker only when the user asks for one, at the frame under the reference line, with the label the user typed. | A click on the timeline put a marker where the pointer was, with no label, and the field's double-click wrote two in 1.6.7; the person reviewing a capture places a marker on purpose and names it (#10). | The **Add marker** button, Enter in the label field, and M while the field does not have focus each add one `user-marker` at the reference-line frame, with that frame's `tMs` and image; the label is trimmed and at most 80 characters (the `validateMarkerLabel` check that agent cues use), a longer one is refused, and the field shows the characters left and clears after each marker; the host answers each add, and a marker `capture.json` did not store (it could not be read or written, the label was refused, or it holds an exact twin) leaves the page, with its label back in an empty field and a message saying why; while the field has focus every key edits the field only; a click, drag or double-click on the timeline only moves the reference line; markers stored as `user-click` stay readable. | Test (T-114) |
+| LBA-REQ-115 | The extension shall let the user remove any marker of a capture, from the frame correlator with Undo or from a capture on disk, and let an agent remove one marker through MCP. | Nothing removed a marker: a stray click or a 1.6.7 double-click twin stayed in `capture.json` and in every clip, and an agent could not take back its own cue (#10). | The correlator lists every marker in time order (frame, time, kind, label, ×), twins as separate rows; a row or a pin selects its marker; ×, Delete and Backspace remove the selected marker at once and offer Undo; Undo and Ctrl+Z put back the latest removal first, with its id, label and place in `capture.json`, once the host has stored it again; an Undo the host could not store leaves the marker removed, says why and can be tried again; [ and ] go to the previous and next marker; the host removes the first stored marker with the same `id`, `kind`, `instantMs` and `frameIndex`, leaves `capture.json` unchanged when none matches, and names each removal and restore in the Output channel; **Remove Capture Markers…** lists the markers of the latest or a picked capture with exact twins preselected and removes the chosen ones in one write, or nothing when the markers changed while the pick was open; the MCP tool `remove_capture_marker` removes one marker by `id` or `markerIndex` and refuses an id that several markers have. | Test (T-115) |
 
 ---
 
@@ -4054,6 +4054,15 @@ progressively.
     otherwise. An empty field adds a marker without a label.
   - The field shows the characters left, and it clears after each marker. The same marker again (same frame,
     kind and label) is not added a second time; the marker already there is selected.
+  - With the extension host, the page shows the new marker at once and posts `{ type: 'frame-marker', marker,
+    add }` with a request number. The host answers every add that has a request number with `{ type:
+    'frame-marker-add', add }`, with `failed` and the reason when `capture.json` did not store the marker: it
+    could not be read or written, the posted marker is not an object, `validateMarkerLabel` refused the label,
+    or `capture.json` already holds an exact twin of it (`isTwinMarker`, on the trimmed label). The page then
+    takes the marker off the timeline, the list and the selection, puts its label back into the label field
+    when the field is empty, and shows "Could not add marker at frame N (reason); it is not stored." A marker
+    removed while its add waits for the answer does not come back when its add fails. A later add or removal
+    replaces the message.
   - While the label field has focus, every key edits the field only: the arrow keys, Home, End, M, [, ],
     Delete, Backspace and Ctrl+Z do not move the line, add, step or remove. Enter while an input method is
     composing does not add.
@@ -4064,13 +4073,21 @@ progressively.
 - Verification: `node test/correlated-capture.mjs` (the correlator page in JSDOM), `node
   test/extension-activation.mjs` (the host) and the local gate `frame-correlator-markers`, which runs
   `frameCorrelatorMarkers.selftest.mjs` and replays the committed real-Chromium receipt of
-  `frameCorrelatorMarkers.playwright.cjs` (T-114). Twenty-four mutants each fail a check: dropping the
+  `frameCorrelatorMarkers.playwright.cjs` (T-114). Forty-six mutants each fail a check: dropping the
   label, not trimming it, refusing 80 characters or accepting 81, a limit not taken from the model, a
   fallback limit of 81, a fractional limit, a model limit of 81, a marker one frame late, at the next
   frame's instant, with the next frame's image or the first frame's image, kind `user-click`, a click that
   adds a marker, a drag that never ends, keys in the label field that reach the timeline, Enter that adds
   while composing, M with a modifier, a label field that keeps the focus, no capital M, adding the same
-  marker twice, a field not cleared, and a host that stores the label unchecked or skips the check.
+  marker twice, a field not cleared, and a host that stores the label unchecked or skips the check; for the
+  answered add, in the page, an add posted without a request number, an add not kept for its answer, an
+  answer nobody listens for, a failed add that is ignored, stays on the page or stays in the list, a label
+  not put back, put back over a label typed meanwhile or without updating the characters left, a failure
+  not shown, a failed add not marked as never stored (so a removal's failed answer brings it back), and an
+  add that keeps an old message; in the host, an add not answered, answered without a request number or
+  for another message, an answer without `failed` or without the request number, a refused label, an exact
+  twin or a marker that is not an object answered as stored, no twin check, and a twin check on the
+  untrimmed label.
 
 ### LBA-REQ-115: Correlator markers can be listed, removed and restored
 
@@ -4088,7 +4105,8 @@ progressively.
   - **×**, Delete and Backspace remove the selected marker at once. The page shows "Removed marker at frame
     N: Undo". **Undo** and Ctrl+Z (Cmd+Z) put back the latest removal first, and go back through every
     removal made since the correlator opened. Ctrl+Shift+Z and Ctrl+Alt+Z do not undo. Until the host has
-    answered a removal, the page shows "Removing marker at frame N:" and Undo is disabled.
+    answered a removal, the page shows "Removing marker at frame N:" and Undo is disabled. Until it has
+    answered an Undo, the page shows "Restoring marker at frame N…" and Undo is disabled.
   - **[** and **]** move the reference line to the previous and next marker, from the selected marker or
     from the line.
   - The page posts `{ type: 'frame-marker-removed', marker, removal }` with the marker as stored and a
@@ -4099,16 +4117,27 @@ progressively.
     read-only), the answer also carries `failed` with the reason. The marker is still stored, so the page
     puts it back and shows "Could not remove marker at frame N (reason); it is still stored." with Undo
     disabled. An entry of `capture.json` that is not an object is not a marker and is not listed. Undo
-    posts `{ type: 'frame-marker-restored', marker, index }`
-    with that index, so a marker comes back at its place in `capture.json` even after an agent removed
-    another marker through MCP. A new marker never takes the id of a marker waiting for the answer or one
-    that Undo can bring back. `removeCaptureMarker`
+    posts `{ type: 'frame-marker-restored', marker, index, restore }` with that index and a request number,
+    so a marker comes back at its place in `capture.json` even after an agent removed another marker through
+    MCP. The host answers every Undo that has a request number with `{ type: 'frame-marker-restore',
+    restore, index }`: the index `restoreCaptureMarker` put the marker back at, or `null` when `capture.json`
+    already holds it or the posted marker is not an object. Only then does the page show the marker again,
+    at its place in the list, and select it. When `capture.json` cannot be read or written, the answer also
+    carries `failed` with the reason: the marker stays removed, its removal goes back on top of the Undo
+    history, and the page shows "Could not restore marker at frame N (reason); it is still removed." with
+    Undo enabled while that removal is the one Undo brings back next, so Undo tries again once the file can
+    be written. Opened without the extension host, the page puts the marker back at once. A new marker never
+    takes the id of a marker whose removal or Undo waits for the answer, or of one that Undo can bring back.
+    `removeCaptureMarker`
     removes the first stored marker whose `id`, `kind`, `instantMs` and `frameIndex` all equal the posted
     one, because ids restart in each correlator session. `restoreCaptureMarker` puts it back at that index
     (an index past the end, or one that is not a whole number of at least 0, appends), and refuses a marker
     that is already stored. Both write with `writeCaptureRecord`, keep the other fields of `capture.json`,
     and leave the file byte-identical when nothing matches. The Output line names each marker removed or
     restored, with its full JSON.
+  - Once every add, removal and Undo is answered, the page shows exactly the markers `capture.json` holds,
+    each once. A marker `capture.json` does not hold is not shown and is in the Undo history at most once,
+    and a failed Undo loses no marker.
   - **LabVIEW Benchmark Actor: Remove Capture Markers…** takes the latest capture, or asks which capture when
     there are several. It lists every marker in a multi-select quick pick in time order (frame from 1, time,
     kind, label, index and id). The later marker of each exact twin pair (`isTwinMarker`) is already
@@ -4120,9 +4149,10 @@ progressively.
     marker and returns it, its index and the count left. An unknown id, an id that several markers have
     (the error names their indexes) or an index out of range is refused, and nothing is written.
   - Any marker kind can be removed. Export Clip and `export_capture_clip` use the markers that are left.
-- Verification: `node test/correlated-capture.mjs` (the page in JSDOM, the capture helpers and the MCP
-  tool), `node test/extension-activation.mjs` (the messages, the command and the Output lines), `node
-  test/mcp-server.mjs` (the tool list) and the local gate `frame-correlator-markers` (T-115). Sixty-eight
+- Verification: `node test/correlated-capture.mjs` (the page in JSDOM, with 200 seeded random sequences of
+  adds, removals and Undos while `capture.json` now and then cannot be written or read, the capture helpers
+  and the MCP tool), `node test/extension-activation.mjs` (the messages, the command and the Output lines), `node
+  test/mcp-server.mjs` (the tool list) and the local gate `frame-correlator-markers` (T-115). Ninety-three
   mutants each fail a check: in the page, posting the drawn marker instead of the stored one on removal or
   Undo, never removing the first stored marker, no Backspace or no Delete, Undo that appends or restores
   the oldest removal first, Ctrl+Z only with a capital Z, Ctrl+Shift+Z or Ctrl+Alt+Z that undo, [ that
@@ -4130,11 +4160,20 @@ progressively.
   that scrubs, a selection that sticks when the line moves, a removed marker that stays selected, an
   Undo bar that stays, a new marker that takes the id of a marker in the Undo history or waiting for the
   answer, Undo that posts the list's index or ignores the host's, a removal the host matched nothing for
-  that can be undone, Undo before the answer, an Undo button enabled while waiting or never enabled, a
-  "Removed" toast while waiting, an answer nobody listens for and a removal without a request number; in
-  the host, ignoring or not routing a removal or a restore, dropping the restore index, a removal not
-  answered, answered without a request number or for a restore, an answer without the index or the
-  request number, an unmatched removal answered with index 0, a marker that is its own twin, no twin
+  that can be undone, Undo before a removal's answer, an Undo button enabled while waiting or never
+  enabled, a "Removed" toast while waiting, a removal answer nobody listens for and a removal without a
+  request number; for the answered Undo, a marker shown before the host answers, an Undo without a request
+  number, an answer nobody listens for or taken for another Undo, a failed Undo that shows the marker
+  anyway, drops its removal from the Undo history, cannot be tried again or is not shown, no "Restoring"
+  toast, an Undo button enabled while an Undo waits or for a removal that is not the next one, Ctrl+Z while
+  an Undo waits, a new marker that takes the id of a marker waiting to be restored, a restored marker not
+  selected or without its pin, a removal's failed answer that brings back a marker whose add failed, and a
+  removal that keeps an old message; in the host, ignoring or not routing a removal or a restore, dropping
+  the restore index, a removal not answered, answered without a request number or for a restore, an answer
+  without the index or the request number, an unmatched removal answered with index 0, an Undo not
+  answered, answered without a request number or for another message, an answer to it without `failed`,
+  the index or the request number, a restore index not passed on, a write failure answered without
+  `failed`, a marker that is its own twin, no twin
   preselected, a quick pick in stored order, an empty or cancelled choice that writes or fails, never
   asking for the capture, an unchecked cancel, and frames counted from 0; in the capture helpers,
   matching a marker without its id, kind, instant or frame, a removal that writes when nothing matches,

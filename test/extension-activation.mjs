@@ -2772,25 +2772,43 @@ try {
     Array.isArray(persisted.markers) && persisted.markers.length === 2 && persisted.markers[0].frameIndex === 1,
     'posted frame-markers are appended to capture.json metadata (unrelated/empty messages ignored)'
   );
+  assert(corrPanel.webview._posted.length === 0, 'a marker added without a request number is not answered');
   await registered.find((r) => r.id === 'labviewBenchmarkActor.openFrameCorrelator').handler();
   assert(/m-83-1/.test(panels[panels.length - 1].webview.html), 'reopening the correlator seeds the persisted markers back into the webview');
   // LBA-REQ-114: a labelled marker is stored with its label trimmed; a label the shared check refuses (over 80
-  // characters, or only spaces) is not stored and capture.json is not written.
+  // characters, or only spaces) is not stored and capture.json is not written. Each add with a request number is
+  // answered, with why capture.json did not store it.
   {
     const capturePath = join(captureRunDir, 'capture.json');
     const storedMarkers = () => JSON.parse(readFileSync(capturePath, 'utf8')).markers;
     let linesBefore = outputLines.length;
-    corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-83-3', instantMs: 83, frameIndex: 1, kind: 'user-marker', label: '  dialog opens  ', imageGrab: { admitted: true, deltaMs: 0 } } });
+    corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-83-3', instantMs: 83, frameIndex: 1, kind: 'user-marker', label: '  dialog opens  ', imageGrab: { admitted: true, deltaMs: 0 } }, add: 1 });
     assert(storedMarkers().length === 3 && storedMarkers()[2].label === 'dialog opens' && storedMarkers()[2].kind === 'user-marker', 'a labelled user-marker is stored with its label trimmed');
     assert(outputLines.slice(linesBefore).some((l) => /^persisted frame-marker @frame 1 \(3 total\) to /.test(l)), 'the Output channel names the stored marker');
-    corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-0-4', instantMs: 0, frameIndex: 0, kind: 'user-marker', label: ` ${'y'.repeat(80)} ` } });
+    assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-add","add":1}', 'the stored add is answered with its request number');
+    corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-0-4', instantMs: 0, frameIndex: 0, kind: 'user-marker', label: ` ${'y'.repeat(80)} ` }, add: 2 });
     assert(storedMarkers().length === 4 && storedMarkers()[3].label === 'y'.repeat(80), 'an 80-character label (after trimming) is stored');
-    for (const label of ['z'.repeat(81), '   ']) {
+    assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-add","add":2}', 'that add is answered too');
+    for (const [label, reason] of [['z'.repeat(81), 'label must be at most 80 characters'], ['   ', 'label must be a non-empty string']]) {
       const bytes = readFileSync(capturePath, 'utf8');
       linesBefore = outputLines.length;
-      corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-0-9', instantMs: 0, frameIndex: 0, kind: 'user-marker', label } });
+      corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-0-9', instantMs: 0, frameIndex: 0, kind: 'user-marker', label }, add: 3 });
       assert(readFileSync(capturePath, 'utf8') === bytes, `a marker label of ${label.length} characters is refused; capture.json is unchanged`);
       assert(outputLines.slice(linesBefore).some((l) => /^frame-marker refused \(label must be (at most 80 characters|a non-empty string)\), capture\.json is unchanged: \{"id":"m-0-9"/.test(l)), `the refusal is named in the Output channel (got ${JSON.stringify(outputLines.slice(linesBefore))})`);
+      assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === JSON.stringify({ type: 'frame-marker-add', add: 3, failed: reason }), `the refused add is answered with the refusal (got ${JSON.stringify(corrPanel.webview._posted.at(-1))})`);
+    }
+    // #138: an exact twin of a stored marker is not stored, and the correlator, which shows it, is told so
+    {
+      const bytes = readFileSync(capturePath, 'utf8');
+      linesBefore = outputLines.length;
+      corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-83-5', instantMs: 83, frameIndex: 1, kind: 'user-click' }, add: 4 });
+      assert(readFileSync(capturePath, 'utf8') === bytes, 'an exact twin of a stored marker is not stored; capture.json is byte-identical');
+      assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-add","add":4,"failed":"capture.json already holds an exact twin of it"}', `the twin's add is answered as not stored (got ${JSON.stringify(corrPanel.webview._posted.at(-1))})`);
+      assert(outputLines.slice(linesBefore).some((l) => /^frame-marker not stored \(capture\.json already holds an exact twin of it\), capture\.json is unchanged: \{"id":"m-83-5"/.test(l)), `the twin is named in the Output channel (got ${JSON.stringify(outputLines.slice(linesBefore))})`);
+      // the twin check compares the label as it would be stored, trimmed
+      corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-83-7', instantMs: 83, frameIndex: 1, kind: 'user-marker', label: ' dialog opens ' }, add: 8 });
+      assert(readFileSync(capturePath, 'utf8') === bytes && JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-add","add":8,"failed":"capture.json already holds an exact twin of it"}',
+        `a twin whose label only differs by spaces around it is not stored either (got ${JSON.stringify(corrPanel.webview._posted.at(-1))})`);
     }
     // LBA-REQ-115: a removal names the stored marker (id, kind, instantMs and frameIndex); Undo puts it back at its index.
     const before = readFileSync(capturePath, 'utf8');
@@ -2810,17 +2828,42 @@ try {
     assert(corrPanel.webview._posted.length === answered + 1 && JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-removal","removal":8,"index":null}',
       'a removal that matches nothing is answered with no index; one without a request number is not answered');
     linesBefore = outputLines.length;
-    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: removedMarker, index: 1, removal: 10 });
+    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: removedMarker, index: 1, restore: 10 });
     assert(readFileSync(capturePath, 'utf8') === before, 'frame-marker-restored puts the marker back at its index: capture.json is as before the removal');
-    assert(corrPanel.webview._posted.length === answered + 1, 'a restore is not answered, even with a request number');
+    assert(corrPanel.webview._posted.length === answered + 2 && JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-restore","restore":10,"index":1}',
+      `the restore is answered with its request number and the index capture.json got the marker back at (got ${JSON.stringify(corrPanel.webview._posted.at(-1))})`);
     assert(outputLines.slice(linesBefore).some((l) => /^restored marker @frame 0 at index 1 in .*capture\.json: \{"id":"m-0-2"/.test(l)), 'the restore is named in the Output channel');
     linesBefore = outputLines.length;
-    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: removedMarker, index: 0 });
+    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: removedMarker, index: 0, restore: 11 });
     assert(readFileSync(capturePath, 'utf8') === before, 'restoring a marker that is already stored changes nothing');
     assert(outputLines.slice(linesBefore).some((l) => /^frame-marker-restored: not restored \(already stored, or not a marker\), capture\.json is unchanged/.test(l)), 'a refused restore is named in the Output channel');
-    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: storedMarkers()[0] });
-    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: JSON.parse(before).markers[0], index: 'x' });
+    assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-restore","restore":11,"index":null}', 'a restore of a marker capture.json already holds is answered with no index');
+    const beforeUnnumbered = corrPanel.webview._posted.length;
+    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: storedMarkers()[0], restore: 18, add: 19 });
+    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: JSON.parse(before).markers[0], index: 'x', removal: 16, add: 17 });
     assert(JSON.stringify(storedMarkers().map((m) => m.id)) === JSON.stringify(['m-0-2', 'm-83-3', 'm-0-4', 'm-83-1']), 'a restore without a valid index appends the marker');
+    assert(corrPanel.webview._posted.length === beforeUnnumbered, 'a removal or a restore without its own request number is not answered, even with another kind of request number');
+    // capture.json cannot be written (a directory where its atomic write stages the file): an add, a removal and a
+    // restore are each answered with why, and capture.json is unchanged
+    const staging = `${capturePath}.${process.pid}.tmp`;
+    const unwritten = readFileSync(capturePath, 'utf8');
+    mkdirSync(staging);
+    linesBefore = outputLines.length;
+    corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-83-6', instantMs: 83, frameIndex: 1, kind: 'user-marker', label: 'unwritten' }, add: 5 });
+    const addReply = corrPanel.webview._posted.at(-1);
+    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: storedMarkers()[0], removal: 13 });
+    const removalReply = corrPanel.webview._posted.at(-1);
+    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: { id: 'm-0-7', instantMs: 0, frameIndex: 0, kind: 'user-marker', label: 'unwritten' }, index: 0, restore: 12 });
+    const restoreReply = corrPanel.webview._posted.at(-1);
+    rmSync(staging, { recursive: true, force: true });
+    assert(readFileSync(capturePath, 'utf8') === unwritten, 'capture.json that cannot be written is unchanged');
+    assert(addReply.type === 'frame-marker-add' && addReply.add === 5 && typeof addReply.failed === 'string' && addReply.failed.length > 0 && Object.keys(addReply).join() === 'type,add,failed',
+      `an add capture.json could not store is answered with why (got ${JSON.stringify(addReply)})`);
+    assert(removalReply.type === 'frame-marker-removal' && removalReply.removal === 13 && removalReply.index === null && typeof removalReply.failed === 'string' && removalReply.failed.length > 0,
+      `a removal capture.json could not store is answered with why (got ${JSON.stringify(removalReply)})`);
+    assert(restoreReply.type === 'frame-marker-restore' && restoreReply.restore === 12 && restoreReply.index === null && typeof restoreReply.failed === 'string' && restoreReply.failed.length > 0,
+      `a restore capture.json could not store is answered with no index and why, so the correlator keeps the marker removed (got ${JSON.stringify(restoreReply)})`);
+    assert(outputLines.slice(linesBefore).filter((l) => /^failed to persist frame-marker(-removed|-restored)?: /.test(l)).length === 3, `each failure is named in the Output channel (got ${JSON.stringify(outputLines.slice(linesBefore))})`);
   }
   // a persist failure is swallowed (corrupt capture.json -> the try/catch logs, never throws into the webview)
   writeFileSync(join(captureRunDir, 'capture.json'), 'not json{');
@@ -2830,13 +2873,26 @@ try {
     const reply = corrPanel.webview._posted.at(-1);
     assert(reply.type === 'frame-marker-removal' && reply.removal === 9 && reply.index === null && typeof reply.failed === 'string' && reply.failed.length > 0,
       `a removal that fails to persist is answered with no index and why, so the correlator puts the marker back (got ${JSON.stringify(reply)})`);
+    corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-x', frameIndex: 3 }, add: 6 });
+    const addReply = corrPanel.webview._posted.at(-1);
+    assert(addReply.type === 'frame-marker-add' && addReply.add === 6 && typeof addReply.failed === 'string' && addReply.failed.length > 0,
+      `an add capture.json cannot be read for is answered with why, so the correlator takes the marker off (got ${JSON.stringify(addReply)})`);
+    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: { id: 'm-x', frameIndex: 3 }, index: 0, restore: 13 });
+    const restoreReply = corrPanel.webview._posted.at(-1);
+    assert(restoreReply.type === 'frame-marker-restore' && restoreReply.restore === 13 && restoreReply.index === null && typeof restoreReply.failed === 'string' && restoreReply.failed.length > 0,
+      `a restore capture.json cannot be read for is answered with no index and why (got ${JSON.stringify(restoreReply)})`);
   }
-  // a removal whose marker is not an object is still answered (the correlator's Undo waits for every answer)
+  // a removal whose marker is not an object is still answered (the correlator's Undo waits for every answer), and so
+  // are an add (as not stored) and a restore (with no index)
   for (const marker of [null, 'm-x']) {
     corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker, removal: 12 });
     assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-removal","removal":12,"index":null}', `a removal of ${JSON.stringify(marker)} is answered with no index`);
+    corrPanel.webview._msgHandler({ type: 'frame-marker', marker, add: 7 });
+    assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-add","add":7,"failed":"the marker is not an object"}', `an add of ${JSON.stringify(marker)} is answered as not stored`);
+    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker, index: 0, restore: 14 });
+    assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-restore","restore":14,"index":null}', `a restore of ${JSON.stringify(marker)} is answered with no index`);
   }
-  assert(readFileSync(join(captureRunDir, 'capture.json'), 'utf8') === 'not json{', 'removals of a marker that is not an object write nothing');
+  assert(readFileSync(join(captureRunDir, 'capture.json'), 'utf8') === 'not json{', 'messages with a marker that is not an object write nothing');
   // LBA-REQ-115: Remove Capture Markers… removes markers from a capture on disk. run-20260731 is not a run-<uuid>
   // capture, so at first there is none to pick.
   {

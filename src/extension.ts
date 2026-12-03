@@ -1823,10 +1823,16 @@ async function openCorrelatorForCapture(
   panel.webview.html = correlator.buildFrameCorrelatorHtml(model, getNonce(), panel.webview.cspSource);
 
   // Persist the correlator's marker edits into the capture metadata so they survive a reopen: an added marker
-  // (LBA-REQ-114) and a removal or its Undo (LBA-REQ-115). Every removal with a request number is answered, because
-  // the correlator's Undo waits for each answer: with the index capture.json had the marker at, which Undo restores
-  // it to; with null when no stored marker matched (or the posted one is not a marker); or with `failed` when
-  // capture.json could not be written and still holds the marker. Other messages are ignored.
+  // (LBA-REQ-114) and a removal or its Undo (LBA-REQ-115). Every one of them with a request number is answered,
+  // because the correlator waits for each answer, and `failed` says why capture.json could not be read or written:
+  // - an add (`add`) as frame-marker-add, with `failed` also when the marker is not an object, its label is refused
+  //   or capture.json already holds an exact twin of it; with `failed` the correlator takes the marker off again;
+  // - a removal (`removal`) as frame-marker-removal, with the index capture.json had the marker at, which Undo
+  //   restores it to; null when no stored marker matched (or the posted one is not a marker); with `failed`
+  //   capture.json still holds the marker;
+  // - an Undo (`restore`) as frame-marker-restore, with the index capture.json got the marker back at; null when it
+  //   already held it (or the posted one is not a marker); the correlator shows the marker again only without `failed`.
+  // Other messages are ignored.
   const capturePath = path.join(dir, 'capture.json');
   panel.webview.onDidReceiveMessage(
     (msg: CorrelatorMarkerMessage | undefined) => {
@@ -1835,14 +1841,14 @@ async function openCorrelatorForCapture(
       }
       const outcome: CorrelatorMarkerOutcome = msg.marker && typeof msg.marker === 'object'
         ? applyCorrelatorMarkerMessage(output, capturePath, msg)
-        : { index: null };
+        : { index: null, ...(msg.type === 'frame-marker' ? { failed: 'the marker is not an object' } : {}) };
+      const failed = outcome.failed === undefined ? {} : { failed: outcome.failed };
       if (msg.type === 'frame-marker-removed' && typeof msg.removal === 'number') {
-        void panel.webview.postMessage({
-          type: 'frame-marker-removal',
-          removal: msg.removal,
-          index: outcome.index,
-          ...(outcome.failed === undefined ? {} : { failed: outcome.failed }),
-        });
+        void panel.webview.postMessage({ type: 'frame-marker-removal', removal: msg.removal, index: outcome.index, ...failed });
+      } else if (msg.type === 'frame-marker-restored' && typeof msg.restore === 'number') {
+        void panel.webview.postMessage({ type: 'frame-marker-restore', restore: msg.restore, index: outcome.index, ...failed });
+      } else if (msg.type === 'frame-marker' && typeof msg.add === 'number') {
+        void panel.webview.postMessage({ type: 'frame-marker-add', add: msg.add, ...failed });
       }
     },
     undefined,
@@ -1856,10 +1862,15 @@ interface CorrelatorMarkerMessage {
   marker?: unknown;
   index?: unknown;
   removal?: unknown;
+  restore?: unknown;
+  add?: unknown;
 }
 const CORRELATOR_MARKER_MESSAGES: ReadonlySet<string> = new Set(['frame-marker', 'frame-marker-removed', 'frame-marker-restored']);
 
-/** The index a removed marker had in capture.json (else null), and why capture.json could not be read or written. */
+/**
+ * The index a removed marker had in capture.json, or a restored one got there (else null), and why capture.json
+ * could not be read or written, or did not store an added marker.
+ */
 interface CorrelatorMarkerOutcome {
   index: number | null;
   failed?: string;
@@ -1886,16 +1897,23 @@ function applyCorrelatorMarkerMessage(output: vscode.OutputChannel, capturePath:
           ? `frame-marker-restored: not restored (already stored, or not a marker), capture.json is unchanged: ${JSON.stringify(marker)}`
           : `restored marker @frame ${frame} at index ${index} in ${capturePath}: ${JSON.stringify(marker)}`
       );
-      return { index: null };
+      return { index };
     }
     let stored: unknown = marker;
     if (marker.label !== undefined) {
       try {
         stored = { ...marker, label: validateMarkerLabel(marker.label) };
       } catch (err) {
-        output.appendLine(`frame-marker refused (${err instanceof Error ? err.message : String(err)}), capture.json is unchanged: ${JSON.stringify(marker)}`);
-        return { index: null };
+        const reason = err instanceof Error ? err.message : String(err);
+        output.appendLine(`frame-marker refused (${reason}), capture.json is unchanged: ${JSON.stringify(marker)}`);
+        return { index: null, failed: reason };
       }
+    }
+    // appendCaptureMarker skips an exact twin (#138) without a word; the correlator, which shows the marker, is told
+    const held = (JSON.parse(readFileSync(capturePath, 'utf8')) as { markers?: unknown }).markers;
+    if (Array.isArray(held) && held.some((existing) => isTwinMarker(existing, stored))) {
+      output.appendLine(`frame-marker not stored (capture.json already holds an exact twin of it), capture.json is unchanged: ${JSON.stringify(marker)}`);
+      return { index: null, failed: 'capture.json already holds an exact twin of it' };
     }
     const count = appendCaptureMarker(capturePath, stored);
     output.appendLine(`persisted frame-marker @frame ${frame} (${count} total) to ${capturePath}`);
