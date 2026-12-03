@@ -4094,9 +4094,14 @@ progressively.
   - **[** and **]** move the reference line to the previous and next marker, from the selected marker or
     from the line.
   - The page posts `{ type: 'frame-marker-removed', marker, removal }` with the marker as stored and a
-    request number. The host answers `{ type: 'frame-marker-removal', removal, index }` with the index the
-    marker had in `capture.json`, or `null` when none matched (an agent removed it first, or the file is
-    unreadable), which leaves nothing to undo. Undo posts `{ type: 'frame-marker-restored', marker, index }`
+    request number. The host answers every removal that has a request number with `{ type:
+    'frame-marker-removal', removal, index }`: the index the marker had in `capture.json`, or `null` when
+    none matched (an agent removed it first) or the posted marker is not an object, which leaves nothing to
+    undo. When `capture.json` cannot be read or written (it is open in another program, or the folder is
+    read-only), the answer also carries `failed` with the reason. The marker is still stored, so the page
+    puts it back and shows "Could not remove marker at frame N (reason); it is still stored." with Undo
+    disabled. An entry of `capture.json` that is not an object is not a marker and is not listed. Undo
+    posts `{ type: 'frame-marker-restored', marker, index }`
     with that index, so a marker comes back at its place in `capture.json` even after an agent removed
     another marker through MCP. A new marker never takes the id of a marker waiting for the answer or one
     that Undo can bring back. `removeCaptureMarker`

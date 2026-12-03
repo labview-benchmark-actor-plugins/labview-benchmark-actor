@@ -2972,7 +2972,17 @@ try {
   writeFileSync(join(captureRunDir, 'capture.json'), 'not json{');
   corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-x', frameIndex: 3 } });
   corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: { id: 'm-x', frameIndex: 3 }, removal: 9 });
-  assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-removal","removal":9,"index":null}', 'a removal that fails to persist is answered with no index');
+  {
+    const reply = corrPanel.webview._posted.at(-1);
+    assert(reply.type === 'frame-marker-removal' && reply.removal === 9 && reply.index === null && typeof reply.failed === 'string' && reply.failed.length > 0,
+      `a removal that fails to persist is answered with no index and why, so the correlator puts the marker back (got ${JSON.stringify(reply)})`);
+  }
+  // a removal whose marker is not an object is still answered (the correlator's Undo waits for every answer)
+  for (const marker of [null, 'm-x']) {
+    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker, removal: 12 });
+    assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-removal","removal":12,"index":null}', `a removal of ${JSON.stringify(marker)} is answered with no index`);
+  }
+  assert(readFileSync(join(captureRunDir, 'capture.json'), 'utf8') === 'not json{', 'removals of a marker that is not an object write nothing');
   // LBA-REQ-115: Remove Capture Markers… removes markers from a capture on disk. run-20260731 is not a run-<uuid>
   // capture, so at first there is none to pick.
   {
