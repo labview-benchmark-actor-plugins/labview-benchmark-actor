@@ -126,6 +126,19 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   per stream, and every split starts with a short header that sets `Stream`, `Width`, `Height`,
   `PixelFormat` and `SourceFormat` on group `Images`, so Measurement Data Viewer shows the resolution before
   any image. The Output channel prints one file to open per stream (LBA-REQ-111, #3).
+- Capture LabVIEW Launch takes as many frames as this computer takes in, up to
+  `labviewBenchmarkActor.captureMaxFps` (default 12; at least 1, with no upper limit; fractions such as 12.5
+  or 1.3), and never writes copies of a frame to make up the rate: ffmpeg grabs at the maximum with
+  `-fps_mode passthrough` (`-vsync passthrough` before ffmpeg 5.1), for Capture Desktop as well. Before, ffmpeg
+  padded a slow host's capture to 12 fps with copies. On GNOME Wayland, Stop keeps at most one frame of the
+  recording in each slot of 1/maximum seconds, with no copy, and times each frame by its own timestamp in the recording, so a
+  recording slower than the maximum, or with gaps, reports the rate it really achieved. That time is read from
+  the frame's integer timestamp in microseconds, so frames hours into a capture keep distinct times where
+  ffmpeg 4.4 prints seconds to six significant digits. A configured `labviewBenchmarkActor.ffmpegPath` with a
+  folder in it (`./tools/ffmpeg`) is made absolute when the capture starts, so the GNOME Stop, which runs ffmpeg
+  in the run folder, still finds it. `capture.json` records
+  the maximum and the Output channel reports the rate each capture achieved beside it (LBA-REQ-112,
+  LBA-SYS-REQ-009, #8).
 - A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
   `System-Requirements-Specification`), holds what the system around the extension shall do: capture storage
   on the operator's drive and its checks, frames in RAM before the drive, RAM admission, the capture never
@@ -147,6 +160,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   and `capture.json` never stores an exact twin (same kind, instant and frame). The default clip of
   **Export Clip Between Markers**, `export_capture_clip` and `node out/captureClip.js` counts existing twins
   once, so captures recorded with 1.6.7 still give the right clip (#138).
+- An ffmpeg that takes more than 5 seconds to answer `-version`, as a freshly installed one can the first time
+  it starts while it is scanned, is no longer reported missing: the check that ffmpeg can start now counts a
+  probe that timed out as started.
 - The T-110 test design no longer overflows its wiki test page, which holds at most 16 KiB: it moved to
   `docs/testing/tdms-capture-test-design.md`, published as its own wiki page, and the T-110 row of the test
   plan names both test scripts and links it (#13).

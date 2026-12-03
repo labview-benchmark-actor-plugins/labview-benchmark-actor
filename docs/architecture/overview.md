@@ -133,7 +133,7 @@ multi-VM / Codespace topology.
   bridge is secret-safe (ADR-0032); proven live — the agent detected a real
   `password:` prompt (exit 42) and handed off without answering.
 
-### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107, LBA-REQ-108, LBA-REQ-109, LBA-REQ-110, LBA-REQ-111
+### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107, LBA-REQ-108, LBA-REQ-109, LBA-REQ-110, LBA-REQ-111, LBA-REQ-112
 - The agentic actor drives a run and emits a **schema-versioned run result**:
   an ordered metric time-series and an ordered set of captured pictures, all on
   one run clock. This schema is the contract between actor and viewer.
@@ -169,6 +169,10 @@ multi-VM / Codespace topology.
   packet; TDMS keeps one frame per second per stream in its own series, `tdms/stream-<n>-<W>x<H>/`, and every
   split starts with a metadata-only segment that sets the stream's number, size and pixel format on group
   `Images`, so a viewer knows each resolution before it reads an image (LBA-REQ-111).
+- A LabVIEW-launch capture's rate is what the host ingests, up to `captureMaxFps` (default 12, at least 1, no
+  upper limit): ffmpeg grabs at the maximum and passes through only the frames it grabbed, so the ring, the
+  drive and TDMS never carry copies. `capture-meta.json` records the maximum and the Output channel reports
+  the achieved rate from the frames' arrival times (LBA-REQ-112).
 
 ### 3.4 Viewer view — addresses LBA-REQ-004, LBA-REQ-005
 - A single **selected-time** value is the source of truth. The draggable

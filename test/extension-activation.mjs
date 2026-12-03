@@ -10,7 +10,7 @@
 import Module, { createRequire } from 'node:module';
 import { existsSync, readFileSync, readdirSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, statSync, copyFileSync, chmodSync, utimesSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { basename, dirname, join, posix, sep, win32 } from 'node:path';
+import { basename, dirname, join, posix, relative as relativePath, resolve as resolvePath, sep, win32 } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -229,7 +229,7 @@ const execFileMock = (_file, _args, optionsOrCallback, maybeCallback) => {
     callback(error);
   }
 };
-execFileMock[Symbol.for('nodejs.util.promisify.custom')] = async (file, args) => execFileHandler(file, args);
+execFileMock[Symbol.for('nodejs.util.promisify.custom')] = async (file, args, options) => execFileHandler(file, args, options);
 const childProcessMock = {
   spawnSync: (...args) => spawnSyncHandler(...args),
   execFile: execFileMock,
@@ -1743,8 +1743,8 @@ try {
       await desktopCommand.handler();
       pipeChunks = [];
       const recorder = spawnCalls.slice(spawnsBefore).find((call) => call.args?.includes('gdigrab'));
-      assert(recorder && recorder.args.slice(-7).join(' ') === '-i desktop -f image2pipe -c:v png pipe:1' && recorder.opts.stdio[1] === 'pipe',
-        'Capture Desktop reads PNG frames from ffmpeg stdout');
+      assert(recorder && recorder.args.slice(-9).join(' ') === '-i desktop -vsync passthrough -f image2pipe -c:v png pipe:1' && recorder.opts.stdio[1] === 'pipe',
+        `Capture Desktop reads PNG frames from ffmpeg stdout, without duplicates (got ${recorder?.args.join(' ')})`);
       const runDir = join(root, 'captures', readdirSync(join(root, 'captures'))[0]);
       writeFileSync(join(runDir, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
       await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
@@ -1846,6 +1846,70 @@ try {
       delete configStore.captureTdms;
       assert(existsSync(join(off, 'frame-00002.png')) && !existsSync(join(off, 'tdms')) && !existsSync(join(off, 'tdms.json')),
         'with labviewBenchmarkActor.captureTdms off, the capture writes PNG frames only');
+
+      // LBA-REQ-112 (#8): Capture LabVIEW Launch takes as many frames as the host ingests, up to captureMaxFps
+      // (default 12, at least 1 with no upper limit, fractions allowed), and ffmpeg writes only the frames it grabbed.
+      {
+        const launchCommand = registered.find((command) => command.id === 'labviewBenchmarkActor.captureLaunch');
+        configStore.labviewPath = process.execPath;
+        for (const bad of [0.99, 0, '12', true]) {
+          configStore.captureMaxFps = bad;
+          const errorsBefore = errorMessages.length;
+          const spawnsBefore = spawnCalls.length;
+          const runsBefore = runs().size;
+          await launchCommand.handler();
+          assert(errorMessages.slice(errorsBefore).some((message) => /^Capture LabVIEW Launch failed: labviewBenchmarkActor\.captureMaxFps must be a number of frames per second of at least 1, such as 12, 12\.5 or 1\.3$/.test(message)),
+            `captureMaxFps ${JSON.stringify(bad)} is refused (got ${JSON.stringify(errorMessages.slice(errorsBefore))})`);
+          assert(spawnCalls.length === spawnsBefore && runs().size === runsBefore, `captureMaxFps ${JSON.stringify(bad)} starts nothing and makes no run folder`);
+        }
+        const launch = async (maxFps, versionText) => {
+          if (maxFps === undefined) delete configStore.captureMaxFps; else configStore.captureMaxFps = maxFps;
+          spawnSyncHandler = (command, args, options) => (args?.[0] === '-version' ? { stdout: versionText, stderr: '', status: 0 } : realChildProcess.spawnSync(command, args, options));
+          const before = runs();
+          const spawnsBefore = spawnCalls.length;
+          const linesBefore = outputLines.length;
+          const infoBefore = infoMessages.length;
+          pipeChunks = [png(9, 16), png(10, 16)];
+          try {
+            await launchCommand.handler();
+          } finally {
+            pipeChunks = [];
+            spawnSyncHandler = (...args) => realChildProcess.spawnSync(...args);
+          }
+          const dir = join(root, 'captures', [...runs()].find((name) => !before.has(name)));
+          writeFileSync(join(dir, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+          await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+          return {
+            args: spawnCalls.slice(spawnsBefore).find((call) => call.args?.includes('gdigrab'))?.args.join(' '),
+            meta: JSON.parse(readFileSync(join(dir, 'capture-meta.json'), 'utf8')),
+            record: JSON.parse(readFileSync(join(dir, 'capture.json'), 'utf8')),
+            lines: outputLines.slice(linesBefore),
+            info: infoMessages.slice(infoBefore),
+          };
+        };
+        const modern = await launch(12.5, 'ffmpeg version 8.1.2-full_build-www.gyan.dev Copyright (c) 2000-2025 the FFmpeg developers\n');
+        assert(modern.args === '-y -f gdigrab -framerate 12.5 -i desktop -fps_mode passthrough -f image2pipe -c:v png pipe:1',
+          `ffmpeg 8.1 grabs at the maximum and writes only the frames it grabbed (got ${modern.args})`);
+        assert(modern.meta.framesPerSecond === 12.5 && modern.record.fps === 12.5 && modern.record.frameCount === 2, 'capture-meta.json and capture.json record the maximum');
+        assert(modern.lines.some((line) => /^capture started: .+ \(ffmpeg-gdigrab up to 12\.5 fps, -fps_mode passthrough \+ CPU\/RAM\/disk; LabVIEW launching\)/.test(line)),
+          `the Output names the maximum and the passthrough option (got ${JSON.stringify(modern.lines.filter((line) => line.startsWith('capture started')))})`);
+        const [firstMs, secondMs] = modern.record.frames.map((frame) => Number(frame.tMs));
+        const achievedText = secondMs > firstMs ? `${(1000 / (secondMs - firstMs)).toFixed(2)} fps achieved` : 'rate unknown';
+        assert(modern.lines.some((line) => line.startsWith(`capture stopped: 2 frames, ${achievedText} (maximum 12.5 fps) -> correlator @ frame `)),
+          `the Output reports the rate achieved by capture.json's frame times (${achievedText}) beside the maximum (got ${JSON.stringify(modern.lines.filter((line) => line.startsWith('capture stopped')))})`);
+        assert(modern.info.some((message) => message.startsWith('Capturing the visible LabVIEW launch at up to 12.5 fps, as many frames as this computer takes in.')),
+          `the operator is told the capture takes up to the maximum (got ${JSON.stringify(modern.info)})`);
+        const ubuntu2204 = await launch(1.3, 'ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg developers\n');
+        assert(ubuntu2204.args === '-y -f gdigrab -framerate 1.3 -i desktop -vsync passthrough -f image2pipe -c:v png pipe:1' && ubuntu2204.meta.framesPerSecond === 1.3,
+          `ffmpeg 4.4, which has no -fps_mode, takes -vsync passthrough (got ${ubuntu2204.args})`);
+        const high = await launch(240, 'ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers\n');
+        assert(high.args === '-y -f gdigrab -framerate 240 -i desktop -fps_mode passthrough -f image2pipe -c:v png pipe:1' && high.meta.framesPerSecond === 240 && high.record.fps === 240,
+          `a maximum above 30 is accepted and recorded, since the maximum has no upper limit (got ${high.args})`);
+        const unset = await launch(undefined, '');
+        assert(unset.args === '-y -f gdigrab -framerate 12 -i desktop -vsync passthrough -f image2pipe -c:v png pipe:1' && unset.meta.framesPerSecond === 12 && unset.record.fps === 12,
+          `with captureMaxFps unset the maximum is 12, and an ffmpeg that names no version takes -vsync (got ${unset.args})`);
+        delete configStore.labviewPath;
+      }
 
       // A frame TDMS cannot take (a palette PNG) stops TDMS with a warning; the PNG capture goes on.
       const paletteHeader = Buffer.alloc(13);
@@ -2216,20 +2280,30 @@ try {
         configStore.labviewPath = process.execPath;
         configStore.ffmpegPath = process.execPath;
         // LBA-REQ-107: the GNOME recording's frames cross 99,999 -> 100,000, so the re-time must follow the number.
+        // LBA-REQ-112: GNOME records only when the screen changes, so each frame keeps its own time in the recording.
         const waylandBoundary = ['frame-99998.png', 'frame-99999.png', 'frame-100000.png', 'frame-100001.png'];
-        execFileHandler = (file, args) => {
+        const waylandTimesFile = 'wayland-frame-times.txt';
+        const timesListing = (times) => times.map((t, i) => `frame:${i}    pts:${Math.round(t * 1e6)}    pts_time:${t}\nlba_frame=1\n`).join('');
+        // What ffmpeg does with the extraction arguments: writes the frames to the pattern and lists their times in the
+        // times file, a name relative to the folder it runs in.
+        const waylandExtractor = (frameNames, times, seen) => (file, args, options) => {
           if (file === 'xdpyinfo') return { stdout: '  dimensions:    1280x800 pixels (338x211 millimeters)\n' };
-          if (Array.isArray(args) && args.includes('fps=12')) {
-            for (const name of waylandBoundary) writeFileSync(join(dirname(args.at(-1)), name), 'x');
+          if (Array.isArray(args) && args.some((arg) => typeof arg === 'string' && arg.startsWith("select='"))) {
+            seen.push({ args, cwd: options?.cwd });
+            for (const name of frameNames) writeFileSync(join(dirname(args.at(-1)), name), 'x');
+            const listed = /:file=([^,:]+)$/.exec(args[args.indexOf('-vf') + 1])?.[1];
+            if (options?.cwd && listed) writeFileSync(join(options.cwd, listed), timesListing(times));
           }
           return { stdout: '' };
         };
+        const waylandRuns = [];
+        execFileHandler = waylandExtractor(waylandBoundary, [0, 0.1, 0.35, 0.4], waylandRuns);
         const captureRoot = join(gsRoot, 'captures');
         const dirsBefore = existsSync(captureRoot) ? readdirSync(captureRoot).length : 0;
         const spawnsBefore = spawnCalls.length;
         const errorsBefore = errorMessages.length;
         await registered.find((r) => r.id === 'labviewBenchmarkActor.captureLaunch').handler();
-        const dirsAfter = existsSync(captureRoot) ? readdirSync(captureRoot).length : 0;
+        let dirsAfter = existsSync(captureRoot) ? readdirSync(captureRoot).length : 0;
         const waylandSpawns = spawnCalls.slice(spawnsBefore);
         const gnomeRecorderSpawn = waylandSpawns.find((call) => call.file === 'gjs');
         const xvfbSpawn = waylandSpawns.find((call) => call.file === 'Xvfb');
@@ -2248,11 +2322,69 @@ try {
         writeFileSync(waylandVideo, 'mp4');
         await registered.find((r) => r.id === 'labviewBenchmarkActor.stopCapture').handler();
         assert(gnomeRecorderSpawn.proc.killed === true && gnomeRecorderSpawn.proc.signal === 'SIGINT', 'stopping capture asks GNOME Shell to finalize the visible recording');
-        const waylandTimes = waylandBoundary.map((name) => statSync(join(dirname(waylandVideo), name)).mtimeMs);
+        const waylandDir = dirname(waylandVideo);
+        const waylandTimes = waylandBoundary.map((name) => statSync(join(waylandDir, name)).mtimeMs);
         assert(
-          waylandTimes.every((t, i) => Math.abs(t - waylandTimes[0] - (i * 1000) / 12) < 1),
-          `Wayland re-time spaces frames 99,998 to 100,001 1/12 s apart in numeric order, got ${waylandTimes.map((t) => (t - waylandTimes[0]).toFixed(1)).join(',')}`,
+          [0, 100, 350, 400].every((ms, i) => Math.abs(waylandTimes[i] - waylandTimes[0] - ms) < 1),
+          `Wayland frames 99,998 to 100,001 keep their own times in the recording in numeric order, got ${waylandTimes.map((t) => (t - waylandTimes[0]).toFixed(1)).join(',')}`,
         );
+        const [waylandRun] = waylandRuns;
+        assert(waylandRuns.length === 1 && waylandRun.cwd === waylandDir && !existsSync(join(waylandDir, waylandTimesFile)),
+          `ffmpeg runs in the run folder, where it lists the frame times, and the list is removed after use (got ${JSON.stringify(waylandRun?.cwd)})`);
+        const waylandFilter = waylandRun.args[waylandRun.args.indexOf('-vf') + 1];
+        assert(waylandFilter.includes('t*12') && !/(^|,)fps=/.test(waylandFilter) && waylandRun.args.slice(-3).join(' ') === `-vsync passthrough ${waylandRun.args.at(-1)}`,
+          `the recording's frames are selected at most one per 1/12 s, never resampled, and written with no copy added (got ${JSON.stringify(waylandRun.args)})`);
+
+        // LBA-REQ-112: GNOME Shell takes whole frame rates, so a 12.5 fps maximum records at 13 and keeps at most one
+        // frame per 1/12.5 s; with ffmpeg 5.1 or later the frames are written with -fps_mode passthrough.
+        configStore.captureMaxFps = 12.5;
+        const fractionalBoundary = ['frame-00001.png', 'frame-00002.png', 'frame-00003.png'];
+        const fractionalRuns = [];
+        execFileHandler = waylandExtractor(fractionalBoundary, [0, 0.16, 0.24], fractionalRuns);
+        spawnSyncHandler = (command, args, options) => (args?.[0] === '-version' ? { stdout: 'ffmpeg version 8.1.2-essentials_build-www.gyan.dev\n', stderr: '', status: 0 } : realChildProcess.spawnSync(command, args, options));
+        const fractionalSpawnsBefore = spawnCalls.length;
+        let fractionalRecorder;
+        try {
+          await registered.find((r) => r.id === 'labviewBenchmarkActor.captureLaunch').handler();
+          fractionalRecorder = spawnCalls.slice(fractionalSpawnsBefore).find((call) => call.file === 'gjs');
+          assert(fractionalRecorder?.args.some((arg) => arg.includes('framerate: new GLib.Variant("i", 13)')), 'GNOME Shell records at the maximum rounded up to a whole frame rate');
+          writeFileSync(`${fractionalRecorder.args.at(-1)}.mp4`, 'mp4');
+          await registered.find((r) => r.id === 'labviewBenchmarkActor.stopCapture').handler();
+        } finally {
+          spawnSyncHandler = (...args) => realChildProcess.spawnSync(...args);
+          delete configStore.captureMaxFps;
+        }
+        const extraction = fractionalRuns[0]?.args ?? [];
+        const extractionFilter = extraction[extraction.indexOf('-vf') + 1] ?? '';
+        assert(extractionFilter.includes('round(t*12.5)') && !/(^|,)fps=/.test(extractionFilter) && extraction.slice(-3).join(' ') === `-fps_mode passthrough ${extraction.at(-1)}`,
+          `the recording keeps at most one frame per 1/12.5 s, written with -fps_mode passthrough (got ${JSON.stringify(extraction)})`);
+        const fractionalDir = dirname(fractionalRecorder.args.at(-1));
+        const fractionalTimes = fractionalBoundary.map((name) => statSync(join(fractionalDir, name)).mtimeMs);
+        assert([0, 160, 240].every((ms, i) => Math.abs(fractionalTimes[i] - fractionalTimes[0] - ms) < 1),
+          `frames kept below the 12.5 fps maximum keep their own times (got ${fractionalTimes.map((t) => (t - fractionalTimes[0]).toFixed(1)).join(',')})`);
+        assert(JSON.parse(readFileSync(join(fractionalDir, 'capture-meta.json'), 'utf8')).framesPerSecond === 12.5, 'the Wayland capture records its 12.5 fps maximum');
+        const fractionalMs = JSON.parse(readFileSync(join(fractionalDir, 'capture.json'), 'utf8')).frames.map((frame) => Number(frame.tMs));
+        assert(fractionalMs.length === 3
+          && outputLines.some((line) => line.startsWith('capture stopped: 3 frames, 8.33 fps achieved (maximum 12.5 fps) -> correlator @ frame ')),
+        `the Output reports the 8.33 fps the recording gave, not the maximum (got ${JSON.stringify(outputLines.filter((line) => line.startsWith('capture stopped')).slice(-1))})`);
+
+        // LBA-REQ-112: a frame ffmpeg wrote but did not time cannot be placed, so Stop fails the capture.
+        const untimedRuns = [];
+        execFileHandler = waylandExtractor(['frame-00001.png', 'frame-00002.png', 'frame-00003.png'], [0, 0.1], untimedRuns);
+        const untimedSpawnsBefore = spawnCalls.length;
+        const untimedErrors = errorMessages.length;
+        await registered.find((r) => r.id === 'labviewBenchmarkActor.captureLaunch').handler();
+        const untimedRecorder = spawnCalls.slice(untimedSpawnsBefore).find((call) => call.file === 'gjs');
+        writeFileSync(`${untimedRecorder.args.at(-1)}.mp4`, 'mp4');
+        await registered.find((r) => r.id === 'labviewBenchmarkActor.stopCapture').handler();
+        const untimedDir = dirname(untimedRecorder.args.at(-1));
+        const untimedStatus = JSON.parse(readFileSync(join(untimedDir, 'capture-status.json'), 'utf8'));
+        assert(untimedRuns.length === 1 && untimedStatus.state === 'failed'
+          && untimedStatus.error === 'ffmpeg took 3 frame(s) from the GNOME recording but timed 2'
+          && errorMessages.slice(untimedErrors).some((m) => /Finalize visible Wayland capture/.test(m) && /timed 2/.test(m))
+          && !existsSync(join(untimedDir, waylandTimesFile)) && !existsSync(join(untimedDir, 'capture.json')),
+        `untimed Wayland frames fail the capture (got ${JSON.stringify(untimedStatus)} / ${JSON.stringify(errorMessages.slice(untimedErrors))})`);
+        dirsAfter = readdirSync(captureRoot).length;
 
         delete process.env.DISPLAY;
         process.env.XDG_SESSION_TYPE = 'x11';
@@ -2302,9 +2434,24 @@ try {
     assert(ext.ffmpegRunnable(join(tmpdir(), 'no-such-ffmpeg-xyz')) === false, 'ffmpegRunnable is false for a missing binary');
     spawnSyncHandler = () => { throw new Error('probe failed'); };
     assert(ext.ffmpegRunnable('ffmpeg') === false, 'ffmpegRunnable contains a thrown probe failure');
+    spawnSyncHandler = () => ({ error: Object.assign(new Error('spawnSync ffmpeg ETIMEDOUT'), { code: 'ETIMEDOUT' }) });
+    assert(ext.ffmpegRunnable('ffmpeg') === true, 'ffmpegRunnable counts a probe that timed out as spawned (a first start slowed by a scan)');
+    spawnSyncHandler = () => ({ error: Object.assign(new Error('spawnSync ffmpeg EACCES'), { code: 'EACCES' }) });
+    assert(ext.ffmpegRunnable('ffmpeg') === false, 'ffmpegRunnable is false for a probe that could not start');
     spawnSyncHandler = (...args) => realChildProcess.spawnSync(...args);
     configStore.ffmpegPath = process.execPath;
     assert(ext.resolveFfmpegChecked() === process.execPath, 'resolveFfmpegChecked returns a configured runnable ffmpeg');
+    // A GNOME Stop runs ffmpeg in the run folder (LBA-REQ-112), so a configured relative path is made absolute first.
+    configStore.ffmpegPath = ` ${relativePath(process.cwd(), process.execPath)} `;
+    assert(ext.resolveFfmpegChecked() === resolvePath(process.execPath), `resolveFfmpegChecked makes a configured relative path absolute (got ${ext.resolveFfmpegChecked()})`);
+    const savedPathBare = process.env.PATH;
+    process.env.PATH = dirname(process.execPath);
+    configStore.ffmpegPath = basename(process.execPath);
+    try {
+      assert(ext.resolveFfmpegChecked() === basename(process.execPath), 'resolveFfmpegChecked leaves a configured bare command for PATH to find');
+    } finally {
+      process.env.PATH = savedPathBare;
+    }
     configStore.ffmpegPath = join(tmpdir(), 'no-such-ffmpeg-xyz');
     assert(ext.resolveFfmpegChecked() === null, 'resolveFfmpegChecked rejects a configured-but-unspawnable ffmpeg');
     delete configStore.ffmpegPath;

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { execFile, spawn, spawnSync, ChildProcess } from 'node:child_process';
-import { readFileSync, mkdirSync, readdirSync, statSync, writeFileSync, existsSync, watch, utimesSync } from 'node:fs';
+import { readFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync, existsSync, watch, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { freemem } from 'node:os';
 import { promisify } from 'node:util';
@@ -16,19 +16,26 @@ import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCap
 import { CaptureStorage, captureMinFreeBytes, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
 import { admitCaptureRing, CaptureRing, captureRingBytes, DEFAULT_CAPTURE_RING_MIB, type RecorderExit, recorderExitFailure, stopRecorder } from './captureRing';
 import { CaptureTdmsSink, TDMS_RAM_RESERVE_BYTES, tdmsFailureLines } from './captureTdms';
-import { ffmpegRunnable, resolveFfmpegCommand } from './captureHost';
+import { ffmpegRunnable, ffmpegVersionText, resolveFfmpegCommand } from './captureHost';
 import { registerHumanTasks } from './humanTasks';
 import { resolveLbabusExecutable } from './lbabusPath';
 import { reviewerStationForEnvironment } from './reviewerStation';
 import {
+  achievedFramesPerSecond,
+  captureMaxFps,
   captureMetadataForPlatform,
   CaptureWorkload,
+  DEFAULT_CAPTURE_MAX_FPS,
   desktopCaptureInterval,
+  ffmpegPassthroughArgs,
   ffmpegPipeCaptureArgsForPlatform,
   gnomeScreencastScript,
   labviewCandidatesForPlatform,
   parseX11DisplaySize,
   resourceSamplerCommand,
+  WAYLAND_FRAME_TIMES_FILE,
+  waylandFrameExtractionArgs,
+  waylandFrameTimes,
   windowsSamplerScript,
   x11DisplayForCapture,
 } from './capturePlatform';
@@ -487,7 +494,8 @@ function registerBenchmarkLanguageModelTools(context: vscode.ExtensionContext, o
 }
 
 // --- LabVIEW-launch capture (VM-local, mprr dual-packet) + frame correlator ---------------------------------
-// One-click "Capture LabVIEW Launch": records the screen at 12 fps (ffmpeg gdigrab -> VM-local PNG frames =
+// One-click "Capture LabVIEW Launch": records the screen at up to labviewBenchmarkActor.captureMaxFps (default 12;
+// LBA-REQ-112: as many frames as the host takes in, never copies) (ffmpeg gdigrab -> VM-local PNG frames =
 // the mprr LONG-packet payloads) + samples CPU/RAM/disk (the SHORT-packet metrics) while LabVIEW launches; the
 // user clicks Stop; the frames + metrics are assembled into a launch-capture@1 record (mprr dual-packet) and
 // the frame correlator opens: CPU/RAM/disk curves on top, a grab-and-drag red line, the real screenshot below.
@@ -991,6 +999,8 @@ interface ActiveCapture {
   recorderKind: 'frame-sequence' | 'gnome-video';
   ffmpegCommand: string;
   framePattern: string;
+  /** LBA-REQ-112: the most frames per second this capture may take (undefined for a desktop capture's interval). */
+  maxFps?: number;
   videoFile?: string;
   /** LBA-REQ-109: the RAM ring that receives ffmpeg's PNG stream (frame-sequence recorders only). */
   ring?: CaptureRing;
@@ -1019,8 +1029,8 @@ function writeCaptureSessionState(cap: ActiveCapture, state: ActiveCaptureState,
   }
 }
 
-async function startGnomeScreencast(videoTemplate: string, output: vscode.OutputChannel): Promise<{ recorder: ChildProcess; videoFile: string; closed: Promise<RecorderExit> }> {
-  const recorder = spawn('gjs', ['-c', gnomeScreencastScript(), videoTemplate], {
+async function startGnomeScreencast(videoTemplate: string, output: vscode.OutputChannel, maxFps: number): Promise<{ recorder: ChildProcess; videoFile: string; closed: Promise<RecorderExit> }> {
+  const recorder = spawn('gjs', ['-c', gnomeScreencastScript(maxFps), videoTemplate], {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -1270,11 +1280,19 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
     return;
   }
   let frameIntervalSeconds: number | undefined;
+  let maxFps: number | undefined;
   if (desktop) {
     try {
       frameIntervalSeconds = desktopCaptureInterval(captureCfg<unknown>('desktopCaptureIntervalSeconds', 60));
     } catch (error) {
       reportUiError(output, 'Capture Desktop', error);
+      return;
+    }
+  } else {
+    try {
+      maxFps = captureMaxFps(captureCfg<unknown>('captureMaxFps', DEFAULT_CAPTURE_MAX_FPS));
+    } catch (error) {
+      reportUiError(output, 'Capture LabVIEW Launch', error);
       return;
     }
   }
@@ -1376,9 +1394,11 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
     return;
   }
   let ffmpegArgs: string[] = [];
+  let passthrough: string[] = [];
   if (!waylandCapture) {
     try {
-      ffmpegArgs = ffmpegPipeCaptureArgsForPlatform(process.platform, process.env, x11VideoSize, frameIntervalSeconds);
+      passthrough = ffmpegPassthroughArgs(ffmpegVersionText(ffmpeg));
+      ffmpegArgs = ffmpegPipeCaptureArgsForPlatform(process.platform, process.env, x11VideoSize, frameIntervalSeconds, maxFps, passthrough);
     } catch (error) {
       reportUiError(output, 'Capture LabVIEW Launch (ffmpeg arguments)', error);
       return;
@@ -1388,6 +1408,7 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   const captureMetadata = captureMetadataForPlatform(process.platform, sessionType);
   captureMetadata.workload = workload;
   if (frameIntervalSeconds !== undefined) captureMetadata.frameIntervalSeconds = frameIntervalSeconds;
+  if (maxFps !== undefined) captureMetadata.framesPerSecond = maxFps;
   writeFileSync(
     path.join(dir, 'capture-meta.json'),
     `${JSON.stringify(captureMetadata, null, 2)}\n`,
@@ -1414,7 +1435,7 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   };
   try {
     if (waylandCapture) {
-      const started = await startGnomeScreencast(path.join(dir, 'visible-desktop'), output);
+      const started = await startGnomeScreencast(path.join(dir, 'visible-desktop'), output, maxFps ?? DEFAULT_CAPTURE_MAX_FPS);
       recorder = started.recorder;
       recorderClosed = started.closed;
       recorderKind = 'gnome-video';
@@ -1552,6 +1573,7 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
       recorderKind,
       ffmpegCommand: ffmpeg,
       framePattern,
+      maxFps,
       videoFile,
       ring,
       tdms,
@@ -1583,12 +1605,13 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
     return;
   }
   writeCaptureSessionState(captureOwner, 'capturing', undefined, output);
-  output.appendLine(`capture started: ${dir} (${captureOwner.source} 12fps + CPU/RAM/disk; LabVIEW launching)${ring ? ` through a ${ringBytes / 1024 ** 2} MiB RAM ring` : ''}`);
+  const rate = desktop ? `one frame every ${frameIntervalSeconds} s` : `up to ${maxFps} fps`;
+  output.appendLine(`capture started: ${dir} (${captureOwner.source} ${rate}${passthrough.length > 0 ? `, ${passthrough.join(' ')}` : ''} + CPU/RAM/disk; ${desktop ? 'desktop' : 'LabVIEW launching'})${ring ? ` through a ${ringBytes / 1024 ** 2} MiB RAM ring` : ''}`);
   // A Stop asked for while starting stops it next (captureLaunchCommand): there is nothing to offer a Stop for.
   if (captureStopRequested) return;
   void vscode.window
     .showInformationMessage(
-      desktop ? `Recording the desktop every ${frameIntervalSeconds} seconds.` : 'Capturing the visible LabVIEW launch at 12 fps. Interact with LabVIEW to create benchmark variations, then click "Stop LabVIEW Capture" in the status bar.',
+      desktop ? `Recording the desktop every ${frameIntervalSeconds} seconds.` : `Capturing the visible LabVIEW launch at up to ${maxFps} fps, as many frames as this computer takes in. Interact with LabVIEW to create benchmark variations, then click "Stop LabVIEW Capture" in the status bar.`,
       'Stop now'
     )
     .then((a) => {
@@ -1654,13 +1677,29 @@ async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.
     try {
       if (recorderStopFailure !== undefined) throw recorderStopFailure;
       if (!cap.videoFile || !existsSync(cap.videoFile)) throw new Error('GNOME Shell did not produce a visible-desktop recording');
-      await execFileAsync(cap.ffmpegCommand, ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', cap.videoFile, '-vf', 'fps=12', cap.framePattern], {
-        timeout: 120000,
-        windowsHide: true,
-      });
+      // LBA-REQ-112: GNOME records a video at the maximum rounded up. Stop keeps at most one of its frames in each
+      // 1/maximum, with no copy added, and times each frame kept by its own timestamp in the recording.
+      const waylandFps = cap.maxFps ?? DEFAULT_CAPTURE_MAX_FPS;
+      const passthrough = ffmpegPassthroughArgs(ffmpegVersionText(cap.ffmpegCommand));
+      const timesFile = path.join(cap.dir, WAYLAND_FRAME_TIMES_FILE);
+      let frameTimes: number[];
+      try {
+        await execFileAsync(cap.ffmpegCommand, waylandFrameExtractionArgs(cap.videoFile, cap.framePattern, waylandFps, passthrough), {
+          cwd: cap.dir,
+          timeout: 120000,
+          windowsHide: true,
+        });
+        frameTimes = waylandFrameTimes(readFileSync(timesFile, 'utf8'));
+      } finally {
+        rmSync(timesFile, { force: true });
+      }
+      const frames = frameFilesInSequence(readdirSync(cap.dir));
+      if (frames.length !== frameTimes.length) {
+        throw new Error(`ffmpeg took ${frames.length} frame(s) from the GNOME recording but timed ${frameTimes.length}`);
+      }
       const startSeconds = Date.parse(cap.startedAt) / 1000;
-      frameFilesInSequence(readdirSync(cap.dir)).forEach((name, index) => {
-        const timestamp = startSeconds + index / 12;
+      frames.forEach((name, index) => {
+        const timestamp = startSeconds + frameTimes[index];
         utimesSync(path.join(cap.dir, name), timestamp, timestamp);
       });
     } catch (error) {
@@ -1701,7 +1740,9 @@ async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.
     writeCaptureSessionState(cap, 'stopped', stoppedAt, output);
     const peakIndex = peakFrameIndexOf(status);
     await openCorrelatorForCapture(context, output, cap.dir, record, peakIndex);
-    output.appendLine(`capture stopped: ${record.frameCount} frames -> correlator @ frame ${peakIndex + 1} (peak write; beacon written)`);
+    const achieved = achievedFramesPerSecond(record.frames.map((frame) => Number(frame.tMs)));
+    const rate = `${achieved === null ? 'rate unknown' : `${achieved.toFixed(2)} fps achieved`}${cap.maxFps === undefined ? '' : ` (maximum ${cap.maxFps} fps)`}`;
+    output.appendLine(`capture stopped: ${record.frameCount} frames, ${rate} -> correlator @ frame ${peakIndex + 1} (peak write; beacon written)`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     writeCaptureSessionState(cap, 'failed', stoppedAt, output);
