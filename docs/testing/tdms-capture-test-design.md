@@ -141,10 +141,11 @@ Run `node test/extension-activation.mjs`:
 
 - a writer refused by an earlier series' split or journal writes no `index.owner.json` and leaves that series' files as they were, and one whose owner file cannot be written (EIO) removes it and its journal and commits no frame;
 - the worker handler's series names its capture in `index.owner.json` (`tdmsSeriesOwnedBy` is true for that capture, false for another), also after finish, and each sink series carries the capture's random token;
+- recovery rechecks the owner token and file identity against the directory snapshot before each change; replacing a stream folder after the sink's initial owner check leaves both folders unchanged and publishes neither, and replacing the owner file after publication keeps the journal;
 - a stream folder holding an earlier capture's series is neither recovered nor read at Stop when the worker dies or never closes, so no stream is counted, none is listed unpublished and every file is left as it was, and a file at a stream folder's name whose post fails is never salvaged;
 - a closed split, a closed split's index or the open split moved away or replaced before finish fails finish (`TDMS_VERIFY`, naming the file) with no `index.json` or temporary file and the journal kept, from which recovery publishes the frames still in the splits;
 - recovery of an open split whose split and index reads return at most 7 bytes at a time gives the same series as a normal recovery;
 - with no journal, an invalid `index.json` made after the folder was listed fails recovery (`TDMS_VERIFY`) and is left as it was, and a folder with neither file recovers an empty series with nothing written;
 - a journal replaced once `index.json` is in place fails recovery (`TDMS_VERIFY`, saying it is no longer the journal replayed) and the new journal is kept; the exact trace checks the journal with `lstat` and stops before removing it.
 
-`node test/extension-activation.mjs` also checks that a Stop whose TDMS finish is held makes its gate before Stop starts and waits only for the hook to be entered, so a finish slower than the test's wait fails the test instead of leaving a gate nobody releases.
+`node test/extension-activation.mjs` also checks that a Stop whose TDMS finish is held makes its gate before Stop starts and waits only for the hook to be entered, so a finish slower than the test's wait fails the test instead of leaving a gate nobody releases; cleanup bounds its Stop wait and restores the patched method even when that wait expires.

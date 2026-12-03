@@ -1261,6 +1261,58 @@ try {
       assert.deepEqual([readFileSync(journalFile, 'utf8'), existsSync(join(dir, 'index.json'))], ['another journal\n', true], 'and the journal now at its name is kept');
     }
     {
+      // LBA-REQ-110: recovery keeps the owner file identity from its snapshot through cleanup; replacing it after
+      // publication stops recovery before the journal is removed, even if the replacement repeats the same token.
+      dir = unfinished();
+      const ownerFile = join(dir, tdmsMod.TDMS_OWNER_FILE);
+      const ownerText = `${JSON.stringify({ Capture: 'capture-a' })}\n`;
+      writeFileSync(ownerFile, ownerText);
+      const journalFile = join(dir, tdmsMod.TDMS_JOURNAL_FILE);
+      const realRename = fsp.rename;
+      fsp.rename = async (from, to, ...rest) => {
+        await realRename.call(fsp, from, to, ...rest);
+        if (String(to) === join(dir, 'index.json')) {
+          renameSync(ownerFile, `${ownerFile}.replaced`);
+          writeFileSync(ownerFile, ownerText);
+        }
+      };
+      try {
+        await assert.rejects(tdmsMod.recoverTdmsSeries(dir, () => false, 'capture-a'), { code: 'TDMS_NOT_OWNED' },
+          'recovery stops when its owner file identity changes after publication');
+      } finally {
+        fsp.rename = realRename;
+      }
+      assert.deepEqual([existsSync(join(dir, 'index.json')), existsSync(journalFile), existsSync(`${ownerFile}.replaced`), readFileSync(ownerFile, 'utf8')],
+        [true, true, true, ownerText], 'the journal and replacement owner are left untouched');
+    }
+    {
+      // LBA-REQ-110: a published manifest without a journal is returned only if the owner token and its snapshot
+      // identity still match after the manifest read.
+      const d = freshDir();
+      const writer = new tdmsMod.TdmsSeriesWriter(d, { stream: RGBA_5x3, owner: 'capture-a' });
+      writer.append(T(1), goldenPng(1));
+      writer.finish();
+      const ownerFile = join(d, tdmsMod.TDMS_OWNER_FILE);
+      const ownerText = readFileSync(ownerFile, 'utf8');
+      const realOpen = fsp.open;
+      fsp.open = async (target, ...rest) => {
+        const handle = await realOpen.call(fsp, target, ...rest);
+        if (String(target) === join(d, 'index.json')) {
+          renameSync(ownerFile, `${ownerFile}.replaced`);
+          writeFileSync(ownerFile, ownerText);
+        }
+        return handle;
+      };
+      try {
+        await assert.rejects(tdmsMod.recoverTdmsSeries(d, () => false, 'capture-a'), { code: 'TDMS_NOT_OWNED' },
+          'recovery does not return a published manifest after its owner file identity changes during the read');
+      } finally {
+        fsp.open = realOpen;
+      }
+      assert.deepEqual([existsSync(join(d, 'index.json')), existsSync(join(d, tdmsMod.TDMS_JOURNAL_FILE)), existsSync(`${ownerFile}.replaced`), readFileSync(ownerFile, 'utf8')],
+        [true, false, true, ownerText], 'the published manifest stays, and recovery changes no file');
+    }
+    {
       // A whole index.json that cannot be checked or opened for another reason than being missing (EIO) is not taken
       // for a missing one.
       const d = freshDir();
@@ -3023,6 +3075,47 @@ try {
     const summary = await sink.finish();
     assert.deepEqual([summary.streams, summary.unpublished, summary.framesWritten, filesOf(seriesDir)], [[], [], 0, before],
       'an earlier capture\'s series in a posted stream\'s folder is not recovered, and keeps its journal');
+  }
+  {
+    // LBA-REQ-110: recovery rechecks the owner against its own folder snapshot. A stream folder replaced after the
+    // sink's quick owner check is not recovered, even when the replacement has a journal.
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const { state, factory } = fakeBackend();
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
+    sink.offer(packet(T(1)), Buffer.alloc(1), H0);
+    const seriesDir = join(runDir, 'tdms', 'stream-0-5x3');
+    const ownedDir = `${seriesDir}-owned`;
+    const original = dying(seriesDir, owned(state, { stream: state.posts[0].message.stream }));
+    original.writer.append(T(1), goldenPng(1));
+    original.release();
+    const originalFiles = filesOf(seriesDir);
+    let replacementFiles;
+    let replaced = false;
+    const realOwnedBy = tdmsMod.tdmsSeriesOwnedBy;
+    tdmsMod.tdmsSeriesOwnedBy = async (...args) => {
+      const owns = await realOwnedBy(...args);
+      if (owns && !replaced) {
+        renameSync(seriesDir, ownedDir);
+        mkdirSync(seriesDir);
+        writeFileSync(join(seriesDir, tdmsMod.TDMS_OWNER_FILE), `${JSON.stringify({ Capture: 'replacement-capture' })}\n`);
+        writeFileSync(join(seriesDir, tdmsMod.TDMS_JOURNAL_FILE), '{}\n');
+        replacementFiles = filesOf(seriesDir);
+        replaced = true;
+      }
+      return owns;
+    };
+    let summary;
+    try {
+      state.crash(new Error('the TDMS worker exited (code 1)'));
+      summary = await sink.finish();
+    } finally {
+      tdmsMod.tdmsSeriesOwnedBy = realOwnedBy;
+    }
+    assert.ok(replaced, 'the test replaces the series after the sink owner check');
+    assert.deepEqual([summary.streams, summary.unpublished, summary.framesWritten, filesOf(ownedDir), filesOf(seriesDir)],
+      [[], [], 0, originalFiles, replacementFiles],
+      'recovery leaves the moved original and replacement unchanged, and publishes neither');
   }
   {
     // LBA-REQ-110: the same for a worker past its deadline: an index.json another capture published in a posted

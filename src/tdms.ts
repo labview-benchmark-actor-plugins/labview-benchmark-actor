@@ -383,6 +383,11 @@ export class TdmsVerifyError extends Error {
   readonly code = 'TDMS_VERIFY';
 }
 
+/** Recovery was given a capture owner, but its snapshot no longer proves this series belongs to that capture. */
+export class TdmsNotOwnedError extends Error {
+  readonly code = 'TDMS_NOT_OWNED';
+}
+
 const notOwnFolder = (dir: string): TdmsVerifyError =>
   new TdmsVerifyError(`${dir} is not a folder of its own (a symbolic link, a junction or a file), so TDMS neither writes nor recovers a series there`);
 
@@ -1404,8 +1409,14 @@ async function openOwnFile(file: string, stop: () => void): Promise<{ handle: Fi
  * and again once it is open before it is written, its rename into place, and each removal of the clean-up, the
  * temporary file's after a failure included): one moved,
  * or replaced by another folder, a link or a junction, is a TdmsVerifyError, and nothing more is changed there.
+ * When `expectedOwner` is given, the owner token and owner-file identity are checked against this recovery's folder
+ * snapshot, then revalidated with both folder identities before each change; a mismatch throws TdmsNotOwnedError.
  */
-export async function recoverTdmsSeries(dir: string, aborted: () => boolean = () => false): Promise<TdmsSeriesManifest> {
+export async function recoverTdmsSeries(
+  dir: string,
+  aborted: () => boolean = () => false,
+  expectedOwner?: string,
+): Promise<TdmsSeriesManifest> {
   const stop = (): void => {
     if (aborted()) throw new Error('recovery stopped');
   };
@@ -1427,6 +1438,34 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
       }
     }
   };
+  let ownerIdentity: FileIdentity | undefined;
+  const verifyOwner = async (): Promise<void> => {
+    if (expectedOwner === undefined) return;
+    const chunks: Buffer[] = [];
+    const identity = await readOwnFile(path.join(dir, TDMS_OWNER_FILE), stop, (chunk) => (chunks.push(chunk), true));
+    if (identity === undefined || identity === FOREIGN) {
+      throw new TdmsNotOwnedError(`${TDMS_OWNER_FILE} does not prove this series belongs to the capture being recovered`);
+    }
+    let capture: unknown;
+    try {
+      capture = (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { Capture?: unknown } | null)?.Capture;
+    } catch {
+      /* An unreadable owner record does not prove ownership. */
+    }
+    if (capture !== expectedOwner || (ownerIdentity !== undefined && (identity.dev !== ownerIdentity.dev || identity.ino !== ownerIdentity.ino))) {
+      throw new TdmsNotOwnedError(`${TDMS_OWNER_FILE} changed or does not name the capture being recovered`);
+    }
+    ownerIdentity ??= identity;
+    try {
+      await sameFolders(stop);
+    } catch (error) {
+      if (error instanceof TdmsVerifyError) {
+        throw new TdmsNotOwnedError(`${dir} changed while recovery checked its capture owner`);
+      }
+      throw error;
+    }
+  };
+  await verifyOwner();
   stop();
   const names = await fsp.readdir(dir);
   let frames: TdmsFrameEntry[] = [];
@@ -1501,6 +1540,7 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   // listing, which a file made since does not show.
   if (journal === undefined) {
     const published = await readOwnManifest(dir, stop);
+    await verifyOwner();
     // Neither file is there: no frame was committed, so an empty series is returned and nothing is written or removed.
     if (published === undefined) return { NorthStarPath: '', Frames: [], Splits: [], Hits: [] };
     if (published !== REJECTED) return published;
@@ -1550,6 +1590,7 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   };
   // Each change on the drive waits until both folders are checked to be still the ones recovery began in.
   const change = async (make: () => Promise<void>): Promise<void> => {
+    await verifyOwner();
     await sameFolders(stop);
     stop();
     await make();
@@ -1617,7 +1658,8 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
       try {
         // Both folders are checked again once the file is open, as writeManifestSync does: one replaced while the open
         // was pending gets no manifest. A stop while the open, or the write, was pending writes, and syncs, nothing more.
-        await sameFolders(stop);
+        if (expectedOwner === undefined) await sameFolders(stop);
+        else await verifyOwner();
         stop();
         await handle.writeFile(manifestText(manifest));
         stop();
@@ -1629,7 +1671,9 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     await change(() => fsp.rename(temp, path.join(dir, TDMS_MANIFEST_FILE)));
   } catch (error) {
     // Through a folder that is no longer the series', even the temporary file is left where it is.
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await sameFolders().then(() => fsp.rm(temp, { force: true })).catch(() => undefined);
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+      await verifyOwner().then(() => sameFolders()).then(() => fsp.rm(temp, { force: true })).catch(() => undefined);
+    }
     throw error;
   }
   // index.json is in place, so the series is recovered: only now are the split files left out, and the temporary
@@ -1670,8 +1714,9 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   } catch (error) {
     // A folder replaced since recovery began is not the one the series was published in, and a journal replaced since
     // it was replayed is not the one the series was recovered from.
-    if (error instanceof TdmsVerifyError) throw error;
+    if (error instanceof TdmsVerifyError || error instanceof TdmsNotOwnedError) throw error;
     /* a later recovery replays the journal kept again, and publishes the same series */
   }
+  await verifyOwner();
   return manifest;
 }

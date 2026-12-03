@@ -2128,8 +2128,22 @@ try {
           `a second Stop while the first is finishing says so (got ${JSON.stringify(infoMessages.slice(infosBeforeFinalizing))})`);
       } finally {
         releaseFinish();
-        await stopping;
-        sinkProto.finish = realFinish;
+        try {
+          if (stopping) {
+            let cleanupTimer;
+            try {
+              const completed = await Promise.race([
+                stopping.then(() => true),
+                new Promise((resolve) => { cleanupTimer = setTimeout(resolve, 5000, false); }),
+              ]);
+              assert(completed, 'the finishing Stop settles within 5 s during test cleanup');
+            } finally {
+              clearTimeout(cleanupTimer);
+            }
+          }
+        } finally {
+          sinkProto.finish = realFinish;
+        }
       }
       const secondSplit = `TDMS: review ${join(finalizing, 'tdms', 'stream-0-16x16', 'images-00002.tdms')} (stream 0, 16x16) in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`;
       assert(outputLines.includes(secondSplit), `the Output names the first split the series lists (got ${JSON.stringify(outputLines.filter((l) => l.startsWith('TDMS: review')).slice(-2))})`);
