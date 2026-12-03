@@ -50,6 +50,9 @@ const warnMessages = [];
 const warnResponseQueue = [];
 const sentCommands = [];
 const inputQueue = [];
+// LBA-REQ-115: each showQuickPick call is recorded; the queued answer is a function of the items (undefined cancels).
+const quickPickCalls = [];
+const quickPickQueue = [];
 const errorResponseQueue = [];
 const openedExternal = [];
 // LBA-REQ-110: what the extension tells the reviewer in its Output channel.
@@ -75,6 +78,12 @@ const mockVscode = {
     showInformationMessage: (message) => {
       infoMessages.push(message);
       return Promise.resolve(infoResponseQueue.length ? infoResponseQueue.shift() : undefined);
+    },
+    showQuickPick: async (items, options) => {
+      const resolved = await items;
+      quickPickCalls.push({ items: resolved, options });
+      const answer = quickPickQueue.shift();
+      return typeof answer === 'function' ? answer(resolved) : answer;
     },
     withProgress: async (_options, task) => task({ report() {} }),
     showWarningMessage: (message) => {
@@ -365,6 +374,7 @@ try {
     'labviewBenchmarkActor.showAgents',
     'labviewBenchmarkActor.checkAgents',
     'labviewBenchmarkActor.exportClip',
+    'labviewBenchmarkActor.removeCaptureMarkers',
   ];
   const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
   // Issue #88: VS Code caches the MCP definition per workspace and the agent host launches it without activating
@@ -808,6 +818,7 @@ try {
     assert(ext.clampFrameIndex(2, 5) === 2 && ext.clampFrameIndex(99, 5) === 0 && ext.clampFrameIndex(-1, 5) === 0 && ext.clampFrameIndex(0, 0) === 0, 'clampFrameIndex bounds the auto-jump target into [0,count)');
     const cm = ext.buildCorrelatorModel([{ index: 0 }, { index: 1 }, { index: 2 }], 2, [{ frameIndex: 1 }], ['0 C:']);
     assert(cm.selectedIndex === 2 && cm.frames.length === 3 && cm.markers.length === 1 && cm.diskNames[0] === '0 C:' && cm.fps === 12, 'buildCorrelatorModel builds the model + clamps to the auto-jump index');
+    assert(cm.maxMarkerLabelLength === 80, 'LBA-REQ-114: the correlator model carries the shared 80-character marker label limit');
     const desktopModel = ext.buildCorrelatorModel([], 0, [], [], { workload: 'desktop-capture', fps: 1 / 60 });
     assert(desktopModel.title === 'Desktop capture' && desktopModel.fps === 1 / 60, 'desktop correlator retains its actual workload and capture cadence');
     assert(ext.buildCorrelatorModel([], 0, [], [], { fps: Infinity }).fps === 12, 'nonfinite correlator cadence cannot reach the viewer');
@@ -2739,9 +2750,136 @@ try {
   );
   await registered.find((r) => r.id === 'labviewBenchmarkActor.openFrameCorrelator').handler();
   assert(/m-83-1/.test(panels[panels.length - 1].webview.html), 'reopening the correlator seeds the persisted markers back into the webview');
+  // LBA-REQ-114: a labelled marker is stored with its label trimmed; a label the shared check refuses (over 80
+  // characters, or only spaces) is not stored and capture.json is not written.
+  {
+    const capturePath = join(captureRunDir, 'capture.json');
+    const storedMarkers = () => JSON.parse(readFileSync(capturePath, 'utf8')).markers;
+    let linesBefore = outputLines.length;
+    corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-83-3', instantMs: 83, frameIndex: 1, kind: 'user-marker', label: '  dialog opens  ', imageGrab: { admitted: true, deltaMs: 0 } } });
+    assert(storedMarkers().length === 3 && storedMarkers()[2].label === 'dialog opens' && storedMarkers()[2].kind === 'user-marker', 'a labelled user-marker is stored with its label trimmed');
+    assert(outputLines.slice(linesBefore).some((l) => /^persisted frame-marker @frame 1 \(3 total\) to /.test(l)), 'the Output channel names the stored marker');
+    corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-0-4', instantMs: 0, frameIndex: 0, kind: 'user-marker', label: ` ${'y'.repeat(80)} ` } });
+    assert(storedMarkers().length === 4 && storedMarkers()[3].label === 'y'.repeat(80), 'an 80-character label (after trimming) is stored');
+    for (const label of ['z'.repeat(81), '   ']) {
+      const bytes = readFileSync(capturePath, 'utf8');
+      linesBefore = outputLines.length;
+      corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-0-9', instantMs: 0, frameIndex: 0, kind: 'user-marker', label } });
+      assert(readFileSync(capturePath, 'utf8') === bytes, `a marker label of ${label.length} characters is refused; capture.json is unchanged`);
+      assert(outputLines.slice(linesBefore).some((l) => /^frame-marker refused \(label must be (at most 80 characters|a non-empty string)\), capture\.json is unchanged: \{"id":"m-0-9"/.test(l)), `the refusal is named in the Output channel (got ${JSON.stringify(outputLines.slice(linesBefore))})`);
+    }
+    // LBA-REQ-115: a removal names the stored marker (id, kind, instantMs and frameIndex); Undo puts it back at its index.
+    const before = readFileSync(capturePath, 'utf8');
+    const removedMarker = storedMarkers()[1];
+    linesBefore = outputLines.length;
+    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: removedMarker });
+    assert(JSON.stringify(storedMarkers().map((m) => m.id)) === JSON.stringify(['m-83-1', 'm-83-3', 'm-0-4']), 'frame-marker-removed removes exactly the stored marker it names');
+    assert(outputLines.slice(linesBefore).some((l) => /^removed marker @frame 0 \(index 1\) from .*capture\.json: \{"id":"m-0-2"/.test(l)), `the removal is named in the Output channel (got ${JSON.stringify(outputLines.slice(linesBefore))})`);
+    const afterRemoval = readFileSync(capturePath, 'utf8');
+    linesBefore = outputLines.length;
+    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: removedMarker });
+    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: { ...removedMarker, kind: 'user-marker' } });
+    assert(readFileSync(capturePath, 'utf8') === afterRemoval, 'a removal that matches no stored marker leaves capture.json byte-identical');
+    assert(outputLines.slice(linesBefore).filter((l) => /^frame-marker-removed: no stored marker matches, capture\.json is unchanged/.test(l)).length === 2, 'a removal that matches nothing is named in the Output channel');
+    linesBefore = outputLines.length;
+    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: removedMarker, index: 1 });
+    assert(readFileSync(capturePath, 'utf8') === before, 'frame-marker-restored puts the marker back at its index: capture.json is as before the removal');
+    assert(outputLines.slice(linesBefore).some((l) => /^restored marker @frame 0 at index 1 in .*capture\.json: \{"id":"m-0-2"/.test(l)), 'the restore is named in the Output channel');
+    linesBefore = outputLines.length;
+    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: removedMarker, index: 0 });
+    assert(readFileSync(capturePath, 'utf8') === before, 'restoring a marker that is already stored changes nothing');
+    assert(outputLines.slice(linesBefore).some((l) => /^frame-marker-restored: not restored \(already stored, or not a marker\), capture\.json is unchanged/.test(l)), 'a refused restore is named in the Output channel');
+    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: storedMarkers()[0] });
+    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: JSON.parse(before).markers[0], index: 'x' });
+    assert(JSON.stringify(storedMarkers().map((m) => m.id)) === JSON.stringify(['m-0-2', 'm-83-3', 'm-0-4', 'm-83-1']), 'a restore without a valid index appends the marker');
+  }
   // a persist failure is swallowed (corrupt capture.json -> the try/catch logs, never throws into the webview)
   writeFileSync(join(captureRunDir, 'capture.json'), 'not json{');
   corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-x', frameIndex: 3 } });
+  // LBA-REQ-115: Remove Capture Markers… removes markers from a capture on disk. run-20260731 is not a run-<uuid>
+  // capture, so at first there is none to pick.
+  {
+    const removeCommand = registered.find((r) => r.id === 'labviewBenchmarkActor.removeCaptureMarkers');
+    const capturesDir = join(gsRoot, 'captures');
+    const latestId = '22222222-2222-4222-8222-222222222222';
+    const olderId = '11111111-1111-4111-8111-111111111111';
+    let infosBefore = infoMessages.length;
+    let picksBefore = quickPickCalls.length;
+    await removeCommand.handler();
+    assert(infoMessages.slice(infosBefore).some((m) => /^No LabVIEW capture yet/.test(m)) && quickPickCalls.length === picksBefore, 'with no capture on disk the command says so and asks nothing');
+    const writeCapture = (runId, markers, when) => {
+      const dir = join(capturesDir, `run-${runId}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'capture.json'), `${JSON.stringify({ frameCount: 8, frames: [], markers }, null, 2)}\n`);
+      utimesSync(join(dir, 'capture.json'), when, when);
+      return join(dir, 'capture.json');
+    };
+    // 1.6.7 recorded a click twice (two identical user-click markers): indexes 2 and 4 are the later twins.
+    const latestPath = writeCapture(latestId, [
+      { id: 'm-500-1', instantMs: 500, frameIndex: 6, kind: 'user-click' },
+      { id: 'm-83-2', instantMs: 83, frameIndex: 1, kind: 'user-click' },
+      { id: 'm-500-3', instantMs: 500, frameIndex: 6, kind: 'user-click' },
+      { id: 'm-83-4', instantMs: 83, frameIndex: 1, kind: 'agent-cue', label: 'GPU busy' },
+      { id: 'm-83-5', instantMs: 83, frameIndex: 1, kind: 'user-click' },
+      { id: 'm-200-6', instantMs: 200, frameIndex: 2, kind: 'user-marker', label: 'dialog opens' },
+    ], new Date('2026-02-01T00:00:00Z'));
+    const olderPath = writeCapture(olderId, [], new Date('2026-01-01T00:00:00Z'));
+    const latestBytes = readFileSync(latestPath, 'utf8');
+    // cancelling the capture pick changes nothing
+    picksBefore = quickPickCalls.length;
+    infosBefore = infoMessages.length;
+    let errorsBefore = errorMessages.length;
+    quickPickQueue.push(undefined);
+    await removeCommand.handler();
+    const capturePick = quickPickCalls[picksBefore];
+    assert(quickPickCalls.length === picksBefore + 1 && capturePick.options.title === 'Remove Capture Markers', 'with two captures the command asks which one');
+    assert(JSON.stringify(capturePick.items.map((i) => [i.label, i.description])) === JSON.stringify([[latestId, 'latest'], [olderId, undefined]]), `the latest capture is first and named so (got ${JSON.stringify(capturePick.items.map((i) => [i.label, i.description]))})`);
+    assert(readFileSync(latestPath, 'utf8') === latestBytes && infoMessages.length === infosBefore && errorMessages.length === errorsBefore, 'cancelling the capture pick changes nothing and reports nothing');
+    // the marker pick: every marker in time order, the later twin of each pair already selected
+    quickPickQueue.push((items) => items[0], undefined);
+    await removeCommand.handler();
+    const markerPick = quickPickCalls[quickPickCalls.length - 1];
+    assert(markerPick.options.canPickMany === true && markerPick.options.title === `Remove Capture Markers: capture ${latestId}`, 'the markers are offered in a multi-select pick titled with the capture');
+    assert(JSON.stringify(markerPick.items.map((i) => i.index)) === JSON.stringify([1, 3, 4, 5, 0, 2]), `the markers are listed in time order, stored order at one instant (got ${JSON.stringify(markerPick.items.map((i) => i.index))})`);
+    assert(JSON.stringify(markerPick.items.filter((i) => i.picked).map((i) => i.index)) === JSON.stringify([4, 2]), `exactly the later marker of each exact twin pair is preselected (got ${JSON.stringify(markerPick.items.filter((i) => i.picked).map((i) => i.index))})`);
+    const twinRow = markerPick.items.find((i) => i.index === 2);
+    const labelledRow = markerPick.items.find((i) => i.index === 5);
+    assert(twinRow.label === 'frame 7 \u00b7 t=500 ms \u00b7 user-click' && twinRow.detail === 'index 2, id m-500-3, exact twin of an earlier marker', `a twin row names its frame, time, kind, index and id (got ${JSON.stringify(twinRow)})`);
+    assert(labelledRow.description === 'dialog opens' && labelledRow.detail === 'index 5, id m-200-6' && labelledRow.picked === false, 'a labelled marker shows its label and is not preselected');
+    assert(readFileSync(latestPath, 'utf8') === latestBytes && errorMessages.length === errorsBefore, 'cancelling the marker pick changes nothing and reports nothing');
+    // an empty selection changes nothing and says nothing
+    infosBefore = infoMessages.length;
+    quickPickQueue.push((items) => items[0], () => []);
+    await removeCommand.handler();
+    assert(readFileSync(latestPath, 'utf8') === latestBytes && infoMessages.length === infosBefore, 'an empty selection changes nothing');
+    // accepting the preselection removes the twins in one write and names each removal
+    let linesBefore = outputLines.length;
+    quickPickQueue.push((items) => items[0], (items) => items.filter((i) => i.picked));
+    await removeCommand.handler();
+    assert(JSON.stringify(JSON.parse(readFileSync(latestPath, 'utf8')).markers.map((m) => m.id)) === JSON.stringify(['m-500-1', 'm-83-2', 'm-83-4', 'm-200-6']), 'the selected markers are removed from capture.json and the rest stay in order');
+    const removalLines = outputLines.slice(linesBefore).filter((l) => /^removed marker @frame /.test(l));
+    assert(removalLines.length === 2 && /^removed marker @frame 6 \(index 2\) from .*capture\.json: \{"id":"m-500-3"/.test(removalLines[0]) && /^removed marker @frame 1 \(index 4\) from .*capture\.json: \{"id":"m-83-5"/.test(removalLines[1]), `each removal is named in the Output channel (got ${JSON.stringify(removalLines)})`);
+    assert(infoMessages.at(-1) === `Removed 2 marker(s) from capture ${latestId}.`, `the command reports how many markers it removed (got ${infoMessages.at(-1)})`);
+    // a capture without markers, and a capture that cannot be read
+    quickPickQueue.push((items) => items[1]);
+    await removeCommand.handler();
+    assert(infoMessages.at(-1) === `Capture ${olderId} has no markers.`, 'a capture without markers is reported');
+    writeFileSync(olderPath, 'not json{');
+    utimesSync(olderPath, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
+    errorsBefore = errorMessages.length;
+    quickPickQueue.push((items) => items[1]);
+    await removeCommand.handler();
+    assert(errorMessages.slice(errorsBefore).some((m) => /^Remove Capture Markers failed: /.test(m)), 'an unreadable capture.json is reported, not thrown');
+    // one capture: no capture pick
+    rmSync(join(capturesDir, `run-${olderId}`), { recursive: true, force: true });
+    picksBefore = quickPickCalls.length;
+    linesBefore = outputLines.length;
+    quickPickQueue.push((items) => items.filter((i) => i.index === 0));
+    await removeCommand.handler();
+    assert(quickPickCalls.length === picksBefore + 1 && quickPickCalls[picksBefore].options.canPickMany === true, 'with one capture the command goes straight to its markers');
+    assert(JSON.stringify(JSON.parse(readFileSync(latestPath, 'utf8')).markers.map((m) => m.id)) === JSON.stringify(['m-83-2', 'm-83-4', 'm-200-6']), 'the one capture loses the chosen marker');
+    assert(quickPickQueue.length === 0, 'every queued quick-pick answer was used');
+  }
   rmSync(gsRoot, { recursive: true, force: true });
 
   // Error-path coverage: re-activate against an extensionUri that lacks media/ so the panel fixture loads throw

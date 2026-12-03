@@ -215,7 +215,7 @@ multi-VM / Codespace topology.
   `resultHash`), making a static-analysis run a cross-plane-comparable benchmark
   (LBA-REQ-015).
 
-### 3.7 Agentic-infrastructure view — addresses LBA-REQ-012, LBA-REQ-013, LBA-REQ-018, LBA-REQ-019, LBA-REQ-101, LBA-REQ-102, LBA-REQ-105, LBA-REQ-106, LBA-REQ-113
+### 3.7 Agentic-infrastructure view — addresses LBA-REQ-012, LBA-REQ-013, LBA-REQ-018, LBA-REQ-019, LBA-REQ-101, LBA-REQ-102, LBA-REQ-105, LBA-REQ-106, LBA-REQ-113, LBA-REQ-114, LBA-REQ-115
 - The `lbabus` binary embeds version-pinned agent base instructions and exposes
   them via `lbabus agents` (print / --out / --check), so every session on a given
   version shares byte-identical, hardenable base instructions (LBA-REQ-012).
@@ -244,6 +244,14 @@ multi-VM / Codespace topology.
   the base query for the rest of the capture, and `gpu.json` names the fields and the reason; each GPU
   lists the fields it never reported. The correlator shows dedicated memory with its share of the total
   and the temperature as its own curve (LBA-REQ-113).
+- In the correlator, markers are added on purpose: **Add marker**, Enter in the label field or M puts one
+  `user-marker` at the frame under the reference line, with a label checked by `validateMarkerLabel`, the
+  check agent cues use. A click on the timeline only scrubs (LBA-REQ-114).
+- Markers are removed with Undo instead of a confirmation. The page posts `frame-marker-removed` and
+  `frame-marker-restored`; the host matches the stored marker by `id`, `kind`, `instantMs` and `frameIndex`
+  and writes `capture.json` only when one matches. **Remove Capture Markers…** removes markers from a capture
+  on disk, and the MCP tool `remove_capture_marker` is the agent's counterpart of `add_capture_marker`
+  (LBA-REQ-115).
 - `node out/mcp/localModelLoop.js` runs that capture, one streamed prompt to a local Ollama model
   through the bridge, the loop and GPU cues and the clip in one command without an editor, and prints
   one metadata-only receipt (LBA-REQ-106, ADR-0095).

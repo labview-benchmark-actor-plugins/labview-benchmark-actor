@@ -150,6 +150,8 @@ progressively.
 | LBA-REQ-111 | The extension shall separate the frames of every desktop and LabVIEW-launch capture into streams by PNG format and announce each stream with a short header before its first frame, in `frames.jsonl` and at the start of every TDMS split of that stream. | A capture can change resolution while it runs, and a viewer that depends on the resolution for display must know it before it reads an image (#3, operator steer). | Size, bit depth, colour type and interlace each start a new stream and a format seen before rejoins its stream; `frames.jsonl` holds each stream's header before its first packet and `ring.json` counts each stream; each stream has its own TDMS series in `tdms/stream-<n>-<W>x<H>/`, and every split starts with a metadata-only segment setting `Stream`, `Width`, `Height`, `PixelFormat` and `SourceFormat` on group `Images`, followed by image segments byte for byte as wei05 `build` writes them; the Output channel names each stream's split. | Test (T-111) |
 | LBA-REQ-112 | The extension shall take as many frames of a LabVIEW-launch capture as the host ingests, up to the maximum frame rate set in `labviewBenchmarkActor.captureMaxFps`, and write no copy of a frame to reach that rate. | A fixed 12 fps made ffmpeg pad a slow host's capture with copies of frames, which cost the ring, the drive and TDMS without adding information, and gave the operator no way to keep the capture from starving the workload it measures (#8, operator steer). | `captureMaxFps` is a number of at least 1 with no upper limit (default 12; fractions such as 12.5 and 1.3 allowed), and any other value is refused before a run folder or process exists; ffmpeg grabs at `-framerate <maximum>` and writes only the frames it grabbed (`-fps_mode passthrough` from ffmpeg 5.1, `-vsync passthrough` before or when the version is unknown), for Capture Desktop as well; GNOME Wayland records at the maximum rounded up, and Stop keeps at most one of its frames in each 1/maximum slot, with no copy and no resampling, each timed by its own timestamp in the recording; `capture-meta.json` and `capture.json` record the maximum, and the Output channel names it, the passthrough option and the rate achieved. | Test (T-112) |
 | LBA-REQ-113 | The extension shall record, in every GPU sample of a capture, each NVIDIA GPU's dedicated memory in use with the card's dedicated memory total and the card's temperature as the NVIDIA driver reports it, and say which of them a GPU or its driver did not give. | The operator reviews what a workload does to the GPU: how much of the card's own memory it fills and how hot the card runs, as the driver reports them; memory used without the total cannot show how full the card is, and the memory temperature is not what he asked for (#9, operator steer). | Each one-shot nvidia-smi sample asks for `temperature.gpu` and `memory.total` after `utilization.gpu`, `memory.used` and `power.draw` (never `temperature.memory`); `[N/A]` stays null, and at Stop each GPU in `gpu.json` lists in `neverReported` the sampled fields it never gave a number for; when nvidia-smi rejects a field of the full query (its `is not a valid field to query` line or exit code 2) but answers the base one, every later sample asks the base query and `queryFallback` names `temperature.gpu`, `memory.total` and nvidia-smi's reason, which `capture.json` and the Output channel carry, while any other failure is one failed sample and the next sample asks the full query again; the frame correlator shows each GPU's dedicated memory with the total in its label and the share beside the value, and the temperature in °C as its own curve, saying "not reported by this GPU" or "not sampled" instead of a number, judged from all of the GPU's samples, not only those nearest the frames. | Test (T-113) |
+| LBA-REQ-114 | The extension shall add a frame-correlator marker only when the user asks for one, at the frame under the reference line, with the label the user typed. | A click on the timeline put a marker where the pointer was, with no label, and the field's double-click wrote two in 1.6.7; the person reviewing a capture places a marker on purpose and names it (#10). | The **Add marker** button, Enter in the label field, and M while the field does not have focus each add one `user-marker` at the reference-line frame, with that frame's `tMs` and image; the label is trimmed and at most 80 characters (the `validateMarkerLabel` check that agent cues use), a longer one is refused, and the field shows the characters left and clears after each marker; while the field has focus every key edits the field only; a click, drag or double-click on the timeline only moves the reference line; markers stored as `user-click` stay readable. | Test (T-114) |
+| LBA-REQ-115 | The extension shall let the user remove any marker of a capture, from the frame correlator with Undo or from a capture on disk, and let an agent remove one marker through MCP. | Nothing removed a marker: a stray click or a 1.6.7 double-click twin stayed in `capture.json` and in every clip, and an agent could not take back its own cue (#10). | The correlator lists every marker in time order (frame, time, kind, label, ×), twins as separate rows; a row or a pin selects its marker; ×, Delete and Backspace remove the selected marker at once and offer Undo; Undo and Ctrl+Z put back the latest removal first, with its id, label and place in `capture.json`; [ and ] go to the previous and next marker; the host removes the first stored marker with the same `id`, `kind`, `instantMs` and `frameIndex`, leaves `capture.json` unchanged when none matches, and names each removal and restore in the Output channel; **Remove Capture Markers…** lists the markers of the latest or a picked capture with exact twins preselected and removes the chosen ones in one write; the MCP tool `remove_capture_marker` removes one marker by `id` or `markerIndex` and refuses an id that several markers have. | Test (T-115) |
 
 ---
 
@@ -947,8 +949,8 @@ progressively.
   the operator step). The surface is now FOLDED into the single extension MCP server binary:
   `scripts/stage-acg-mcp.mjs` bundles the grid-tools closure into `out/acg-mcp-bundle/` (shipped in the
   `.vsix`), and `src/mcp/runBenchmarkActorMcpServer.ts` dynamically imports it so the one shipped server's
-  `tools/list` publishes all 15 tools (6 core + 9 grid); the folded stdio surface is asserted by the
-  `mcp-server` test and `docs/mcp-tools.md` is gated to 15 tools. Authored under the `repo-standards-review`
+  `tools/list` publishes all 16 tools (7 core + 9 grid); the folded stdio surface is asserted by the
+  `mcp-server` test and `docs/mcp-tools.md` is gated to 16 tools. Authored under the `repo-standards-review`
   singular-requirement directive (one `shall`).
 
 ### LBA-REQ-030: Pull requests target develop
@@ -3943,6 +3945,97 @@ progressively.
   the correlator model or the page's model, and in the correlator ignoring the series, not using it for
   "not reported" or for the total, no longer deciding from the frames without it, and taking a series
   entry without a reported list or a series total not above 0.
+
+### LBA-REQ-114: Correlator markers are added on purpose at the reference line, with a label
+
+- Status: Proven
+- Area: Capture / agentic infrastructure (frame correlator markers)
+- Statement: The extension shall add a frame-correlator marker only when the user asks for one, at the frame under the reference line, with the label the user typed.
+- Rationale: A click on the correlator timeline put a marker where the pointer was, with no label. In the
+  field a marker was placed with a double left-click, and 1.6.7 wrote two identical markers for it. The
+  person reviewing a capture wants to place a marker on purpose, at the frame he is looking at, and to name
+  it. Agent cues already carry a label checked by `validateMarkerLabel` (#10).
+- Acceptance Criteria:
+  - The correlator has an **Add marker** button and a label field next to it. The button adds one marker at
+    the reference line: `frameIndex` is the frame under the red line, `instantMs` is that frame's `tMs`, and
+    `imageGrab` is that frame's image. The marker's `kind` is `user-marker`.
+  - Enter in the label field adds the marker. M adds one while the field does not have focus. M with Ctrl,
+    Cmd or Alt adds nothing.
+  - The label is trimmed and goes into the marker's `label`, the field agent cues use. It is at most 80
+    characters: the host sends the limit (`MAX_MARKER_LABEL_LENGTH`) in the correlator model, and the page
+    falls back to 80 when the model has no positive whole number. A longer label is refused and stays in the
+    field. The host stores a posted label only after `validateMarkerLabel` accepts it, and writes nothing
+    otherwise. An empty field adds a marker without a label.
+  - The field shows the characters left, and it clears after each marker. The same marker again (same frame,
+    kind and label) is not added a second time; the marker already there is selected.
+  - While the label field has focus, every key edits the field only: the arrow keys, Home, End, M, [, ],
+    Delete, Backspace and Ctrl+Z do not move the line, add, step or remove. Enter while an input method is
+    composing does not add.
+  - A click, a drag or a double-click on the timeline only moves the reference line. It adds no marker.
+    Pressing on the timeline takes the focus out of the label field.
+  - Markers stored as `user-click` (1.6.7 and develop) are still shown and still readable by Export Clip and
+    the MCP tools.
+- Verification: `node test/correlated-capture.mjs` (the correlator page in JSDOM), `node
+  test/extension-activation.mjs` (the host) and the local gate `frame-correlator-markers`, which runs
+  `frameCorrelatorMarkers.selftest.mjs` and replays the committed real-Chromium receipt of
+  `frameCorrelatorMarkers.playwright.cjs` (T-114). Twenty-four mutants each fail a check: dropping the
+  label, not trimming it, refusing 80 characters or accepting 81, a limit not taken from the model, a
+  fallback limit of 81, a fractional limit, a model limit of 81, a marker one frame late, at the next
+  frame's instant, with the next frame's image or the first frame's image, kind `user-click`, a click that
+  adds a marker, a drag that never ends, keys in the label field that reach the timeline, Enter that adds
+  while composing, M with a modifier, a label field that keeps the focus, no capital M, adding the same
+  marker twice, a field not cleared, and a host that stores the label unchecked or skips the check.
+
+### LBA-REQ-115: Correlator markers can be listed, removed and restored
+
+- Status: Proven
+- Area: Capture / agentic infrastructure (frame correlator markers)
+- Statement: The extension shall let the user remove any marker of a capture, from the frame correlator with Undo or from a capture on disk, and let an agent remove one marker through MCP.
+- Rationale: Nothing removed a marker. The host only appended to `capture.json`, so a stray click or a 1.6.7
+  double-click twin stayed in the capture and in every clip made from it. An agent could add a cue with
+  `add_capture_marker` but could not take it back (#10).
+- Acceptance Criteria:
+  - A list under the timeline shows one row per marker, in time order: frame, time, kind, label and a **×**
+    button. Markers at the same instant (the 1.6.7 twins) are separate rows, in stored order. Clicking a
+    row or pressing a pin moves the reference line to that marker and selects it; pressing a pin does not
+    scrub. Moving the line off the marker clears the selection.
+  - **×**, Delete and Backspace remove the selected marker at once. The page shows "Removed marker at frame
+    N: Undo". **Undo** and Ctrl+Z (Cmd+Z) put back the latest removal first, and go back through every
+    removal made since the correlator opened. Ctrl+Shift+Z and Ctrl+Alt+Z do not undo.
+  - **[** and **]** move the reference line to the previous and next marker, from the selected marker or
+    from the line.
+  - The page posts `{ type: 'frame-marker-removed', marker }` with the marker as stored, and `{ type:
+    'frame-marker-restored', marker, index }` with its place in `capture.json`. `removeCaptureMarker`
+    removes the first stored marker whose `id`, `kind`, `instantMs` and `frameIndex` all equal the posted
+    one, because ids restart in each correlator session. `restoreCaptureMarker` puts it back at that index
+    (an index past the end, or one that is not a whole number of at least 0, appends), and refuses a marker
+    that is already stored. Both write with `writeCaptureRecord`, keep the other fields of `capture.json`,
+    and leave the file byte-identical when nothing matches. The Output line names each marker removed or
+    restored, with its full JSON.
+  - **LabVIEW Benchmark Actor: Remove Capture Markers…** takes the latest capture, or asks which capture when
+    there are several. It lists every marker in a multi-select quick pick in time order (frame from 1, time,
+    kind, label, index and id). The later marker of each exact twin pair (`isTwinMarker`) is already
+    selected. The chosen markers are removed in one write; cancelling or choosing none writes nothing.
+  - The MCP tool `remove_capture_marker` (`runId`, and exactly one of `id` or `markerIndex`) removes one
+    marker and returns it, its index and the count left. An unknown id, an id that several markers have
+    (the error names their indexes) or an index out of range is refused, and nothing is written.
+  - Any marker kind can be removed. Export Clip and `export_capture_clip` use the markers that are left.
+- Verification: `node test/correlated-capture.mjs` (the page in JSDOM, the capture helpers and the MCP
+  tool), `node test/extension-activation.mjs` (the messages, the command and the Output lines), `node
+  test/mcp-server.mjs` (the tool list) and the local gate `frame-correlator-markers` (T-115). Forty-nine
+  mutants each fail a check: in the page, posting the drawn marker instead of the stored one on removal or
+  Undo, never removing the first stored marker, no Backspace or no Delete, Undo that appends or restores
+  the oldest removal first, Ctrl+Z only with a capital Z, Ctrl+Shift+Z or Ctrl+Alt+Z that undo, [ that
+  goes forward, ] that skips a marker, a list not in time order, a row or a pin that does not select or
+  that scrubs, a selection that sticks when the line moves, a removed marker that stays selected, and an
+  Undo bar that stays; in the host, ignoring or not routing a removal or a restore, dropping the restore
+  index, a marker that is its own twin, no twin preselected, a quick pick in stored order, an empty or
+  cancelled choice that writes or fails, never asking for the capture, an unchecked cancel, and frames
+  counted from 0; in the capture helpers, matching a marker without its id, kind, instant or frame, a
+  removal that writes when nothing matches, restoring a marker twice, an unclamped or negative restore
+  index, a shared or unknown id that is not refused, an index at the end that is accepted, and captures
+  listed oldest first; in the MCP tool, accepting both an id and an index, an empty id or an unknown
+  argument, not routing the tool, dropping index 0, and reporting the index as the count left.
 
 ## Traceability (requirement → architecture view / test)
 

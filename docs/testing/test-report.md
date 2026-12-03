@@ -123,7 +123,7 @@ experiment-lifecycle-local-kpi
 extension-agents-manifest-green
 extension-manifest-boundary
 first-win-onboarding
-frame-correlator-click-marker
+frame-correlator-markers
 frame-markers-image-grab
 g-cli-proxy-proof
 gitflow-branch-governance-documented
@@ -293,14 +293,14 @@ The controlled state of the repository's configuration items, derived from the r
 
 | Configuration item class | Count | Register |
 | --- | --- | --- |
-| Requirements (total) | 113 | docs/requirements/srs.md, rtm.csv |
+| Requirements (total) | 115 | docs/requirements/srs.md, rtm.csv |
 | — Status: Planned | 4 | rtm.csv |
-| — Status: Proven | 108 | rtm.csv |
+| — Status: Proven | 110 | rtm.csv |
 | — Status: Superseded | 1 | rtm.csv |
 | Architecture decisions (ADRs) | 95 | docs/architecture/adr/README.md |
 | Governed gates | 221 | experiments/verify-local-gates.mjs |
 | Correspondence rules | 7 | experiments/reqs-coverage/verify-correspondences.mjs |
-| Governed test items | 113 | docs/testing/test-plan.md |
+| Governed test items | 115 | docs/testing/test-plan.md |
 
 Baselines are cut on the `main` branch via SemVer tags (GitFlow); each release is keyless-signed and
 corroborated across planes before publication (see `docs/cm/cm-plan.md` and the release procedure).
@@ -317,4 +317,4 @@ the same correspondence graph (ADR-0013).
 `node experiments/reqs-coverage/generate-test-report.mjs` rewrites this file; `--check` (the
 `test-report-current` gate) fails closed on drift, so the report can never silently lag the apparatus.
 
-_Generated from 221 gates, 7 correspondence rules, 113 requirements, 95 ADRs, 113 test items._
+_Generated from 221 gates, 7 correspondence rules, 115 requirements, 95 ADRs, 115 test items._

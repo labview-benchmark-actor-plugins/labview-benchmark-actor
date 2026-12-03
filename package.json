@@ -119,6 +119,10 @@
         "title": "LabVIEW Benchmark Actor: Export Clip Between Markers"
       },
       {
+        "command": "labviewBenchmarkActor.removeCaptureMarkers",
+        "title": "LabVIEW Benchmark Actor: Remove Capture Markers…"
+      },
+      {
         "command": "labviewBenchmarkActor.markStepDone",
         "title": "LabVIEW Benchmark Actor: Mark Handoff Step Done"
       },
