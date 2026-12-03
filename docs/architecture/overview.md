@@ -215,7 +215,7 @@ multi-VM / Codespace topology.
   `resultHash`), making a static-analysis run a cross-plane-comparable benchmark
   (LBA-REQ-015).
 
-### 3.7 Agentic-infrastructure view — addresses LBA-REQ-012, LBA-REQ-013, LBA-REQ-018, LBA-REQ-019, LBA-REQ-101, LBA-REQ-102, LBA-REQ-105, LBA-REQ-106
+### 3.7 Agentic-infrastructure view — addresses LBA-REQ-012, LBA-REQ-013, LBA-REQ-018, LBA-REQ-019, LBA-REQ-101, LBA-REQ-102, LBA-REQ-105, LBA-REQ-106, LBA-REQ-113
 - The `lbabus` binary embeds version-pinned agent base instructions and exposes
   them via `lbabus agents` (print / --out / --check), so every session on a given
   version shares byte-identical, hardenable base instructions (LBA-REQ-012).
@@ -239,6 +239,11 @@ multi-VM / Codespace topology.
 - A capture also records nvidia-smi GPU samples at their own timestamps, agent cues placed
   through the same nearest-frame grab as a user click, and clips between two markers encoded
   inside the capture; MCP returns only markers and receipts, never pixels (LBA-REQ-105, ADR-0095).
+- Each GPU sample also holds the card's dedicated memory total beside the memory used, and the card's
+  temperature as the NVIDIA driver reports it. An nvidia-smi that rejects those two fields falls back to
+  the base query for the rest of the capture, and `gpu.json` names the fields and the reason; each GPU
+  lists the fields it never reported. The correlator shows dedicated memory with its share of the total
+  and the temperature as its own curve (LBA-REQ-113).
 - `node out/mcp/localModelLoop.js` runs that capture, one streamed prompt to a local Ollama model
   through the bridge, the loop and GPU cues and the clip in one command without an editor, and prints
   one metadata-only receipt (LBA-REQ-106, ADR-0095).

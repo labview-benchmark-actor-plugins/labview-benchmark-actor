@@ -812,6 +812,12 @@ try {
     assert(desktopModel.title === 'Desktop capture' && desktopModel.fps === 1 / 60, 'desktop correlator retains its actual workload and capture cadence');
     assert(ext.buildCorrelatorModel([], 0, [], [], { fps: Infinity }).fps === 12, 'nonfinite correlator cadence cannot reach the viewer');
     assert(ext.buildCorrelatorModel(null, 99, null, undefined).selectedIndex === 0 && ext.buildCorrelatorModel(null, 0, null, undefined).frames.length === 0, 'buildCorrelatorModel tolerates non-array frames/markers');
+    const queryFallback = { fields: ['temperature.gpu', 'memory.total'], reason: 'rejected' };
+    assert(ext.buildCorrelatorModel([], 0, [], [], { gpu: { available: true, queryFallback } }).gpuQueryFallback === queryFallback, 'LBA-REQ-113: the correlator model carries the GPU query fallback');
+    assert(!('gpuQueryFallback' in cm) && !('gpuQueryFallback' in ext.buildCorrelatorModel([], 0, [], [], { gpu: { available: true } })) && !('gpuQueryFallback' in ext.buildCorrelatorModel([], 0, [], [], { gpu: 'x' })), 'a capture without a GPU fallback adds none to the model');
+    const seriesModel = ext.buildCorrelatorModel([], 0, [], [], { gpu: { available: true, samples: [{ gpus: [{ index: 0, utilizationPct: null, temperatureC: 50, memoryTotalMb: 8151 }] }] } });
+    assert(JSON.stringify(seriesModel.gpuSeries) === JSON.stringify([{ index: 0, reported: ['temperatureC', 'memoryTotalMb'], memoryTotalMb: 8151 }]), 'LBA-REQ-113: the correlator model carries what each GPU reported over all its samples');
+    assert(!('gpuSeries' in cm) && !('gpuSeries' in ext.buildCorrelatorModel([], 0, [], [], { gpu: { available: true, samples: [] } })) && !('gpuSeries' in ext.buildCorrelatorModel([], 0, [], [], { gpu: 'x' })), 'a capture without GPU samples adds no gpuSeries to the model');
     const fr = ext.buildCorrelatorFrame({ index: 3, tMs: 250, cpuPct: 10, ramMb: 200, diskPct: 5, disks: [{ name: '0 C:' }], counters: { a: 1 } }, 'vscode-webview://img.png');
     assert(fr.index === 3 && fr.tMs === 250 && fr.cpuPct === 10 && fr.ramMb === 200 && fr.diskPct === 5 && fr.imageSrc === 'vscode-webview://img.png' && fr.disks[0].name === '0 C:' && fr.counters.a === 1, 'buildCorrelatorFrame maps a capture frame + webview image src');
     const rdir = join(tmpdir(), 'lba-test-resamples-xyz');
@@ -1157,6 +1163,35 @@ try {
       writeFileSync(join(gpuStartRun, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
       await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
       assert(JSON.parse(readFileSync(join(gpuStartRun, 'capture.json'), 'utf8')).frameCount === 1, 'the capture still stops and is assembled');
+
+      // LBA-REQ-113: an nvidia-smi that rejects temperature.gpu falls back to the base query, and the Output channel
+      // and capture.json say which fields were not sampled and why.
+      const savedFallbackHandler = execFileHandler;
+      const rejection = 'Field "temperature.gpu" is not a valid field to query.';
+      execFileHandler = (file, args) => {
+        if (file !== 'nvidia-smi') return savedFallbackHandler(file, args);
+        if (args[0] === '--query-gpu=index,name') return { stdout: '0, NVIDIA Test GPU\n' };
+        if (args[0].includes('temperature.gpu')) throw new Error(rejection);
+        return { stdout: '2026/12/02 18:29:58.813, 7, 400, 9.15\n' };
+      };
+      try {
+        const beforeFallbackRun = new Set(readdirSync(captureRoot));
+        await desktopCommand.handler();
+        const fallbackRun = join(captureRoot, readdirSync(captureRoot).find((name) => !beforeFallbackRun.has(name)));
+        writeFileSync(join(fallbackRun, 'frame-00001.png'), image);
+        writeFileSync(join(fallbackRun, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+        const outputBeforeFallback = outputLines.length;
+        await registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture').handler();
+        const expected = { fields: ['temperature.gpu', 'memory.total'], reason: rejection };
+        const gpuLine = outputLines.slice(outputBeforeFallback).find((line) => line.startsWith('GPU series: '));
+        assert(gpuLine && JSON.stringify(JSON.parse(gpuLine.slice('GPU series: '.length)).queryFallback) === JSON.stringify(expected),
+          `the Output channel's GPU series line names the fields nvidia-smi rejected and why (got ${gpuLine})`);
+        const fallbackRecord = JSON.parse(readFileSync(join(fallbackRun, 'capture.json'), 'utf8'));
+        assert(fallbackRecord.gpu.available && JSON.stringify(fallbackRecord.gpu.queryFallback) === JSON.stringify(expected) && fallbackRecord.gpu.samples[0].gpus[0].memoryUsedMb === 400 && !('temperatureC' in fallbackRecord.gpu.samples[0].gpus[0]),
+          `capture.json keeps the base samples and the fallback (got ${JSON.stringify(fallbackRecord.gpu)})`);
+      } finally {
+        execFileHandler = savedFallbackHandler;
+      }
     } finally {
       delete configStore.labviewPath;
       delete configStore.ffmpegPath;

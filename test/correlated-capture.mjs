@@ -63,24 +63,38 @@ const stamp = (y, mo, d, h, mi, s, ms) => new Date(y, mo - 1, d, h, mi, s, ms).g
   assert(!gpu.parseNvidiaSmiIdentity('\n').ok && /no GPUs/.test(gpu.parseNvidiaSmiIdentity('').reason), 'empty identity output fails with a reason');
   assert(/unexpected nvidia-smi GPU line/.test(gpu.parseNvidiaSmiIdentity('NVIDIA-SMI has failed because it could not communicate with the NVIDIA driver').reason), 'a driver error line fails identity');
 
-  const one = gpu.parseNvidiaSmiQuery('2026/11/25 01:53:24.915, 0, 45, 4.50\n');
+  const one = gpu.parseNvidiaSmiQuery('2026/11/25 01:53:24.915, 0, 45, 4.50, 41, 8151\n');
   assert(one.ok && one.value.ms === t && one.value.gpus.length === 1, 'one GPU row parses with its nvidia-smi timestamp as the sample time');
-  assert(JSON.stringify(one.value.gpus[0]) === JSON.stringify({ index: 0, utilizationPct: 0, memoryUsedMb: 45, powerW: 4.5 }), 'a 0% reading stays a real 0');
-  const multi = gpu.parseNvidiaSmiQuery('2026/11/25 01:53:24.915, 37, 4120, [N/A]\r\n2026/11/25 01:53:24.917, [N/A], 512, 61.20\r\n', [{ index: 3, name: 'a' }, { index: 7, name: 'b' }]);
+  assert(JSON.stringify(one.value.gpus[0]) === JSON.stringify({ index: 0, utilizationPct: 0, memoryUsedMb: 45, powerW: 4.5, temperatureC: 41, memoryTotalMb: 8151 }), 'a 0% reading stays a real 0; the temperature and the dedicated memory total follow power');
+  const base = gpu.parseNvidiaSmiQuery('2026/11/25 01:53:24.915, 0, 45, 4.50\n', undefined, gpu.NVIDIA_SMI_BASE_QUERY_FIELDS);
+  assert(base.ok && JSON.stringify(base.value.gpus[0]) === JSON.stringify({ index: 0, utilizationPct: 0, memoryUsedMb: 45, powerW: 4.5 }), 'the base query parses to the pre-LBA-REQ-113 reading, with no temperature or total');
+  const multi = gpu.parseNvidiaSmiQuery('2026/11/25 01:53:24.915, 37, 4120, [N/A], 66, 16376\r\n2026/11/25 01:53:24.917, [N/A], 512, 61.20, [N/A], [N/A]\r\n', [{ index: 3, name: 'a' }, { index: 7, name: 'b' }]);
   assert(multi.ok && multi.value.ms === t, 'multi-GPU sample time is the first row timestamp');
   assert(multi.value.gpus[0].index === 3 && multi.value.gpus[0].powerW === null && multi.value.gpus[1].index === 7 && multi.value.gpus[1].utilizationPct === null, 'multi-GPU rows take the identity indices, [N/A] is null');
-  const noIdentity = gpu.parseNvidiaSmiQuery('2026/11/25 01:53:24.915, 1, 2, 3\n2026/11/25 01:53:24.915, 4, 5, 6');
+  assert(multi.value.gpus[0].temperatureC === 66 && multi.value.gpus[0].memoryTotalMb === 16376 && multi.value.gpus[1].temperatureC === null && multi.value.gpus[1].memoryTotalMb === null, 'an [N/A] temperature or total is null, never 0');
+  const noIdentity = gpu.parseNvidiaSmiQuery('2026/11/25 01:53:24.915, 1, 2, 3, 4, 5\n2026/11/25 01:53:24.915, 4, 5, 6, 7, 8');
   assert(noIdentity.ok && noIdentity.value.gpus[1].index === 1, 'without identity rows are indexed in order');
   assert(/no GPU rows/.test(gpu.parseNvidiaSmiQuery('').reason), 'empty query output fails');
-  assert(/2 GPU rows, expected 1/.test(gpu.parseNvidiaSmiQuery('2026/11/25 01:53:24.915, 1, 2, 3\n2026/11/25 01:53:24.915, 1, 2, 3', [{ index: 0, name: 'x' }]).reason), 'a GPU count mismatch fails the sample');
-  for (const garbage of ['0, 45, 4.50', '2026/11/25 01:53:24.915, 45, 4.50', '2026/11/25 01:53:24.915, abc, 45, 4.50', 'garbage', '2026/11/25 01:53:24.915, 1, 2, 3, 4']) {
+  assert(/2 GPU rows, expected 1/.test(gpu.parseNvidiaSmiQuery('2026/11/25 01:53:24.915, 1, 2, 3, 4, 5\n2026/11/25 01:53:24.915, 1, 2, 3, 4, 5', [{ index: 0, name: 'x' }]).reason), 'a GPU count mismatch fails the sample');
+  for (const garbage of ['0, 45, 4.50, 41, 8151', '2026/11/25 01:53:24.915, 45, 4.50, 41, 8151', '2026/11/25 01:53:24.915, abc, 45, 4.50, 41, 8151', 'garbage', '2026/11/25 01:53:24.915, 1, 2, 3', '2026/11/25 01:53:24.915, 1, 2, 3, 4, 5, 6']) {
     const parsed = gpu.parseNvidiaSmiQuery(garbage);
     assert(!parsed.ok && /unexpected nvidia-smi row/.test(parsed.reason), `garbage row fails: "${garbage}"`);
   }
+  assert(!gpu.parseNvidiaSmiQuery('2026/11/25 01:53:24.915, 1, 2, 3, 4', undefined, gpu.NVIDIA_SMI_BASE_QUERY_FIELDS).ok, 'the base query rejects a row with more columns than it asked for');
   const longLine = `x${'y'.repeat(100)}`;
   assert(/\.\.\."$/.test(gpu.parseNvidiaSmiQuery(longLine).reason), 'a long garbage row is excerpted');
-  assert(gpu.NVIDIA_SMI_QUERY_ARGS[0] === '--query-gpu=timestamp,utilization.gpu,memory.used,power.draw' && gpu.NVIDIA_SMI_QUERY_ARGS[1] === '--format=csv,noheader,nounits', 'the one-shot query asks for the timestamp column first');
+  assert(gpu.NVIDIA_SMI_QUERY_ARGS[0] === '--query-gpu=timestamp,utilization.gpu,memory.used,power.draw,temperature.gpu,memory.total' && gpu.NVIDIA_SMI_QUERY_ARGS[1] === '--format=csv,noheader,nounits', 'the one-shot query asks for the timestamp column first, then temperature.gpu and memory.total');
+  assert(gpu.NVIDIA_SMI_BASE_QUERY_ARGS[0] === '--query-gpu=timestamp,utilization.gpu,memory.used,power.draw' && gpu.NVIDIA_SMI_BASE_QUERY_ARGS[1] === '--format=csv,noheader,nounits', 'the fallback query is the pre-LBA-REQ-113 one');
+  assert(!gpu.NVIDIA_SMI_QUERY_ARGS[0].includes('temperature.memory'), 'the memory temperature is never sampled');
   assert(gpu.DEFAULT_GPU_CUE_UTIL_THRESHOLD_PCT === 10 && gpu.DEFAULT_GPU_CUE_MEMORY_RISE_MB === 100, 'cue defaults follow the #134 measurements (10%, 100 MiB)');
+
+  // The operator's laptop (2026-12-02): the real probe line, reordered into the sampler's columns by the fixture.
+  const real = JSON.parse(readFileSync(join(root, 'test', 'fixtures', 'gpu-indicators', 'rtx-pro-1000-laptop.json'), 'utf8'));
+  const realIdentity = gpu.parseNvidiaSmiIdentity(real.identity);
+  const realSample = gpu.parseNvidiaSmiQuery(real.queryOutput, realIdentity.value);
+  assert(realIdentity.ok && realSample.ok && realSample.value.ms === stamp(2026, 12, 2, 18, 29, 58, 813), 'the real laptop reading parses at its own timestamp');
+  assert(JSON.stringify(realSample.value.gpus[0]) === JSON.stringify(real.expectedReading), `the real laptop reading is ${JSON.stringify(realSample.value.gpus[0])}`);
+  assert(real.queryArgs.join(' ') === gpu.NVIDIA_SMI_QUERY_ARGS.join(' '), 'the fixture records the query the sampler runs');
 }
 
 // ---- 2. nvidia-smi runner (argument array, ENOENT reason) -----------------------------------------------------
@@ -91,6 +105,26 @@ const stamp = (y, mo, d, h, mi, s, ms) => new Date(y, mo - 1, d, h, mi, s, ms).g
   const error = await rejects(() => missing(['-L']), /ENOENT|no-such-nvidia-smi/, 'a missing nvidia-smi rejects');
   assert(error.code === 'ENOENT', 'a missing nvidia-smi rejects with ENOENT');
   assert(typeof gpu.nvidiaSmiRunner() === 'function', 'the default runner targets nvidia-smi on PATH');
+  // LBA-REQ-113: nvidia-smi refusing a field (exit 2, its line on stdout) stays on the error for the fallback.
+  const refusal = 'Field "temperature.gpu" is not a valid field to query.';
+  const refused = await rejects(() => gpu.nvidiaSmiRunner(process.execPath, 5000)(['-e', `process.stdout.write(${JSON.stringify(`${refusal}\n\n`)}); process.exit(2)`]), /Command failed/, 'an nvidia-smi that refuses a field rejects');
+  assert(refused.code === 2 && refused.stdout.includes(refusal) && refused.stderr === '', `the rejection keeps nvidia-smi's exit code and output (code ${refused.code}, stdout ${JSON.stringify(refused.stdout)})`);
+  assert(gpu.nvidiaSmiFieldRejection(refused) === refusal, `a refused field is a rejection in nvidia-smi's words (got ${gpu.nvidiaSmiFieldRejection(refused)})`);
+  const slow = await rejects(() => gpu.nvidiaSmiRunner(process.execPath, 100)(['-e', 'setTimeout(() => {}, 5000)']), /Command failed/, 'a slow nvidia-smi times out');
+  assert(slow.killed && gpu.nvidiaSmiFieldRejection(slow) === undefined, 'a timeout is not a rejected field');
+  const failure = (code, stderr = '', stdout = '') => Object.assign(new Error(`Command failed: nvidia-smi --query-gpu=x\n${stderr}`), { code, stdout, stderr });
+  assert(gpu.nvidiaSmiFieldRejection(failure(2)) === 'nvidia-smi exited with code 2 (A supplied argument or flag is invalid)', 'exit code 2 with no output is a rejection with nvidia-smi\'s meaning of the code');
+  assert(gpu.nvidiaSmiFieldRejection(failure(2, 'Invalid combination of input arguments.\n')) === 'Invalid combination of input arguments.', 'exit code 2 is a rejection in nvidia-smi\'s own words when it gave any');
+  assert(gpu.nvidiaSmiFieldRejection(new Error(refusal)) === refusal, 'the refusal in the message alone is a rejection');
+  for (const [name, error] of [
+    ['driver not loaded (exit 9)', failure(9, '', "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n")],
+    ['ENOENT', Object.assign(new Error('spawn nvidia-smi ENOENT'), { code: 'ENOENT' })],
+    ['plain error', new Error('nvidia-smi timed out')],
+    ['null', null],
+    ['string', refusal]
+  ]) {
+    assert(gpu.nvidiaSmiFieldRejection(error) === undefined, `${name} is not a rejected field`);
+  }
 }
 
 // ---- 3. GPU sampler: identity once, timestamped samples, unavailable never zeros -----------------------------
@@ -105,18 +139,22 @@ function smiFake({ identity = '0, NVIDIA Test GPU', rows, delayMs = 0 } = {}) {
       return identity;
     }
     if (delayMs) await sleep(delayMs);
-    const row = rows(n++);
+    const row = rows(n++, args);
     if (row instanceof Error) throw row;
     return row;
   };
   return { run, calls };
 }
-const smiRow = (i, util, mem) => {
+const smiStampOf = (i) => {
   const d = new Date(2026, 10, 25, 1, 53, 24, 0);
   d.setMilliseconds(i * 100);
   const p = (v, w = 2) => String(v).padStart(w, '0');
-  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}, ${util}, ${mem}, 5.00\n`;
+  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
 };
+// A full-query row by default (temperature 50 °C, 8151 MiB dedicated); tail '' gives a base-query row.
+const smiRow = (i, util, mem, tail = ', 50, 8151') => `${smiStampOf(i)}, ${util}, ${mem}, 5.00${tail}\n`;
+const FULL_QUERY = '--query-gpu=timestamp,utilization.gpu,memory.used,power.draw,temperature.gpu,memory.total';
+const BASE_QUERY = '--query-gpu=timestamp,utilization.gpu,memory.used,power.draw';
 {
   const dir = join(work, 'sampler-ok');
   mkdirSync(dir);
@@ -128,10 +166,12 @@ const smiRow = (i, util, mem) => {
   while (fake.calls.length < 6) await sleep(2);
   const header = await sampler.stop();
   assert(fake.calls.filter((a) => a[0] === '--query-gpu=index,name').length === 1, 'the identity is queried once per capture');
-  assert(fake.calls.slice(1).every((a) => a[0] === '--query-gpu=timestamp,utilization.gpu,memory.used,power.draw'), 'every sample is a one-shot timestamped query');
+  assert(fake.calls.slice(1).every((a) => a[0] === FULL_QUERY && a[1] === '--format=csv,noheader,nounits'), 'every sample is a one-shot timestamped query with the temperature and the dedicated memory total');
   const lines = readFileSync(join(dir, 'gpu.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert(lines.length === header.sampleCount && header.failedSamples === 1 && /unexpected nvidia-smi row/.test(header.lastError), 'a garbage sample is counted as failed, not written');
   assert(lines[0].ms === stamp(2026, 11, 25, 1, 53, 24, 0) && lines[1].ms === stamp(2026, 11, 25, 1, 53, 24, 200), 'samples are stamped with the nvidia-smi timestamp, not the arrival time');
+  assert(lines.every((l) => l.gpus[0].temperatureC === 50 && l.gpus[0].memoryTotalMb === 8151), 'every sample carries the temperature and the dedicated memory total');
+  assert(header.queryFallback === undefined && header.gpus[0].neverReported === undefined, 'a GPU that reported every field needs no fallback and lists nothing as never reported');
   assert(JSON.parse(readFileSync(join(dir, 'gpu.json'), 'utf8')).sampleCount === header.sampleCount, 'stop() rewrites gpu.json with the final counts');
 }
 {
@@ -155,6 +195,84 @@ const smiRow = (i, util, mem) => {
   const header = await sampler.stop();
   assert(!header.available && header.reason === 'no GPU sample succeeded (nvidia-smi timed out)' && header.sampleCount === 0, 'zero successful samples marks the series unavailable with the reason');
   assert(!existsSync(join(dir, 'gpu.jsonl')), 'a failing sampler writes no zero rows');
+  assert(header.gpus[0].neverReported === undefined && header.queryFallback === undefined, 'an unavailable series lists no never-reported fields and no fallback');
+}
+{
+  // LBA-REQ-113: an nvidia-smi that rejects temperature.gpu/memory.total falls back to the base query once.
+  const dir = join(work, 'sampler-fallback');
+  mkdirSync(dir);
+  const rejected = new Error('Field "temperature.gpu" is not a valid field to query.');
+  const fake = smiFake({ rows: (i, args) => (args[0] === FULL_QUERY ? rejected : smiRow(i, 7, 45, '')) });
+  const sampler = gpu.startGpuSampler({ dir, run: fake.run, intervalMs: 1 });
+  await sampler.ready;
+  while (fake.calls.length < 5) await sleep(2);
+  const header = await sampler.stop();
+  const queries = fake.calls.slice(1).map((a) => a[0]);
+  assert(queries[0] === FULL_QUERY && queries.length >= 4 && queries.slice(1).every((q) => q === BASE_QUERY), `the full query is asked once; every later sample asks the base query (${queries.length} queries)`);
+  assert(JSON.stringify(header.queryFallback) === JSON.stringify({ fields: ['temperature.gpu', 'memory.total'], reason: 'Field "temperature.gpu" is not a valid field to query.' }), 'the header names the fields nvidia-smi rejected and why');
+  assert(header.available && header.failedSamples === 0 && header.sampleCount === queries.length - 1, 'the fallback is not a failed sample');
+  assert(JSON.stringify(JSON.parse(readFileSync(join(dir, 'gpu.json'), 'utf8')).queryFallback) === JSON.stringify(header.queryFallback), 'gpu.json records the fallback');
+  const lines = readFileSync(join(dir, 'gpu.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert(lines.every((l) => !('temperatureC' in l.gpus[0]) && !('memoryTotalMb' in l.gpus[0]) && l.gpus[0].utilizationPct === 7), 'base samples carry no temperature or total, never zeros');
+  assert(header.gpus[0].neverReported === undefined, 'a field that was not asked for is not listed as never reported');
+}
+{
+  // A first full query that times out or does not parse is one failed sample, never a fallback: no base query is
+  // asked, and the next sample asks the full query again (Copilot on PR #12).
+  const dir = join(work, 'sampler-retry-full');
+  mkdirSync(dir);
+  const fake = smiFake({ rows: (i) => (i === 0 ? new Error('nvidia-smi timed out') : i === 1 ? 'garbage\n' : smiRow(i, 1, 45)) });
+  const sampler = gpu.startGpuSampler({ dir, run: fake.run, intervalMs: 1 });
+  await sampler.ready;
+  while (fake.calls.length < 5) await sleep(2);
+  const header = await sampler.stop();
+  const queries = fake.calls.slice(1).map((a) => a[0]);
+  assert(queries.every((q) => q === FULL_QUERY), `a transient failure never asks the base query; every sample asks the full query (${queries})`);
+  assert(header.failedSamples === 2 && /unexpected nvidia-smi row/.test(header.lastError) && header.queryFallback === undefined && header.sampleCount === queries.length - 2, 'each transient failure is one failed sample, not a fallback');
+  const lines = readFileSync(join(dir, 'gpu.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert(lines.every((l) => l.gpus[0].temperatureC === 50 && l.gpus[0].memoryTotalMb === 8151), 'after a transient failure the samples keep the temperature and the total');
+}
+{
+  // nvidia-smi rejects the full query but the base query fails this time: one failed sample, and the next sample
+  // asks the full query again before it falls back.
+  const dir = join(work, 'sampler-rejected-base-failed');
+  mkdirSync(dir);
+  const rejected = new Error('Field "temperature.gpu" is not a valid field to query.');
+  const fake = smiFake({ rows: (i, args) => (args[0] === FULL_QUERY ? rejected : i === 1 ? new Error('nvidia-smi timed out') : smiRow(i, 7, 45, '')) });
+  const sampler = gpu.startGpuSampler({ dir, run: fake.run, intervalMs: 1 });
+  await sampler.ready;
+  while (fake.calls.length < 6) await sleep(2);
+  const header = await sampler.stop();
+  const queries = fake.calls.slice(1).map((a) => a[0]);
+  assert(queries[0] === FULL_QUERY && queries[1] === BASE_QUERY && queries[2] === FULL_QUERY && queries.slice(3).every((q) => q === BASE_QUERY), `a failed base query does not settle the fallback (${queries})`);
+  assert(header.failedSamples === 1 && header.lastError === 'nvidia-smi timed out' && header.queryFallback.reason === rejected.message && header.sampleCount === queries.length - 3, 'the sample whose base query failed is one failed sample; the next one falls back');
+}
+{
+  // nvidia-smi's exit code 2 ("A supplied argument or flag is invalid") is a rejection even without its text.
+  const dir = join(work, 'sampler-fallback-exit-2');
+  mkdirSync(dir);
+  const exit2 = Object.assign(new Error('Command failed: nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,power.draw,temperature.gpu,memory.total --format=csv,noheader,nounits\n'), { code: 2, stdout: '', stderr: '' });
+  const fake = smiFake({ rows: (i, args) => (args[0] === FULL_QUERY ? exit2 : smiRow(i, 7, 45, '')) });
+  const sampler = gpu.startGpuSampler({ dir, run: fake.run, intervalMs: 1 });
+  await sampler.ready;
+  while (fake.calls.length < 4) await sleep(2);
+  const header = await sampler.stop();
+  const queries = fake.calls.slice(1).map((a) => a[0]);
+  assert(queries[0] === FULL_QUERY && queries.slice(1).every((q) => q === BASE_QUERY), `exit code 2 falls back to the base query (${queries})`);
+  assert(JSON.stringify(header.queryFallback) === JSON.stringify({ fields: ['temperature.gpu', 'memory.total'], reason: 'nvidia-smi exited with code 2 (A supplied argument or flag is invalid)' }) && header.failedSamples === 0, `the header gives nvidia-smi's meaning of exit code 2 (got ${JSON.stringify(header.queryFallback)})`);
+}
+{
+  // LBA-REQ-113: each GPU lists the sampled fields it never reported a number for.
+  const dir = join(work, 'sampler-never-reported');
+  mkdirSync(dir);
+  const twoRows = (i) => `${smiStampOf(i)}, 10, 45, ${i === 0 ? '[N/A]' : '5.00'}, [N/A], 8151\n${smiStampOf(i)}, [N/A], 512, 7.00, 60, [N/A]\n`;
+  const fake = smiFake({ identity: '0, NVIDIA A\n1, NVIDIA B\n', rows: twoRows });
+  const sampler = gpu.startGpuSampler({ dir, run: fake.run, intervalMs: 1 });
+  await sampler.ready;
+  while (fake.calls.length < 4) await sleep(2);
+  const header = await sampler.stop();
+  assert(JSON.stringify(header.gpus) === JSON.stringify([{ index: 0, name: 'NVIDIA A', neverReported: ['temperatureC'] }, { index: 1, name: 'NVIDIA B', neverReported: ['utilizationPct', 'memoryTotalMb'] }]), `each GPU lists the fields it never reported, a field reported once is not listed: ${JSON.stringify(header.gpus)}`);
+  assert(JSON.stringify(JSON.parse(readFileSync(join(dir, 'gpu.json'), 'utf8')).gpus) === JSON.stringify(header.gpus), 'gpu.json records the never-reported fields');
 }
 for (const [name, identity, reason] of [
   ['enoent', Object.assign(new Error('spawn nvidia-smi ENOENT'), { code: 'ENOENT' }), /^nvidia-smi not found on PATH$/],
@@ -210,7 +328,7 @@ for (const [name, identity, reason] of [
   const ok = join(work, 'series-ok');
   mkdirSync(ok);
   writeFileSync(join(ok, 'gpu.json'), JSON.stringify({ schema: gpu.GPU_SERIES_SCHEMA, source: 'nvidia-smi', available: true, gpus: [{ index: 0, name: 'g' }], sampleCount: 3, failedSamples: 2 }));
-  const reading = (u) => [{ index: 0, utilizationPct: u, memoryUsedMb: 50, powerW: 5 }];
+  const reading = (u) => [{ index: 0, utilizationPct: u, memoryUsedMb: 50, powerW: 5, temperatureC: 40 + u, memoryTotalMb: 8151 }];
   writeFileSync(join(ok, 'gpu.jsonl'), [
     JSON.stringify({ ms: 1000, gpus: reading(1) }),
     JSON.stringify({ ms: 1090, gpus: reading(2) }),
@@ -225,6 +343,27 @@ for (const [name, identity, reason] of [
   assert(record4.gpu.available && record4.gpu.failedSamples === 2 && record4.gpu.samples[1].tMs === 90 && record4.gpu.samples[1].ms === 1090, 'the gpu block carries samples on both the epoch and frame axes');
   assert(record4.frames[0].gpus[0].utilizationPct === 1 && record4.frames[1].gpus[0].utilizationPct === 2 && record4.frames[3].gpus[0].utilizationPct === 3, 'each frame takes the nearest GPU sample');
   assert(record4.frames[2].gpus === undefined, 'a frame without a finite instant gets no GPU reading');
+  assert(record4.frames[3].gpus[0].temperatureC === 43 && record4.frames[3].gpus[0].memoryTotalMb === 8151, 'each frame carries the nearest sample\'s temperature and dedicated memory total');
+  assert(!('queryFallback' in record4.gpu), 'a series that needed no fallback records none in capture.json');
+
+  const fellBack = join(work, 'series-fallback');
+  mkdirSync(fellBack);
+  writeFileSync(join(fellBack, 'gpu.json'), JSON.stringify({ schema: gpu.GPU_SERIES_SCHEMA, source: 'nvidia-smi', available: true, gpus: [{ index: 0, name: 'g', neverReported: ['powerW'] }], queryFallback: { fields: ['temperature.gpu', 'memory.total'], reason: 'rejected' } }));
+  writeFileSync(join(fellBack, 'gpu.jsonl'), `${JSON.stringify({ ms: 1000, gpus: [{ index: 0, utilizationPct: 1, memoryUsedMb: 2, powerW: null }] })}\n`);
+  const record5 = { startMs: 1000, frames: [{ index: 0, tMs: 0 }] };
+  gpu.attachGpuSeries(record5, gpu.readGpuSeries(fellBack));
+  assert(JSON.stringify(record5.gpu.queryFallback) === JSON.stringify({ fields: ['temperature.gpu', 'memory.total'], reason: 'rejected' }) && record5.gpu.gpus[0].neverReported[0] === 'powerW', 'capture.json carries the query fallback and the fields each GPU never reported');
+  assert(record5.frames[0].gpus[0].temperatureC === undefined, 'a capture that fell back gives frames no temperature');
+
+  // LBA-REQ-113: the per-GPU report over all samples tolerates what a hand-edited capture.json may hold.
+  for (const block of [undefined, null, 'x', {}, { samples: 'x' }, { samples: [] }]) {
+    assert(gpu.gpuSeriesReport(block) === undefined, `a gpu block without samples has no report (${JSON.stringify(block)})`);
+  }
+  const odd = gpu.gpuSeriesReport({ samples: [null, { gpus: 'x' }, { gpus: [null, { index: 'a', powerW: 1 }, { index: 2, powerW: 3, memoryTotalMb: null }, { index: 0, memoryTotalMb: -1 }] }] });
+  assert(JSON.stringify(odd) === JSON.stringify([{ index: 0, reported: ['memoryTotalMb'], memoryTotalMb: null }, { index: 2, reported: ['powerW'], memoryTotalMb: null }]),
+    `malformed samples and readings are skipped, GPUs are in index order, and a total that is not above 0 is no total (got ${JSON.stringify(odd)})`);
+  const totals = gpu.gpuSeriesReport({ samples: [{ gpus: [{ index: 0, memoryTotalMb: 2048 }] }, { gpus: [{ index: 0, memoryTotalMb: 4096 }] }, { gpus: [{ index: 0, memoryTotalMb: 3072 }] }] });
+  assert(totals[0].memoryTotalMb === 4096, `the total is the largest any sample reported, not the first or the last (got ${JSON.stringify(totals)})`);
 }
 
 // ---- 5. rising edges + automatic cues (two edges, debounce, platform lag) -----------------------------------
@@ -671,26 +810,83 @@ const click = (frameIndex, admitted = true, extra = {}) => ({ id: `m-${frameInde
   assert(addFail.isError && /not found/.test(addFail.content[0].text), 'a cue for an unknown capture is a tool error');
 }
 
-// ---- 12. correlator: GPU curves and labelled agent cues ------------------------------------------------------
+// ---- 12. correlator: GPU indicators and labelled agent cues ---------------------------------------------------
 {
   const px = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
-  const frames = [0, 1, 2].map((i) => ({ index: i, tMs: i * 83, cpuPct: 10, ramMb: 100, diskPct: 1, imageSrc: px, gpus: [{ index: 0, utilizationPct: i === 1 ? null : i * 20, memoryUsedMb: 400 + i, powerW: 5 }] }));
-  frames[2].gpus.push({ index: 1, utilizationPct: 3, memoryUsedMb: 10, powerW: 2 });
+  const frames = [0, 1, 2].map((i) => ({ index: i, tMs: i * 83, cpuPct: 10, ramMb: 100, diskPct: 1, imageSrc: px, gpus: [{ index: 0, utilizationPct: i === 1 ? null : i * 20, memoryUsedMb: 400 + i, powerW: 5, temperatureC: 43 + i, memoryTotalMb: 8151 }] }));
+  frames[2].gpus.push({ index: 1, utilizationPct: 3, memoryUsedMb: 10, powerW: null, temperatureC: null, memoryTotalMb: null });
   const markers = [{ id: 'cue-166-1', kind: 'agent-cue', label: 'GPU rose above 10% (compute)', instantMs: 166, frameIndex: 2, imageGrab: { toleranceMs: 200, nearestFrameIndex: 2, deltaMs: 0, admitted: true } }];
   const html = buildFrameCorrelatorHtml({ title: 'gpu', fps: 12, selectedIndex: 2, frames, markers }, 'gpu-nonce-000000000000000000000000', 'vscode-webview://render');
   const dom = new JSDOM(html, { runScripts: 'dangerously', pretendToBeVisual: true });
   const doc = dom.window.document;
-  const polylines = doc.getElementById('fc-graph').querySelectorAll('polyline').length;
-  // GPU 1 has one reading (frame 3 only), so its curves have a single point and draw no polyline: 3 base + 3 GPU 0.
-  assert(polylines === 6, `the correlator plots CPU/RAM/disk plus util/mem/power per GPU (got ${polylines})`);
-  const gpu0Util = [...doc.getElementById('fc-graph').querySelectorAll('polyline')][3].getAttribute('points').split(' ');
-  assert(gpu0Util.length === 2, 'an [N/A] utilization reading is a gap in the GPU curve, never zero');
-  const legend = doc.getElementById('fc-legend').textContent;
-  assert(/GPU 0 util %/.test(legend) && /GPU 0 mem MiB/.test(legend) && /GPU 1 power W/.test(legend), 'the legend names each GPU curve');
+  const polylines = [...doc.getElementById('fc-graph').querySelectorAll('polyline')];
+  // GPU 1 has one reading (frame 3 only), so its curves have a single point and draw no polyline: 3 base + 4 GPU 0.
+  assert(polylines.length === 7, `the correlator plots CPU/RAM/disk plus util/memory/power/temperature per GPU (got ${polylines.length})`);
+  assert(polylines[3].getAttribute('points').split(' ').length === 2, 'an [N/A] utilization reading is a gap in the GPU curve, never zero');
+  assert(polylines[6].getAttribute('points').split(' ').length === 3, 'the GPU temperature is its own curve');
+  const legendLines = doc.getElementById('fc-legend').innerHTML.split('<br>').map((l) => l.replace(/<[^>]+>/g, ''));
+  const legendLine = (name) => legendLines.find((l) => l.startsWith(`${name}:`));
+  assert(legendLine('GPU 0 util %') === 'GPU 0 util %: 40' && legendLine('GPU 0 power W') === 'GPU 0 power W: 5', `utilization and power are unchanged: ${legendLines}`);
+  assert(legendLine('GPU 0 dedicated memory MiB of 8151') === 'GPU 0 dedicated memory MiB of 8151: 402 (4.9%)', `dedicated memory shows the total in the label and the percentage: ${legendLines}`);
+  assert(legendLine('GPU 0 temperature \u00b0C') === 'GPU 0 temperature \u00b0C: 45', `the driver-reported temperature is a separate indicator: ${legendLines}`);
+  assert(legendLine('GPU 1 temperature \u00b0C') === 'GPU 1 temperature \u00b0C: not reported by this GPU' && legendLine('GPU 1 power W') === 'GPU 1 power W: not reported by this GPU', `a field the GPU never reported says so: ${legendLines}`);
+  assert(legendLine('GPU 1 dedicated memory MiB (total not reported by this GPU)') === 'GPU 1 dedicated memory MiB (total not reported by this GPU): 10', `an unreported total says so in the label: ${legendLines}`);
+  assert(legendLine('GPU 1 util %') === 'GPU 1 util %: 3', 'a reported field shows its value');
+  assert(!/temperature\.memory|memory temperature/i.test(doc.getElementById('fc-legend').textContent), 'no memory-temperature indicator');
   assert(/agent-cue: GPU rose above 10% \(compute\)/.test(doc.getElementById('fc-markreadout').textContent), 'the marker readout shows the agent-cue label');
+
+  // gpu-series@v1 frames (no temperature or total): the same curves as before, no temperature indicator.
+  const v1Frames = frames.map((f) => ({ ...f, gpus: f.gpus.map(({ temperatureC, memoryTotalMb, ...g }) => g) }));
+  const v1Doc = new JSDOM(buildFrameCorrelatorHtml({ title: 'v1', fps: 12, selectedIndex: 0, frames: v1Frames }, 'gpu-nonce-000000000000000000000000', 'vscode-webview://render'), { runScripts: 'dangerously', pretendToBeVisual: true }).window.document;
+  const v1Legend = v1Doc.getElementById('fc-legend').textContent;
+  assert(v1Doc.getElementById('fc-graph').querySelectorAll('polyline').length === 6 && !/temperature|of \d+|total/.test(v1Legend) && /GPU 0 dedicated memory MiB: 400/.test(v1Legend), `an old capture charts util/memory/power as before: ${v1Legend}`);
+  // a capture whose nvidia-smi rejected temperature.gpu and memory.total says they were not sampled
+  const fbDoc = new JSDOM(buildFrameCorrelatorHtml({ title: 'fb', fps: 12, selectedIndex: 0, frames: v1Frames, gpuQueryFallback: { fields: ['temperature.gpu', 'memory.total'], reason: 'rejected' } }, 'gpu-nonce-000000000000000000000000', 'vscode-webview://render'), { runScripts: 'dangerously', pretendToBeVisual: true }).window.document;
+  const fbLegend = fbDoc.getElementById('fc-legend').textContent;
+  assert(/GPU 0 temperature \u00b0C: not sampled \(nvidia-smi rejected temperature\.gpu\)/.test(fbLegend) && /GPU 0 dedicated memory MiB \(total not sampled\): 400/.test(fbLegend), `a fallback capture says what was not sampled: ${fbLegend}`);
+  assert(fbDoc.getElementById('fc-graph').querySelectorAll('polyline').length === 6, 'a not-sampled temperature draws no curve');
+  // a total of 0 is not a total: no "of 0" and no division by it
+  const zeroFrames = v1Frames.map((f) => ({ ...f, gpus: [{ ...f.gpus[0], memoryTotalMb: 0 }] }));
+  const zeroLegend = new JSDOM(buildFrameCorrelatorHtml({ title: 'zero', fps: 12, selectedIndex: 0, frames: zeroFrames }, 'gpu-nonce-000000000000000000000000', 'vscode-webview://render'), { runScripts: 'dangerously', pretendToBeVisual: true }).window.document.getElementById('fc-legend').textContent;
+  assert(/GPU 0 dedicated memory MiB \(total not reported by this GPU\): 400(?! \()/.test(zeroLegend) && !/of 0|Infinity/.test(zeroLegend), `a zero total is treated as not reported: ${zeroLegend}`);
   const plainHtml = buildFrameCorrelatorHtml({ title: 'old', fps: 12, selectedIndex: 0, frames: frames.map(({ gpus, ...f }) => f) }, 'gpu-nonce-000000000000000000000000', 'vscode-webview://render');
   const plainDoc = new JSDOM(plainHtml, { runScripts: 'dangerously', pretendToBeVisual: true }).window.document;
   assert(plainDoc.getElementById('fc-graph').querySelectorAll('polyline').length === 3 && !/GPU/.test(plainDoc.getElementById('fc-legend').textContent), 'a capture without GPU samples charts exactly as before');
+
+  // LBA-REQ-113 (Copilot on PR #12): a temperature and a larger total reported only BETWEEN two frames. The frames
+  // carry the nearest samples only; the model's gpuSeries, from all the samples, decides "not reported" and the total.
+  const between = { startMs: 1000, frames: [{ index: 0, tMs: 0 }, { index: 1, tMs: 200 }] };
+  const betweenReading = (temperatureC, memoryTotalMb) => [
+    { index: 0, utilizationPct: 1, memoryUsedMb: 400, powerW: null, temperatureC, memoryTotalMb },
+    { index: 1, utilizationPct: 2, memoryUsedMb: 3, powerW: null, temperatureC: null, memoryTotalMb: null }
+  ];
+  gpu.attachGpuSeries(between, {
+    header: { schema: gpu.GPU_SERIES_SCHEMA, source: 'nvidia-smi', available: true, gpus: [{ index: 0, name: 'a' }, { index: 1, name: 'b' }] },
+    samples: [{ ms: 1000, gpus: betweenReading(null, 0) }, { ms: 1100, gpus: betweenReading(61, 4096) }, { ms: 1200, gpus: betweenReading(null, 2048) }]
+  });
+  assert(between.frames.every((f) => f.gpus[0].temperatureC === null), 'no frame carries the temperature reported between them');
+  const betweenSeries = gpu.gpuSeriesReport(between.gpu);
+  assert(JSON.stringify(betweenSeries) === JSON.stringify([{ index: 0, reported: ['utilizationPct', 'memoryUsedMb', 'temperatureC', 'memoryTotalMb'], memoryTotalMb: 4096 }, { index: 1, reported: ['utilizationPct', 'memoryUsedMb'], memoryTotalMb: null }]),
+    `the report covers every sample, not only the frames (got ${JSON.stringify(betweenSeries)})`);
+  const betweenFrames = between.frames.map((f) => ({ ...f, cpuPct: 10, ramMb: 100, diskPct: 1, imageSrc: px }));
+  const betweenLegend = (model) => {
+    const lines = new JSDOM(buildFrameCorrelatorHtml(model, 'gpu-nonce-000000000000000000000000', 'vscode-webview://render'), { runScripts: 'dangerously', pretendToBeVisual: true }).window.document.getElementById('fc-legend').innerHTML.split('<br>').map((l) => l.replace(/<[^>]+>/g, ''));
+    return (name) => lines.find((l) => l.startsWith(`${name}:`)) ?? `missing ${name} in ${lines}`;
+  };
+  const withSeries = betweenLegend({ title: 'between', fps: 12, selectedIndex: 0, frames: betweenFrames, gpuSeries: betweenSeries });
+  assert(withSeries('GPU 0 temperature \u00b0C') === 'GPU 0 temperature \u00b0C: --', `a temperature the GPU reported between frames is "--" at a frame without one, not "not reported" (${withSeries('GPU 0 temperature \u00b0C')})`);
+  assert(withSeries('GPU 0 dedicated memory MiB of 4096') === 'GPU 0 dedicated memory MiB of 4096: 400 (9.8%)', `the total comes from every sample (${withSeries('GPU 0 dedicated memory MiB of 4096')})`);
+  assert(withSeries('GPU 0 power W') === 'GPU 0 power W: not reported by this GPU' && withSeries('GPU 1 temperature \u00b0C') === 'GPU 1 temperature \u00b0C: not reported by this GPU', 'a field no sample reported still says so');
+  assert(withSeries('GPU 1 dedicated memory MiB (total not reported by this GPU)') === 'GPU 1 dedicated memory MiB (total not reported by this GPU): 3', 'a GPU that never reported a total still says so');
+  const framesOnly = betweenLegend({ title: 'between', fps: 12, selectedIndex: 0, frames: betweenFrames });
+  assert(framesOnly('GPU 0 temperature \u00b0C') === 'GPU 0 temperature \u00b0C: not reported by this GPU' && framesOnly('GPU 0 dedicated memory MiB of 2048') === 'GPU 0 dedicated memory MiB of 2048: 400 (19.5%)',
+    'a model without gpuSeries (an older host) still decides from the frames');
+  const strayIndex = betweenLegend({ title: 'between', fps: 12, selectedIndex: 0, frames: betweenFrames, gpuSeries: [{ index: 0, reported: 'x' }, null, { index: 5, reported: [] }] });
+  assert(strayIndex('GPU 0 temperature \u00b0C') === 'GPU 0 temperature \u00b0C: not reported by this GPU' && strayIndex('GPU 0 dedicated memory MiB of 2048') === 'GPU 0 dedicated memory MiB of 2048: 400 (19.5%)',
+    'a gpuSeries entry without a reported list, or for another GPU, falls back to the frames');
+  const badTotals = betweenLegend({ title: 'between', fps: 12, selectedIndex: 0, frames: betweenFrames, gpuSeries: [{ ...betweenSeries[0], memoryTotalMb: 0 }, { ...betweenSeries[1], memoryTotalMb: '8 GB' }] });
+  assert(badTotals('GPU 0 dedicated memory MiB (total not reported by this GPU)') === 'GPU 0 dedicated memory MiB (total not reported by this GPU): 400' && badTotals('GPU 1 dedicated memory MiB (total not reported by this GPU)') === 'GPU 1 dedicated memory MiB (total not reported by this GPU): 3',
+    'a gpuSeries total that is not a number above 0 is no total');
 }
 
 // ---- 13. correlator: one marker per click, and a double-click is not a twin pair (#138) ---------------------------
