@@ -54,15 +54,17 @@ The Output channel logs the folder and its free space when a capture starts.
 Frames go through RAM before they reach that folder. ffmpeg streams each PNG frame into a ring of
 `labviewBenchmarkActor.captureRingMiB` (default 256 MiB, 16 to 8192), and the extension writes frames from the
 ring to `frame-<n>.png` while later ones keep arriving, so a drive that pauses uses ring space instead of
-stopping the capture. Each frame file's modified time is the moment the frame arrived. The capture refuses to
+stopping the capture. Each frame file's modified time is the frame's time: when ffmpeg grabbed the frame from
+the screen, or, with an ffmpeg older than 4.3 or a grab time that cannot be trusted, when the frame arrived
+(`capture.json` `meta.frameClock` says which, `recorder` or `arrival`, and why). The capture refuses to
 start when less than twice the ring is free in RAM; lower the setting or close other programs.
 
-Two files in the run folder describe the ring:
+Three files in the run folder describe the ring and the frame times:
 
-- `frames.jsonl`: one line per frame with its number, file, arrival time (`epochMs`, and `timingTicks64` in
+- `frames.jsonl`: one line per frame with its number, file, time (`epochMs`), arrival (`timingTicks64` in
   100 ns ticks) and size. A frame that arrived while the ring was full has `"file": null` and
   `"deferred": "ring-full"`: its time is kept, its picture is not, and there is no `frame-<n>.png` for its number.
-  The capture and its clips skip that number: the frame before it stays on screen until the next frame arrived.
+  The capture and its clips skip that number: the frame before it stays on screen until the next frame's time.
   `capture.json` then reports the capture as not authoritative (`dualPacket.outcome` is
   `degraded-long-deferred`) and lists that frame as a `missing-long-payload`.
   The file grows while the capture runs: a frame's line is added as soon as the frame is on the drive (or
@@ -70,6 +72,10 @@ Two files in the run folder describe the ring:
 - `ring.json`: the ring size, its peak use, frames received, written, deferred and lost, the drive's write
   rate (`drainMBps`) and the slowest frame write. If `framesDeferred` is above 0, raise `captureRingMiB` or
   use a faster drive.
+- `frame-grab-times.txt`: ffmpeg's list of each frame's grab time (`frame:N pts:P`, `P` in microseconds of the
+  wall clock, frame N being `frame-<N+1>.png`), which the frame times come from. It is kept as evidence.
+  If the Output channel says `frame times: from frame N on, each frame is timed by its arrival`, the frames
+  from N on are timed by their arrival instead, for the reason it gives.
 
 If the drive stops accepting frames, a message says so while the capture runs, and stopping reports how
 many frames reached the drive and how many were left in RAM. If the drive falls so far behind that the lines

@@ -55,7 +55,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   is missing, not writable or below `labviewBenchmarkActor.captureMinFreeGiB` (default 50) (LBA-REQ-108, #3).
 - Capture Desktop and Capture LabVIEW Launch stream frames through RAM first: ffmpeg pipes PNG frames into a
   `labviewBenchmarkActor.captureRingMiB` ring (default 256 MiB; the capture needs twice that free), each frame
-  keeps its arrival time as its file's modified time, and `frames.jsonl` and `ring.json` record every frame,
+  keeps its time (when ffmpeg grabbed it, LBA-REQ-117) as its file's modified time, and `frames.jsonl` and `ring.json` record every frame,
   the ring's peak use and the drive's write rate. A drive that pauses costs ring space, not frames. Stop
   fails, after writing the frames already received, when ffmpeg exits with an error or a signal, has to be
   killed because it did not quit within 4 s, or its output ends inside a frame, and gives the last lines of its
@@ -179,12 +179,23 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   carries a `frameSource` object with the state (`running`, `stalled` or `stopped`), the frame count,
   `lastFrameAt`, the reason and the exit, rewritten at most once a second while capturing. On GNOME Wayland the
   frames are only extracted at Stop, so only an exit is reported (LBA-REQ-116, #17).
+- `frame-grab-times.txt` in a capture's run folder lists when ffmpeg grabbed each frame, and `capture.json`
+  `meta.frameClock` says what the frame times are: `recorder` (those grab times), `arrival` (with
+  `frameClockReason`, and `frameClockFallbackFrame` from the first frame timed by its arrival) or `recording`
+  (GNOME Wayland) (LBA-REQ-117, #19).
 - A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
   `System-Requirements-Specification`), holds what the system around the extension shall do: capture storage
   on the operator's drive and its checks, frames in RAM before the drive, RAM admission, the capture never
   slowed by TDMS, review in Measurement Data Viewer 0.6.0, each stream's resolution before its frames, and the
   wei05 layout (LBA-SYS-REQ-001 to LBA-SYS-REQ-008). LBA-REQ-108 to LBA-REQ-111 now state what the extension
   shall do and name their system requirements; #6 moves the older system-level rows of the SRS.
+- Stage 6 timing check tooling in `experiments/dett-timing/` (#20). `frame-tiles.mjs` finds the 64-px screen
+  tiles that change between a capture's frames, keeping only the previous frame in memory. `crosscheck.mjs`
+  measures the lag of the taskbar clock and of the indicator redrawn after each DETT run-close event, checks it
+  against #19's thresholds at the capture's frame rate and prints one JSON verdict of aggregates. `nrbf.mjs`
+  reads a DETT trace (a .NET BinaryFormatter stream) as plain data, never deserializing it, with every size
+  bounded. The operator's public 1.6.7 trace is the fixture of the `dett-timing-selftest` gate. The extension
+  is unchanged.
 
 ### Changed
 
@@ -201,6 +212,15 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 
 ### Fixed
 
+- Frames are no longer late. Each frame of Capture Desktop and Capture LabVIEW Launch on Windows and Xorg was
+  timed when its PNG finished arriving from ffmpeg, behind ffmpeg's encoder, so every frame, marker and
+  frame-to-resource alignment was 0.35 to 0.9 s late at a 12 fps maximum (566.7 ms at p50 and 868.2 ms at p95
+  after the event it showed, in the operator's 1.6.7 capture). With ffmpeg 4.3 or later, ffmpeg now lists when
+  it grabbed each frame, and that time is the frame's time in `frames.jsonl`, its file's modified time, TDMS,
+  `capture.json` and clips. A grab time that cannot be trusted, an older ffmpeg, or one that does not answer the
+  start's 5 s check (a first start can take longer while the new binary is scanned), times the frames by their
+  arrival as before, from that frame on, and the Output channel and `capture.json` say so and why. The stall
+  watch still counts frames as they arrive (LBA-REQ-117, #19).
 - Captures past frame 99,999 (8,333 s at 12 fps) keep their frame order. ffmpeg names the next frame
   `frame-100000.png`, and a text sort put it between `frame-10000.png` and `frame-10001.png`, so in a
   120,000-frame capture 110,000 frames got the wrong `index` and the frames before the boundary negative

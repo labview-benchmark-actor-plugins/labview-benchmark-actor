@@ -28,17 +28,21 @@ import { CaptureStorage, captureMinFreeBytes, DEFAULT_CAPTURE_MIN_FREE_GIB, pref
 import { admitCaptureRing, CaptureRing, captureRingBytes, DEFAULT_CAPTURE_RING_MIB, type RecorderExit, recorderExitFailure, stopRecorder } from './captureRing';
 import { frameSourceReport, frameSourceStallMs, FrameSourceWatch } from './frameSourceWatch';
 import { CaptureTdmsSink, TDMS_RAM_RESERVE_BYTES, tdmsFailureLines } from './captureTdms';
-import { ffmpegRunnable, ffmpegVersionText, resolveFfmpegCommand } from './captureHost';
+import { ffmpegMetadataFilterHelpText, ffmpegRunnable, ffmpegVersionText, resolveFfmpegCommand } from './captureHost';
+import { type FrameClockState, frameGrabMaxAgeMs, FrameGrabStamper, FrameGrabTimesReader } from './frameGrabTimes';
 import { registerHumanTasks } from './humanTasks';
 import { resolveLbabusExecutable } from './lbabusPath';
 import { reviewerStationForEnvironment } from './reviewerStation';
 import {
   achievedFramesPerSecond,
+  type CaptureMetadata,
   captureMaxFps,
   captureMetadataForPlatform,
   CaptureWorkload,
   DEFAULT_CAPTURE_MAX_FPS,
   desktopCaptureInterval,
+  FRAME_GRAB_TIMES_FILE,
+  ffmpegFrameGrabTimesSupported,
   ffmpegPassthroughArgs,
   ffmpegPipeCaptureArgsForPlatform,
   gnomeScreencastScript,
@@ -1058,6 +1062,10 @@ interface ActiveCapture {
   tdms?: CaptureTdmsSink;
   /** LBA-REQ-116: tells the user and capture-status.json when the recorder exits or stops sending frames. */
   frameSource: FrameSourceTracker;
+  /** LBA-REQ-117: times each frame by when ffmpeg grabbed it, when this ffmpeg lists grab times. */
+  frameStamper?: FrameGrabStamper;
+  /** LBA-REQ-117: why a frame-sequence capture times every frame by its arrival. */
+  arrivalClockReason?: string;
   sampler: ChildProcess;
   gpuSampler: GpuSampler;
   status: vscode.StatusBarItem;
@@ -1453,15 +1461,26 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   }
   let ffmpegArgs: string[] = [];
   let passthrough: string[] = [];
+  // LBA-REQ-117: an ffmpeg that lists each frame's grab time as the frame passes times the frames by it.
+  let grabTimes = false;
+  let metadataHelp = '';
   if (!waylandCapture) {
     try {
       passthrough = ffmpegPassthroughArgs(ffmpegVersionText(ffmpeg));
-      ffmpegArgs = ffmpegPipeCaptureArgsForPlatform(process.platform, process.env, x11VideoSize, frameIntervalSeconds, maxFps, passthrough);
+      metadataHelp = ffmpegMetadataFilterHelpText(ffmpeg);
+      grabTimes = ffmpegFrameGrabTimesSupported(metadataHelp);
+      ffmpegArgs = ffmpegPipeCaptureArgsForPlatform(process.platform, process.env, x11VideoSize, frameIntervalSeconds, maxFps, passthrough, grabTimes);
     } catch (error) {
       reportUiError(output, 'Capture LabVIEW Launch (ffmpeg arguments)', error);
       return;
     }
   }
+  // An ffmpeg that prints nothing has not said it cannot: a first start can outlast the 5 s probe while it is scanned.
+  const arrivalClockReason = waylandCapture || grabTimes
+    ? undefined
+    : metadataHelp.trim() === ''
+      ? 'ffmpeg did not say whether it can list the time it grabs each frame (-hide_banner -h filter=metadata printed nothing within 5 s)'
+      : 'this ffmpeg cannot list the time it grabs each frame (its metadata filter has no direct option, which ffmpeg 4.3 added)';
   const resourcesFile = path.join(dir, 'resources.jsonl');
   const captureMetadata = captureMetadataForPlatform(process.platform, sessionType);
   captureMetadata.workload = workload;
@@ -1477,12 +1496,13 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   // LBA-REQ-116: ffmpeg's frames are counted as they arrive, against a stall threshold of ten frame periods (one frame
   // period is 1 / the maximum frame rate, or the desktop interval), at least 5 s. The GNOME recorder's frames are taken
   // from its video at Stop, so only its exit is watched.
+  const framePeriodSeconds = desktop ? frameIntervalSeconds ?? 60 : 1 / (maxFps ?? DEFAULT_CAPTURE_MAX_FPS);
   const frameSource = trackFrameSource(
     context.extensionUri,
     dir,
     startedAt,
     capturingBeacon,
-    waylandCapture ? null : frameSourceStallMs(desktop ? frameIntervalSeconds ?? 60 : 1 / (maxFps ?? DEFAULT_CAPTURE_MAX_FPS)),
+    waylandCapture ? null : frameSourceStallMs(framePeriodSeconds),
     waylandCapture ? 'the GNOME Shell recorder' : 'ffmpeg',
     output
   );
@@ -1494,9 +1514,11 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   let videoFile: string | undefined;
   let ring: CaptureRing | undefined;
   let tdms: CaptureTdmsSink | undefined;
+  let frameStamper: FrameGrabStamper | undefined;
   // A capture that fails to start finishes its TDMS worker and replaces its capturing beacon with a failed one: the
   // agent's poll must not wait on a capture that never started.
   const failStart = async (step: string, err: unknown): Promise<void> => {
+    frameStamper?.close();
     if (tdms) await finishCaptureTdms(tdms, output);
     const message = err instanceof Error ? err.message : String(err);
     await frameSource.written();
@@ -1530,6 +1552,15 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
         }
       }
       const tdmsSink = tdms;
+      // LBA-REQ-117: each frame is timed by the grab time ffmpeg lists in the run folder, or by its arrival from the
+      // first grab time that cannot be trusted.
+      const stamper = grabTimes
+        ? new FrameGrabStamper(new FrameGrabTimesReader(path.join(dir, FRAME_GRAB_TIMES_FILE)), {
+          maxAgeMs: frameGrabMaxAgeMs(framePeriodSeconds),
+          onFallback: (state) => output.appendLine(frameClockFallbackLine(state)),
+        })
+        : undefined;
+      frameStamper = stamper;
       const frameRing = new CaptureRing(dir, ringBytes, {
         onError: (error) => {
           output.appendLine(`capture ring: ${error.message}`);
@@ -1538,9 +1569,12 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
         ...(tdmsSink
           ? { onFrameWritten: (packet, bytes, stream) => tdmsSink.offer(packet, bytes, stream), onBacklogChange: () => tdmsSink.updateBacklog() }
           : {}),
+        ...(stamper ? { frameTime: (frameIndex, arrivalEpochMs) => stamper.frameTime(frameIndex, arrivalEpochMs) } : {}),
       });
       ring = frameRing;
-      const ffmpegProcess = spawn(ffmpeg, ffmpegArgs, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      // ffmpeg runs in the run folder, where it writes FRAME_GRAB_TIMES_FILE (LBA-REQ-117); resolveFfmpegCommand has
+      // already made a configured path absolute.
+      const ffmpegProcess = spawn(ffmpeg, ffmpegArgs, { cwd: dir, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       recorder = ffmpegProcess;
       // An ffmpeg that already stopped reading fails the quit request with EPIPE, an 'error' on the stream, not a throw.
       ffmpegProcess.stdin?.on('error', (error) => output.appendLine(`ffmpeg could not be asked to quit (${error.message}); Stop waits for it to close.`));
@@ -1650,6 +1684,8 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
       ring,
       tdms,
       frameSource,
+      frameStamper,
+      arrivalClockReason,
       sampler,
       gpuSampler,
       status,
@@ -1682,6 +1718,8 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   frameSource.watch.start();
   const rate = desktop ? `one frame every ${frameIntervalSeconds} s` : `up to ${maxFps} fps`;
   output.appendLine(`capture started: ${dir} (${captureOwner.source} ${rate}${passthrough.length > 0 ? `, ${passthrough.join(' ')}` : ''} + CPU/RAM/disk; ${desktop ? 'desktop' : 'LabVIEW launching'})${ring ? ` through a ${ringBytes / 1024 ** 2} MiB RAM ring` : ''}`);
+  if (frameStamper?.state().clock === 'recorder') output.appendLine(`frame times: when ffmpeg grabbed each frame, as it lists them in ${path.join(dir, FRAME_GRAB_TIMES_FILE)} (LBA-REQ-117)`);
+  else if (arrivalClockReason) output.appendLine(`frame times: when each frame arrives, because ${arrivalClockReason} (LBA-REQ-117)`);
   // A Stop asked for while starting stops it next (captureLaunchCommand): there is nothing to offer a Stop for.
   if (captureStopRequested) return;
   void vscode.window
@@ -1808,6 +1846,7 @@ async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.
         ringFailure = error;
       }
     }
+    recordFrameClock(cap, output);
     // The frames that did arrive are on the drive; a recorder that failed or never closed still fails the stop,
     // and names its own cause beside a ring failure it may have caused.
     const failures = [recorderStopFailure, ringFailure].filter((failure) => failure !== undefined);
@@ -1829,6 +1868,32 @@ async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.
     writeCaptureSessionState(cap, 'failed', stoppedAt, output);
     await writeCaptureStatusBeacon(context.extensionUri, cap.dir, (b) => b.buildFailedStatus({ runDir: cap.dir, startedAt: cap.startedAt, stoppedAt, error: message, frameSource: cap.frameSource.watch.status() }), output);
     reportUiError(output, 'Assemble LabVIEW capture', err);
+  }
+}
+
+/** LBA-REQ-117: the Output line for a capture whose frames are timed by their arrival from `state.frame` on. */
+function frameClockFallbackLine(state: FrameClockState): string {
+  return `frame times: from frame ${state.frame} on, each frame is timed by its arrival instead of by when ffmpeg grabbed it, because ${state.reason} (LBA-REQ-117)`;
+}
+
+/**
+ * LBA-REQ-117: once every frame has arrived, records in capture-meta.json, which assembly copies into capture.json's
+ * `meta`, what the frame times are (see CaptureFrameClock) and, for arrival times, why and from which frame.
+ */
+function recordFrameClock(cap: ActiveCapture, output: vscode.OutputChannel): void {
+  cap.frameStamper?.close();
+  let clock: Pick<CaptureMetadata, 'frameClock' | 'frameClockReason' | 'frameClockFallbackFrame'>;
+  const state = cap.frameStamper?.state();
+  if (cap.recorderKind === 'gnome-video') clock = { frameClock: 'recording' };
+  else if (state === undefined) clock = { frameClock: 'arrival', frameClockReason: cap.arrivalClockReason };
+  else if (state.clock === 'recorder') clock = { frameClock: 'recorder' };
+  else clock = { frameClock: 'arrival', frameClockReason: state.reason, frameClockFallbackFrame: state.frame };
+  const metaFile = path.join(cap.dir, 'capture-meta.json');
+  try {
+    const meta = JSON.parse(readFileSync(metaFile, 'utf8')) as Record<string, unknown>;
+    writeFileSync(metaFile, `${JSON.stringify({ ...meta, ...clock }, null, 2)}\n`);
+  } catch (error) {
+    output.appendLine(`frame times: capture-meta.json could not record them as ${clock.frameClock} (${error instanceof Error ? error.message : String(error)})`);
   }
 }
 
