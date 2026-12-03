@@ -697,8 +697,8 @@ try {
     writer.append(T(1), goldenPng(1));
     assert.throws(() => writer.append(T(2), goldenPng(2)), /could not be cut back/);
     assert.throws(() => writer.append(T(3), goldenPng(3)), (error) => error.code === 'EIO'
-      && error.message === 'closing images-00001.tdms failed: EIO: i/o error, close; images-00001.tdms is torn, so it and its frames are left out of index.json',
-      'a torn split whose close fails refuses the next frame');
+      && error.message === `closing images-00001.tdms failed: EIO: i/o error, close; images-00001.tdms is torn, so it and its frames are left out of index.json in ${dir}`,
+      'a torn split whose close fails refuses the next frame, naming the series folder');
     writer.append(T(4), goldenPng(4));
     manifest = writer.finish();
     assert.deepEqual([manifest.Frames.map((f) => [f.CaptureMs, basename(f.SplitPath)]), manifest.Splits.map((s) => basename(s.SplitPath)), writer.closeFailure],
@@ -714,17 +714,13 @@ try {
       'a split that holds only its header and whose close fails at finish is reported, and the report says it is left out');
 
     // LBA-REQ-110: a frame whose journal line fails is not committed, even when the journal was created for it: a
-    // writer that committed no other frame writes no index.json (one already in the folder stays as it was) and removes
-    // the journal, which holds no whole line.
+    // writer that committed no other frame writes no index.json and removes the journal, which holds no whole line.
     dir = freshDir();
-    mkdirSync(dir);
-    writeFileSync(join(dir, 'index.json'), 'OTHER');
     ({ io } = scripted({ write: (n) => (n === 4 ? 10 : n === 5 ? eio() : undefined) }));
     writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
     assert.throws(() => writer.append(T(1), goldenPng(1)), /EIO/);
     assert.equal(readFileSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE), 'utf8').length, 10, 'the first frame\'s journal line is cut short');
-    assert.deepEqual([writer.finish(), readFileSync(join(dir, 'index.json'), 'utf8'), readdirSync(dir)],
-      [{ NorthStarPath: '', Frames: [], Splits: [], Hits: [] }, 'OTHER', ['index.json']],
+    assert.deepEqual([writer.finish(), readdirSync(dir)], [{ NorthStarPath: '', Frames: [], Splits: [], Hits: [] }, []],
       'a writer whose only journal line failed commits nothing, writes no index.json and removes its journal');
     dir = freshDir();
     ({ io } = scripted({ write: (n) => (n === 4 ? 10 : n === 5 ? eio() : undefined) }));
@@ -766,8 +762,8 @@ try {
     let writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, capBytes: STREAM_HEADER_RGBA + 2 * SEGMENT_5x3, io });
     writer.append(T(1), goldenPng(1));
     writer.append(T(2), goldenPng(2));
-    assert.throws(() => writer.append(T(3), goldenPng(3)), (error) => error.code === 'EIO' && error.message === keptClose('images-00001.tdms'),
-      'a rollover whose close fails refuses the frame that rolled over');
+    assert.throws(() => writer.append(T(3), goldenPng(3)), (error) => error.code === 'EIO' && error.message === `${keptClose('images-00001.tdms')} in ${dir}`,
+      'a rollover whose close fails refuses the frame that rolled over, naming the series folder: each stream has a split of that name');
     assert.equal(closes.length, 2, 'the index is closed even when closing the split failed');
     assert.match(readFileSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE), 'utf8'), /\{"Split":\{"SplitPath":"[^"]*images-00001\.tdms"/, 'the split is journaled as closed');
     let manifest = writer.finish();
@@ -784,12 +780,15 @@ try {
       [1, 1, keptClose('images-00001.tdms'), 3, true, false], 'a close that fails at finish is kept for the worker to report, and index.json is written');
   }
 
-  // An index.json that cannot be written fails finish, and the journal stays (closed) for recovery to publish later.
-  {
+  // An index.json that cannot be written fails finish, and the journal stays (closed) for recovery to publish later. A
+  // folder already at index.json when the writer is made holds no series, so the writer takes the folder and fails
+  // the same way at finish.
+  for (const before of [false, true]) {
     const dir = freshDir();
+    if (before) mkdirSync(join(dir, 'index.json'), { recursive: true });
     const writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
     writer.append(T(1), goldenPng(1));
-    mkdirSync(join(dir, 'index.json'));
+    if (!before) mkdirSync(join(dir, 'index.json'));
     // Renaming the new index.json over a folder fails with EISDIR on Linux and EPERM on Windows.
     assert.throws(() => writer.finish(), { code: /^(EISDIR|EPERM)$/ }, 'finish throws when index.json cannot be written');
     assert.ok(existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), 'and keeps the journal');
@@ -880,27 +879,30 @@ try {
   const filesOf = (dir) => Object.fromEntries(readdirSync(dir).sort().map((name) => [name, name === 'index.json' ? 'manifest' : sha(readFileSync(join(dir, name)))]));
   const splitNames = (manifest) => JSON.parse(JSON.stringify(manifest, (key, value) => (key === 'SplitPath' ? basename(value) : value)));
 
-  // LBA-REQ-110: a writer that finds a name taken before it journaled a frame writes no index.json, so a series
-  // already in the folder stays as it was: a finished one is still read, an unfinished one still recovered. One that
-  // journaled a frame first still publishes its own frames.
+  // LBA-REQ-110: a folder that already holds index.json holds another series, published there: a writer refuses it
+  // (TDMS_VERIFY) before it writes a frame, so that series stays as it was and is still read. A writer that finds a
+  // name taken before it journaled a frame writes no index.json, so an unfinished series already in the folder is
+  // still recovered. One that journaled a frame first still publishes its own frames.
   {
     let dir = freshDir();
     const first = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
     first.append(T(1), goldenPng(1));
     const published = first.finish();
     const text = readFileSync(join(dir, 'index.json'), 'utf8');
-    let second = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
-    assert.throws(() => second.append(T(2), goldenPng(2)), { code: 'EEXIST' });
-    assert.throws(() => second.finish(), { message: `index.json is not written: images-00001.tdms was already in ${dir}, so no frame of this series was committed and the folder is left as it was` },
-      'a writer whose first split was already in the folder does not publish');
-    assert.deepEqual([readFileSync(join(dir, 'index.json'), 'utf8'), await tdmsMod.readTdmsManifest(dir)], [text, published], 'and the finished series there is still read as it was');
+    const files = filesOf(dir);
+    assert.throws(() => new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 }), (error) => error instanceof tdmsMod.TdmsVerifyError && error.code === 'TDMS_VERIFY'
+      && error.message === `${dir} already holds index.json, so another series was written there: TDMS writes no frame into it and leaves it as it is`,
+      'a writer does not start in a folder that holds a published series');
+    assert.deepEqual([filesOf(dir), readFileSync(join(dir, 'index.json'), 'utf8'), await tdmsMod.readTdmsManifest(dir)], [files, text, published],
+      'and the finished series there is still read as it was');
 
     dir = freshDir();
     const died = dying(dir);
     for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
-    second = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
+    const second = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
     assert.throws(() => second.append(T(6), goldenPng(1)), { code: 'EEXIST' });
-    assert.throws(() => second.finish(), /^Error: index\.json is not written: images-00001\.tdms was already in /);
+    assert.throws(() => second.finish(), { message: `index.json is not written: images-00001.tdms was already in ${dir}, so no frame of this series was committed and the folder is left as it was` },
+      'a writer whose first split was already in the folder does not publish');
     assert.equal(existsSync(join(dir, 'index.json')), false, 'no index.json hides the unfinished series\' journal');
     const recovered = await tdmsMod.recoverTdmsSeries(dir);
     died.release();
@@ -917,32 +919,27 @@ try {
   }
 
   // LBA-REQ-110: a writer that committed no frame, because its first frame failed the split cap or the free-space check
-  // before any file was opened, returns an empty manifest and writes no index.json: a finished series in the folder is
-  // still read as it was, and an unfinished one still recovered.
+  // before any file was opened, returns an empty manifest and writes no index.json: an unfinished series in the folder
+  // is still recovered.
   {
     const empty = { NorthStarPath: '', Frames: [], Splits: [], Hits: [] };
-    let dir = freshDir();
-    const first = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 });
-    first.append(T(1), goldenPng(1));
-    const published = first.finish();
-    const text = readFileSync(join(dir, 'index.json'), 'utf8');
-    const capped = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, capBytes: STREAM_HEADER_RGBA });
-    assert.throws(() => capped.append(T(2), goldenPng(2)), /split cap$/);
-    assert.deepEqual(capped.finish(), empty, 'a writer whose first frame exceeds the split cap commits nothing');
-    assert.deepEqual([readFileSync(join(dir, 'index.json'), 'utf8'), await tdmsMod.readTdmsManifest(dir)], [text, published], 'and leaves the finished series\' index.json as it was');
+    for (const [why, options, refused] of [
+      ['exceeds the split cap', { capBytes: STREAM_HEADER_RGBA }, /split cap$/],
+      ['fails the free-space check', { minFreeBytes: 1000, freeBytes: () => 0 }, { code: 'TDMS_LOW_SPACE' }],
+    ]) {
+      const dir = freshDir();
+      const died = dying(dir);
+      for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+      const writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, ...options });
+      assert.throws(() => writer.append(T(6), goldenPng(1)), refused);
+      assert.deepEqual(writer.finish(), empty, `a writer whose first frame ${why} commits nothing`);
+      assert.equal(existsSync(join(dir, 'index.json')), false, 'no index.json hides the unfinished series\' journal');
+      const recovered = await tdmsMod.recoverTdmsSeries(dir);
+      died.release();
+      assert.deepEqual(recovered.Frames.map((f) => f.CaptureMs), fiveFrames.map(([ms]) => ms), 'and recovery still replays it');
+    }
 
-    dir = freshDir();
-    const died = dying(dir);
-    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
-    const full = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, minFreeBytes: 1000, freeBytes: () => 0 });
-    assert.throws(() => full.append(T(6), goldenPng(1)), { code: 'TDMS_LOW_SPACE' });
-    assert.deepEqual(full.finish(), empty, 'a writer whose first frame fails the free-space check commits nothing');
-    assert.equal(existsSync(join(dir, 'index.json')), false, 'no index.json hides the unfinished series\' journal');
-    const recovered = await tdmsMod.recoverTdmsSeries(dir);
-    died.release();
-    assert.deepEqual(recovered.Frames.map((f) => f.CaptureMs), fiveFrames.map(([ms]) => ms), 'and recovery still replays it');
-
-    dir = freshDir();
+    const dir = freshDir();
     assert.deepEqual(new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3 }).finish(), empty);
     assert.deepEqual(readdirSync(dir), [], 'a writer given no frame leaves its folder empty');
   }
@@ -1102,14 +1099,29 @@ try {
     {
       // LBA-REQ-110: once index.json is in place the series is recovered. A removal that fails after it ends the clean-up
       // there: recovery returns the manifest published, the journal and the split left out stay, and a later recovery
-      // returns that index.json as it is.
+      // replays the journal kept and publishes the same series, then removes them.
       dir = leftOut();
       const expected = await tdmsMod.recoverTdmsSeries(leftOut());
       recovered = await failing('rm', join(dir, 'images-00001.tdms'), () => tdmsMod.recoverTdmsSeries(dir));
       assert.deepEqual([JSON.parse(JSON.stringify(recovered)).Frames.map((f) => f.CaptureMs), existsSync(join(dir, 'index.json')), existsSync(join(dir, 'images-00001.tdms')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))],
         [[T(3), T(4), T(5)], true, true, true], 'a removal that fails once index.json is in place does not fail recovery');
       assert.deepEqual(expected.Frames.map((f) => f.CaptureMs), [T(3), T(4), T(5)]);
-      assert.deepEqual(await tdmsMod.recoverTdmsSeries(dir), JSON.parse(JSON.stringify(recovered)), 'and a later recovery returns that index.json as it is');
+      assert.deepEqual([await tdmsMod.recoverTdmsSeries(dir), existsSync(join(dir, 'images-00001.tdms')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))],
+        [recovered, false, false], 'and a later recovery replays the journal kept, publishes the same series and removes what is left out');
+    }
+    {
+      // LBA-REQ-110: a journal is what the series' writer committed, so recovery replays it even beside a whole
+      // index.json, which an earlier series, or this one before it journaled more frames, could have published: the
+      // series recovered holds every frame journaled, not only those that index.json names.
+      const d = unfinished();
+      const full = JSON.parse(JSON.stringify(await tdmsMod.recoverTdmsSeries(unfinished())));
+      const inD = (entry) => ({ ...entry, SplitPath: join(d, basename(entry.SplitPath)) });
+      const older = { ...full, Frames: full.Frames.slice(0, 1).map(inD), Splits: full.Splits.slice(0, 1).map(inD) };
+      writeFileSync(join(d, 'index.json'), JSON.stringify(older));
+      assert.deepEqual((await tdmsMod.readTdmsManifest(d))?.Frames.length, 1, 'the older index.json is whole');
+      recovered = await tdmsMod.recoverTdmsSeries(d);
+      assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), JSON.parse(readFileSync(join(d, 'index.json'), 'utf8')).Frames.length, existsSync(join(d, tdmsMod.TDMS_JOURNAL_FILE))],
+        [full.Frames.map((f) => f.CaptureMs), full.Frames.length, false], 'a whole index.json beside a journal is replaced by the series the journal holds');
     }
     for (const [method, name] of [
       ['lstat', 'images-00001.tdms'], ['lstat', 'images-00001.tdms_index'], ['lstat', 'images-00003.tdms'], ['open', 'images-00003.tdms'],
@@ -1502,17 +1514,18 @@ try {
     died.release();
     assert.deepEqual(filesOf(dir), before, 'a stopped recovery changes no file and keeps the journal');
 
-    // Stop is checked again before every read and every change, not only before the first one: the folder listing,
-    // index.json and the journal, each lstat, open and read-back chunk, and each cut, removal and write is preceded by
-    // its own check, and a stop at the last check keeps the journal next to the index.json written.
+    // Stop is checked again before every read and every change, not only before the first one: the series folder and
+    // the tdms folder it is in, the folder listing, the journal and index.json, each lstat, open and read-back chunk, and
+    // each cut, removal and write is preceded by its own check, each change after both folders are checked again to be
+    // still the ones recovery began in, and a stop at the last check keeps the journal next to the index.json written.
     const traced = async (d, stopAt = Infinity) => {
       const log = [];
       const real = { readdir: fsp.readdir, readFile: fsp.readFile, lstat: fsp.lstat, open: fsp.open, rm: fsp.rm, writeFile: fsp.writeFile, rename: fsp.rename };
       for (const method of Object.keys(real)) {
         fsp[method] = (target, ...rest) => {
           // index.json is written to a file of a new name each time.
-          const name = String(target) === d ? '.' : basename(String(target)).replace(/^index\.json\.\d+\.[0-9a-f]{12}\.tmp$/, 'index.json.tmp');
-          const ours = String(target).startsWith(d);
+          const name = String(target) === d ? '.' : String(target) === dirname(d) ? '..' : basename(String(target)).replace(/^index\.json\.\d+\.[0-9a-f]{12}\.tmp$/, 'index.json.tmp');
+          const ours = String(target).startsWith(d) || name === '..';
           if (ours) log.push(`${method} ${name}`);
           const result = real[method].call(fsp, target, ...rest);
           // A cut, and the temporary index.json's write and sync, go through the handle opened on the file.
@@ -1536,17 +1549,20 @@ try {
       }
     };
     const whole = await traced(leftOut());
+    // Before each change on the drive, both folders are checked again, each after a stop check, then a last stop check.
+    const recheck = ['check', 'lstat .', 'check', 'lstat ..', 'check'];
     assert.deepEqual(whole.log, [
-      'check', 'lstat .', 'check', 'readdir .', 'check', 'lstat index.json',
+      'check', 'lstat .', 'check', 'lstat ..', 'check', 'readdir .',
       'check', `lstat ${tdmsMod.TDMS_JOURNAL_FILE}`, 'check', `open ${tdmsMod.TDMS_JOURNAL_FILE}`, 'check', `stat ${tdmsMod.TDMS_JOURNAL_FILE}`, 'check', `read ${tdmsMod.TDMS_JOURNAL_FILE}`, 'check', `read ${tdmsMod.TDMS_JOURNAL_FILE}`,
       'check', 'lstat images-00001.tdms', 'check', 'lstat images-00001.tdms_index', 'check', 'lstat images-00002.tdms', 'check', 'lstat images-00002.tdms_index',
       'check', 'lstat images-00003.tdms', 'check', 'open images-00003.tdms', 'check', 'stat images-00003.tdms',
       'check', 'lstat images-00003.tdms_index', 'check', 'open images-00003.tdms_index', 'check', 'stat images-00003.tdms_index',
-      'check', 'read images-00003.tdms', 'check', 'truncate images-00003.tdms', 'check', 'truncate images-00003.tdms_index',
-      'check', 'open index.json.tmp', 'check', 'write index.json.tmp', 'check', 'sync index.json.tmp', 'check', 'rename index.json.tmp',
-      'check', 'rm images-00001.tdms', 'check', `rm ${tdmsMod.TDMS_JOURNAL_FILE}`,
-    ], 'every read and change on the drive is preceded by its own stop check, the folder\'s own check, the journal\'s check, open, check through the handle and each read of a chunk (the last finds its end), the one read-back chunk and the temporary index.json\'s write and sync too; index.json is written to a new file and renamed into place before a split file left out is removed, and before the journal goes; images-00004.tdms, never journaled, is not removed');
-    // A stop at each of the first four checks ends recovery before the folder is checked or listed, or index.json or the journal is read.
+      'check', 'read images-00003.tdms', ...recheck, 'truncate images-00003.tdms', ...recheck, 'truncate images-00003.tdms_index',
+      ...recheck, 'open index.json.tmp', 'check', 'write index.json.tmp', 'check', 'sync index.json.tmp', ...recheck, 'rename index.json.tmp',
+      ...recheck, 'rm images-00001.tdms', ...recheck, `rm ${tdmsMod.TDMS_JOURNAL_FILE}`,
+    ], 'every read and change on the drive is preceded by its own stop check: the series folder\'s and the tdms folder\'s checks, the journal\'s check, open, check through the handle and each read of a chunk (the last finds its end), the one read-back chunk and the temporary index.json\'s write and sync too; with a journal, index.json is not read; each cut, the temporary index.json, its rename and each removal wait until both folders are checked again; index.json is written to a new file and renamed into place before a split file left out is removed, and before the journal goes; images-00004.tdms, never journaled, is not removed');
+    // A stop at each of the first four checks ends recovery before the series folder or the tdms folder is checked, the
+    // folder is listed or the journal is read.
     for (const stopAt of [1, 2, 3, 4]) {
       dir = unfinished();
       const untouched = filesOf(dir);
@@ -1555,9 +1571,9 @@ try {
         `a stop at check ${stopAt} ends recovery before its read, and no file is changed`);
     }
     {
-      // LBA-REQ-110: a published series is returned as it is: its index.json is checked, opened, checked again through
-      // the handle and read through it a chunk at a time, each after its own stop check, and a stop at any of them,
-      // between two chunks too, ends recovery there.
+      // LBA-REQ-110: a published series with no journal is returned as it is: its index.json is checked, opened, checked
+      // again through the handle and read through it a chunk at a time, each after its own stop check, and a stop at any
+      // of them, between two chunks too, ends recovery there.
       const d = freshDir();
       const w = new tdmsMod.TdmsSeriesWriter(d, { stream: RGBA_5x3 });
       w.append(T(1), goldenPng(1));
@@ -1565,10 +1581,11 @@ try {
       const untouched = filesOf(d);
       const published = await traced(d);
       assert.deepEqual([published.log, published.result], [
-        ['check', 'lstat .', 'check', 'readdir .', 'check', 'lstat index.json', 'check', 'open index.json', 'check', 'stat index.json', 'check', 'read index.json', 'check', 'read index.json'],
+        ['check', 'lstat .', 'check', 'lstat ..', 'check', 'readdir .', 'check', `lstat ${tdmsMod.TDMS_JOURNAL_FILE}`,
+          'check', 'lstat index.json', 'check', 'open index.json', 'check', 'stat index.json', 'check', 'read index.json', 'check', 'read index.json'],
         JSON.parse(JSON.stringify(manifest)),
-      ], 'a published index.json is read through a handle checked to be the file checked, each step after a stop check');
-      for (let stopAt = 2; stopAt <= 7; stopAt += 1) {
+      ], 'a published index.json is read, once no journal is found, through a handle checked to be the file checked, each step after a stop check');
+      for (let stopAt = 2; stopAt <= 9; stopAt += 1) {
         const stopped = await traced(d, stopAt);
         assert.deepEqual([stopped.result.message, stopped.log, filesOf(d)], ['recovery stopped', published.log.slice(0, 2 * stopAt - 1), untouched],
           `a stop at check ${stopAt} ends the reading of a published index.json there, and no file is changed`);
@@ -1582,19 +1599,19 @@ try {
     const pruneStop = await traced(dir, whole.log.slice(0, whole.log.indexOf('rm images-00001.tdms')).filter((entry) => entry === 'check').length);
     assert.deepEqual([pruneStop.result.Frames?.length, existsSync(join(dir, 'index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), existsSync(join(dir, 'images-00001.tdms'))],
       [whole.result.Frames.length, true, true, true], 'a stop before a split file left out is removed ends the clean-up there, and the manifest published is returned');
-    // A stop before index.json is renamed into place removes the file it was written to: no index.json, the journal
-    // stays, and no split file is removed.
+    // A stop before index.json is renamed into place removes the file it was written to, once both folders are checked
+    // to be still the ones recovery began in: no index.json, the journal stays, and no split file is removed.
     dir = unfinished();
     const renameStop = await traced(dir, whole.log.slice(0, whole.log.indexOf('rename index.json.tmp')).filter((entry) => entry === 'check').length);
-    assert.deepEqual([renameStop.result.message, renameStop.log.slice(-3), readdirSync(dir).filter((name) => name.startsWith('index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), existsSync(join(dir, 'images-00004.tdms'))],
-      ['recovery stopped', ['sync index.json.tmp', 'check', 'rm index.json.tmp'], [], true, true], 'a stop before index.json is renamed into place removes the file it was written to, leaves no index.json, keeps the journal and removes no split file');
+    assert.deepEqual([renameStop.result.message, renameStop.log.slice(-4), readdirSync(dir).filter((name) => name.startsWith('index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), existsSync(join(dir, 'images-00004.tdms'))],
+      ['recovery stopped', ['check', 'lstat .', 'lstat ..', 'rm index.json.tmp'], [], true, true], 'a stop before index.json is renamed into place removes the file it was written to, leaves no index.json, keeps the journal and removes no split file');
     // LBA-REQ-110: a deadline that passes while the temporary index.json is being opened, or written, stops recovery
     // before it writes the manifest, or syncs it: the file is removed and the journal stays.
     for (const [step, next] of [['open', 'write index.json.tmp'], ['write', 'sync index.json.tmp']]) {
       dir = unfinished();
       const stopped = await traced(dir, whole.log.slice(0, whole.log.indexOf(next)).filter((entry) => entry === 'check').length);
-      assert.deepEqual([stopped.result.message, stopped.log.slice(-3), readdirSync(dir).filter((name) => name.startsWith('index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), existsSync(join(dir, 'images-00004.tdms'))],
-        ['recovery stopped', [`${step} index.json.tmp`, 'check', 'rm index.json.tmp'], [], true, true], `a stop while the temporary index.json was being ${step === 'open' ? 'opened writes nothing to it' : 'written does not sync it'}; it is removed and the journal stays`);
+      assert.deepEqual([stopped.result.message, stopped.log.slice(-5), readdirSync(dir).filter((name) => name.startsWith('index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE)), existsSync(join(dir, 'images-00004.tdms'))],
+        ['recovery stopped', [`${step} index.json.tmp`, 'check', 'lstat .', 'lstat ..', 'rm index.json.tmp'], [], true, true], `a stop while the temporary index.json was being ${step === 'open' ? 'opened writes nothing to it' : 'written does not sync it'}; it is removed and the journal stays`);
     }
     dir = unfinished();
     const kept = filesOf(dir);
@@ -1758,6 +1775,19 @@ try {
     let stops = 0;
     await assert.rejects(tdmsMod.recoverTdmsSeries(linked, () => (stops += 1) > 1), isNotOwn(linked));
     assert.equal(stops, 1, 'recovery checks the time once before it checks the folder');
+    // The series folder found through a tdms folder that is a junction is a folder of its own: the tdms folder's check
+    // refuses it, after a stop check of its own, before anything is read.
+    const realParent = freshDir();
+    const inParent = dying(join(realParent, 'stream-0-5x3'));
+    inParent.writer.append(...fiveFrames[0]);
+    inParent.release();
+    const parentBefore = filesOf(join(realParent, 'stream-0-5x3'));
+    const linkedParent = freshDir();
+    symlinkSync(realParent, linkedParent, 'junction');
+    const throughParent = join(linkedParent, 'stream-0-5x3');
+    stops = 0;
+    await assert.rejects(tdmsMod.recoverTdmsSeries(throughParent, () => (stops += 1) > 2), isNotOwn(linkedParent), 'recovery does not read or change a series in a linked tdms folder');
+    assert.deepEqual([stops, filesOf(join(realParent, 'stream-0-5x3'))], [2, parentBefore], 'recovery checks the time before each folder\'s check, and changes no file behind the link');
     const file = freshDir();
     writeFileSync(file, '');
     await assert.rejects(tdmsMod.recoverTdmsSeries(file), isNotOwn(file), 'nor recovers a file');
@@ -1841,6 +1871,29 @@ try {
     assert.deepEqual([posts[0].ok, posts[0].code, posts[0].error, posts[1].error, readdirSync(tdmsDir), readdirSync(`${tdmsDir}-moved`)],
       [false, 'TDMS_VERIFY', swappedMessage(tdmsDir), swappedMessage(tdmsDir), [], []],
       'a worker whose tdms folder was replaced since it was made stops TDMS at the next stream and makes no folder in it');
+    // A series folder found replaced when the worker publishes it is a check that failed: the finish reply keeps its
+    // TDMS_VERIFY code. Its journal is still open there, and Windows moves no folder holding an open file, so lstat
+    // finds another folder at its name instead.
+    {
+      const finishDir = freshDir();
+      const finishPosts = [];
+      const finishHandle = workerMod.createTdmsWorkerHandler({ dir: finishDir }, (message) => finishPosts.push(message));
+      finishHandle({ type: 'frame', captureMs: 1000, png: goldenPng(1), stream: { ...RGBA_5x3, stream: 0 } });
+      const seriesDir = join(finishDir, 'stream-0-5x3');
+      const elsewhere = freshDir();
+      mkdirSync(elsewhere);
+      const realLstat = fsCjs.lstatSync;
+      fsCjs.lstatSync = (target, ...rest) => realLstat(target === seriesDir ? elsewhere : target, ...rest);
+      try {
+        finishHandle({ type: 'finish' });
+      } finally {
+        fsCjs.lstatSync = realLstat;
+      }
+      const finished = finishPosts[1];
+      assert.deepEqual([finished.error, finished.code, finished.unpublished, readdirSync(seriesDir).includes('index.json')],
+        [swappedMessage(seriesDir), 'TDMS_VERIFY', [{ dir: seriesDir, error: swappedMessage(seriesDir) }], false],
+        'a series folder found replaced at finish is not published, and the reply keeps the check\'s TDMS_VERIFY code');
+    }
     // Replaced while the stream's folder is made: the writer refuses the folder it made there, which stays empty.
     const racedDir = freshDir();
     const raced = tdmsMod.makeOwnFolderSync(racedDir);
@@ -1927,6 +1980,92 @@ try {
     }
     assert.deepEqual([published.Frames.length, readdirSync(`${series.d}-moved`), readFileSync(join(series.d, tdmsMod.TDMS_JOURNAL_FILE), 'utf8')],
       [1, ['index.json'], 'another journal'], 'replaced once index.json is in place: the series is published, and the journal at the name is not removed');
+
+    // LBA-REQ-110: a tdms folder moved away and replaced by a junction to it still leads to the series folder made,
+    // which lstat finds unchanged through it: the tdms folder's own check refuses it, before the first file and before
+    // index.json, so nothing is created or published through the junction.
+    const relink = (d) => {
+      renameSync(d, `${d}-moved`);
+      symlinkSync(`${d}-moved`, d, 'junction');
+    };
+    for (const before of [true, false]) {
+      const tdmsRoot = freshDir();
+      const parent = tdmsMod.makeOwnFolderSync(tdmsRoot);
+      const seriesDir = join(tdmsRoot, 'stream-0-5x3');
+      ram = inRam();
+      writer = new tdmsMod.TdmsSeriesWriter(seriesDir, { stream: RGBA_5x3, io: ram.io, parent });
+      if (before) {
+        relink(tdmsRoot);
+        assert.throws(() => writer.append(T(1), goldenPng(1)), isSwapped(tdmsRoot));
+        assert.deepEqual([ram.opened, writer.finish()], [[], noSeries], 'no file is created in a series folder whose tdms folder is now a junction to it');
+      } else {
+        writer.append(T(1), goldenPng(1));
+        relink(tdmsRoot);
+        assert.throws(() => writer.finish(), isSwapped(tdmsRoot));
+        assert.deepEqual(readdirSync(join(`${tdmsRoot}-moved`, 'stream-0-5x3')), [], 'no index.json is published through a tdms folder that is now a junction to it');
+      }
+    }
+
+    // LBA-REQ-110: recovery keeps the series folder and the tdms folder it is in as it found them, and checks both again
+    // before each change: one moved away and replaced by a junction to it since gets no index.json, no removal and no
+    // clean-up of the temporary index.json through it (TDMS_VERIFY), even once index.json is in place.
+    const recoverySwapped = (d) => `${d} is no longer the folder recovery began in (it was moved, or another folder, a link or a junction is at its name), so recovery changes, publishes and removes nothing more there`;
+    const isRecoverySwapped = (d) => (error) => error instanceof tdmsMod.TdmsVerifyError && error.code === 'TDMS_VERIFY' && error.message === recoverySwapped(d);
+    const journaledSeries = (d) => {
+      const died = dying(d);
+      for (const [ms, png] of fiveFrames.slice(0, 2)) died.writer.append(ms, png);
+      died.release();
+      return d;
+    };
+    // A real folder at the name: lstat finds a folder, so only its identity tells it from the one recovery began in.
+    const replace = (d) => {
+      renameSync(d, `${d}-moved`);
+      mkdirSync(d);
+    };
+    // Swaps `moved` (relink by default) once the temporary index.json is written and closed, or once index.json is
+    // renamed into place.
+    const relinkAfter = async (step, moved, run, swap = relink) => {
+      const real = { open: fsp.open, rename: fsp.rename };
+      if (step === 'temp') {
+        fsp.open = async (target, ...rest) => {
+          const handle = await real.open.call(fsp, target, ...rest);
+          if (!/^index\.json\.\d+\.[0-9a-f]{12}\.tmp$/.test(basename(String(target)))) return handle;
+          fsp.open = real.open;
+          const close = handle.close.bind(handle);
+          handle.close = async () => {
+            await close();
+            swap(moved);
+          };
+          return handle;
+        };
+      } else {
+        fsp.rename = async (...args) => {
+          fsp.rename = real.rename;
+          await real.rename.call(fsp, ...args);
+          swap(moved);
+        };
+      }
+      try {
+        return await run();
+      } finally {
+        Object.assign(fsp, real);
+      }
+    };
+    const indexNames = (d) => readdirSync(d).filter((name) => name.startsWith('index.json')).map((name) => name.replace(/^index\.json\.\d+\.[0-9a-f]{12}\.tmp$/, 'index.json.tmp'));
+    for (const [which, step, swap] of [['series', 'temp', relink], ['tdms', 'temp', relink], ['series', 'rename', relink], ['series', 'temp', replace]]) {
+      const tdmsRoot = freshDir();
+      const seriesDir = journaledSeries(join(tdmsRoot, 'stream-0-5x3'));
+      const moved = which === 'series' ? seriesDir : tdmsRoot;
+      const by = swap === relink ? 'a junction' : 'another folder';
+      await relinkAfter(step, moved, () => assert.rejects(tdmsMod.recoverTdmsSeries(seriesDir), isRecoverySwapped(moved),
+        `a ${which} folder replaced by ${by} ${step === 'temp' ? 'before index.json is renamed into place' : 'once index.json is in place'} stops recovery`), swap);
+      const at = which === 'series' ? `${seriesDir}-moved` : join(`${tdmsRoot}-moved`, 'stream-0-5x3');
+      assert.deepEqual([indexNames(at), existsSync(join(at, tdmsMod.TDMS_JOURNAL_FILE))], [step === 'temp' ? ['index.json.tmp'] : ['index.json'], true],
+        step === 'temp'
+          ? `with the ${which} folder replaced by ${by}, index.json is not renamed into place and its temporary file is not removed`
+          : `with the series folder replaced by ${by}, the journal is not removed once index.json is in place`);
+      if (swap === replace) assert.deepEqual(readdirSync(seriesDir), [], 'nothing is written into the folder now at the series folder\'s name');
+    }
   }
 
   // ---- Worker message handler: one series per stream (LBA-REQ-111) ----
@@ -2224,6 +2363,19 @@ try {
       'a failure at finish is recorded without the during-capture warning');
     assert.deepEqual(summary.unpublished, [{ dir: 'x', error: 'EACCES: index.json' }], 'the series left unpublished are in the summary');
     assert.deepEqual(JSON.parse(readFileSync(join(runDir, 'tdms.json'), 'utf8')).unpublished, summary.unpublished, 'and in tdms.json');
+  }
+  // LBA-REQ-110: a check that failed while finishing (a folder replaced since it was made) keeps its code; a reply with
+  // any other code is a finish failure.
+  for (const [code, expected] of [['TDMS_VERIFY', 'TDMS_VERIFY'], ['EACCES', 'TDMS_FINISH']]) {
+    const runDir = freshDir();
+    mkdirSync(runDir);
+    const { state, factory } = fakeBackend();
+    const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory });
+    const finishing = sink.finish();
+    state.reply({ type: 'finished', splits: 0, unpublished: [{ dir: 'x', error: 'swapped' }], error: 'swapped', code });
+    const summary = await finishing;
+    assert.deepEqual([summary.stopped, summary.stoppedCode, JSON.parse(readFileSync(join(runDir, 'tdms.json'), 'utf8')).stoppedCode], ['swapped', expected, expected],
+      `a finish that failed with ${code} is ${expected} in the summary and in tdms.json`);
   }
   {
     const runDir = freshDir();

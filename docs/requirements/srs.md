@@ -3500,7 +3500,13 @@ progressively.
     the frame (`EEXIST`), is never written through, truncated or removed, and only files the writer created
     are removed. A writer that met such a file before it journaled a frame publishes nothing: its finish
     fails without writing `index.json`, naming the file, so a series already in the folder keeps its
-    `index.json` or its journal. A writer that committed no frame for another reason (its first frame failed
+    `index.json` or its journal. A series folder that already holds a file or a link at `index.json` (another
+    series was published there) is refused when its writer is made (`TDMS_VERIFY`), before any file is created
+    in it: no frame goes into it and it is left as it is, since a journal written beside that `index.json` would
+    have recovery rebuild a series in its place, and a writer that committed no frame would leave Stop and
+    recovery to report that series as this one's. A folder at `index.json` holds no series and is not refused:
+    the frames are journaled, and finish, which cannot rename `index.json` over a folder (`EISDIR` or
+    `EPERM`), fails with the journal kept, so the series is reported unpublished. A writer that committed no frame for another reason (its first frame failed
     the split cap or the free-space check before any file was opened, or its journal line could not be written
     whole, or it was given none) writes no `index.json` either: its finish returns an empty series, so it
     neither replaces another series' `index.json` nor hides that series' journal from recovery, and removes
@@ -3510,8 +3516,9 @@ progressively.
     refuses the frame that rolled over (TDMS stops), and a close that fails at finish is reported, saying
     that the split stays in `index.json` because its frames were synced and read back. A split left out
     (torn, or holding no frame) whose close fails is reported the same way, saying that the split is left
-    out, and a torn split whose close fails refuses the next frame, as a rollover does; the Output channel
-    prints each report as the writer words it.
+    out, and a torn split whose close fails refuses the next frame, as a rollover does; each refusal names the
+    series folder, as every stream's splits have the same names, and the Output channel prints each report as
+    the writer words it.
   - Once a frame counts, the writer appends its `index.json` entry and the lengths of both files as a line of
     `index.journal.jsonl` in the series folder, and a frame whose line cannot be written is rolled back like a
     failed write; a split that closes adds its `index.json` entry. Finish writes `index.json`, then removes the
@@ -3520,8 +3527,12 @@ progressively.
     and the file it names is never written, and a write that fails leaves `index.json` as it was and removes its
     temporary file; when `index.json` cannot be written, the journal stays for a later recovery and Stop lists the
     stream's folder and error in `tdms.json` (`unpublished`, also when TDMS had already stopped) and the
-    Output channel. A series with no whole `index.json` of its own (its worker died) is recovered from its
-    journal (`recoverTdmsSeries`); an `index.json` is the series' own only when it is a regular file with one
+    Output channel. A series whose worker died is recovered (`recoverTdmsSeries`) from its journal when the
+    journal is there, even beside a whole `index.json` (one published before its writer or recovery could
+    remove the journal, or another series'), which is then neither read nor taken, only replaced by the series
+    rebuilt; a folder at `index.json`, which can be neither read nor replaced, fails that recovery (`EISDIR`)
+    before any file is changed. With no journal, no frame was journaled since the series was published, and a
+    whole `index.json` of the series' own is returned as it is; an `index.json` is the series' own only when it is a regular file with one
     link, read without following a link through a handle checked to be the file checked, so a hard or
     symbolic link (to another series' `index.json`) or a file replaced while it is opened is not taken, nor
     is one with a frame or split entry that lacks a field of the journal's records (below), nor one with a
@@ -3548,7 +3559,8 @@ progressively.
     are not kept and the temporary `index.json` files an earlier write of this process left removed, then
     the journal (a split file the journal does not name, which the writer may never have created, and
     another process's temporary file are not proven the series' own and stay); a stop or a failed removal ends that
-    clean-up, and the recovered series is still returned (a later recovery returns its `index.json` as it is).
+    clean-up, and the recovered series is still returned (a later recovery replays the journal kept and
+    publishes the same series), while a folder replaced meanwhile (below) fails recovery even then.
     Only a split
     file that is missing, of another size or that fails these checks is left out: any other failure to read the
     journal, `index.json` or a split, or to change a file (EIO, EACCES), before `index.json` is in place fails
@@ -3562,13 +3574,19 @@ progressively.
     folder), or a file, stops TDMS at the first frame (`TDMS_VERIFY`) and nothing is written through it.
     Each keeps the identity `lstat` gave it (device and inode), and a folder moved away and replaced since,
     by another folder, a link or a junction at its name or a parent's, stops TDMS (`TDMS_VERIFY`): the `tdms`
-    folder is checked again before and after each stream's folder is made in it, and a series folder before
-    and after each file is created in it, before `index.json` is published (before its temporary file is
-    created, after it is opened, before it is renamed into place and before it is removed) and before any
-    file is removed from it. Through a folder replaced, nothing is written, published or removed, at most an
-    empty file or folder is made, and a file created there is closed unwritten.
-    Recovery checks the series folder the same way before it reads anything, and fails (`TDMS_VERIFY`) on a
-    link, a junction or a file.
+    folder is checked again before and after each stream's folder is made in it, and a series folder and the
+    `tdms` folder it is in before and after each file is created in it, before `index.json` is published
+    (before its temporary file is created, after it is opened, before it is renamed into place and before it
+    is removed) and before any file is removed from it: a `tdms` folder moved away and replaced by a junction
+    to it still leads to the series folder, which `lstat` finds unchanged through it, so the `tdms` folder's
+    own check is what refuses it. Through a folder replaced, nothing is written, published or removed, at most
+    an empty file or folder is made, and a file created there is closed unwritten.
+    Recovery checks the series folder and the `tdms` folder it is in the same way before it reads anything,
+    and fails (`TDMS_VERIFY`) on a link, a junction or a file. It keeps both folders' identity and checks both
+    again before each change it makes (each cut, the temporary `index.json`'s creation and its rename into
+    place, each removal, and the removal of that temporary file after a failed write): one moved away and
+    replaced since, by another folder, a link or a junction, fails recovery (`TDMS_VERIFY`), and nothing more
+    is changed there, the temporary file and the journal included, also once `index.json` is in place.
     Split files are checked with `lstat`, never through a link, and an open split and its index are read back
     and cut through handles on the files checked (opened without following a link where the platform can, and
     checked to be the file seen): a split file that is a link or has another name is left out with its frames,
@@ -3576,9 +3594,11 @@ progressively.
     are read 64 KiB at a time (`TDMS_TEXT_CHUNK_BYTES`), and each journal line is replayed as the chunk that
     ends it is read, so the journal is never held whole and is read no further than its first line that is
     not a record. Recovery checks whether it was
-    stopped before each read (the check of the series folder, listing the folder, the check, open, check of the
-    opened file and each chunk read of `index.json` and of the journal, each `lstat`, open, check of an opened split and read-back chunk) and
-    each cut, removal and write (the temporary `index.json`'s open, write, fsync and rename included), and
+    stopped before each read (the checks of the series folder and the `tdms` folder, listing the folder, the
+    check, open, check of the opened file and each chunk read of `index.json` and of the journal, the `lstat`
+    of `index.json` beside a journal, each `lstat`, open, check of an opened split and read-back chunk) and
+    before each check of the two folders ahead of a change and each cut, removal and write (the temporary
+    `index.json`'s open, write, fsync and rename included), and
     after every 1,024 journal records it replays (`TDMS_REPLAY_BATCH`), once it has let timers run, so that a
     day-long journal neither blocks the extension host nor outlives the deadline. A stopped recovery reads
     no further and leaves the journal for a later one.
@@ -3611,6 +3631,9 @@ progressively.
     error (`closeFailures`, also when TDMS had already stopped for another reason; each such split stays in
     its `index.json`), and why and with which code TDMS stopped, or
     null). The frames written, bytes, splits and capture times are those the streams' `index.json` files hold.
+    A finish the worker cannot complete stops TDMS with its first failure, as `TDMS_VERIFY` when that is a
+    check that failed (a series or `tdms` folder replaced while `index.json` was published, say) and as
+    `TDMS_FINISH` otherwise.
     A finish that cannot be posted to the worker fails like one the worker cannot complete (`TDMS_FINISH`,
     `the TDMS worker could not be told to finish:` and why): the worker is still closed, the frames it held
     are counted not written and `tdms.json` is written. Such a worker never wrote its `index.json` files: once
@@ -3638,7 +3661,7 @@ progressively.
     other than the one that stopped TDMS. A close failure that stops TDMS is the reason with its series folder,
     so the Output names its stream, and another stream's close failure with the same text is still listed.
 - Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). Two hundred and
-  seventy-nine mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+  ninety-three mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
   tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start; and, from the PR #7
@@ -3737,7 +3760,13 @@ progressively.
   removing a file or publishing `index.json` through one (each of the four checks), taking a journal line of
   both kinds, a split path through `..`, holding a line over 1 MiB, whole in a chunk or torn across chunks, or
   refusing one of exactly 1 MiB, checking an open split against every frame, keeping the frames of a split left out, and the
-  Output telling close failures apart by their text or the reason not naming its folder. One more mutant, from the fifth round, starting another stream's recovery after the deadline, is
+  Output telling close failures apart by their text or the reason not naming its folder; and, from its sixteenth round, a
+  writer not checking the `tdms` folder before each file it creates, publishes or removes, taking a series folder that
+  already holds an `index.json`, refusing one that holds a folder there, recovery returning a whole `index.json` beside a journal instead of replaying it, not
+  failing on a folder at `index.json` beside a journal before any change, changing a file without checking both folders
+  first, not checking the `tdms` folder at all, taking a folder at either name by its kind alone, dropping a replaced
+  folder's failure in the clean-up, removing the temporary `index.json` through a replaced folder, a refused rollover not
+  naming its folder, and the worker dropping `TDMS_VERIFY` as the finish code or the sink ignoring it or keeping any code. One more mutant, from the fifth round, starting another stream's recovery after the deadline, is
   equivalent since the eleventh round: each read or recovery of a stream now checks the deadline before its first
   step on the drive, so without the loop's own check no file is touched and the result is the same.
 
