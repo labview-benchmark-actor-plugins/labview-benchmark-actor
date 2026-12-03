@@ -152,6 +152,7 @@ progressively.
 | LBA-REQ-113 | The extension shall record, in every GPU sample of a capture, each NVIDIA GPU's dedicated memory in use with the card's dedicated memory total and the card's temperature as the NVIDIA driver reports it, and say which of them a GPU or its driver did not give. | The operator reviews what a workload does to the GPU: how much of the card's own memory it fills and how hot the card runs, as the driver reports them; memory used without the total cannot show how full the card is, and the memory temperature is not what he asked for (#9, operator steer). | Each one-shot nvidia-smi sample asks for `temperature.gpu` and `memory.total` after `utilization.gpu`, `memory.used` and `power.draw` (never `temperature.memory`); `[N/A]` stays null, and at Stop each GPU in `gpu.json` lists in `neverReported` the sampled fields it never gave a number for; when nvidia-smi rejects a field of the full query (its `is not a valid field to query` line or exit code 2) but answers the base one, every later sample asks the base query and `queryFallback` names `temperature.gpu`, `memory.total` and nvidia-smi's reason, which `capture.json` and the Output channel carry, while any other failure is one failed sample and the next sample asks the full query again; the frame correlator shows each GPU's dedicated memory with the total in its label and the share beside the value, and the temperature in °C as its own curve, saying "not reported by this GPU" or "not sampled" instead of a number, judged from all of the GPU's samples, not only those nearest the frames. | Test (T-113) |
 | LBA-REQ-114 | The extension shall add a frame-correlator marker only when the user asks for one, at the frame under the reference line, with the label the user typed. | A click on the timeline put a marker where the pointer was, with no label, and the field's double-click wrote two in 1.6.7; the person reviewing a capture places a marker on purpose and names it (#10). | The **Add marker** button, Enter in the label field, and M while the field does not have focus each add one `user-marker` at the reference-line frame, with that frame's `tMs` and image; the label is trimmed and at most 80 characters (the `validateMarkerLabel` check that agent cues use), a longer one is refused, and the field shows the characters left and clears after each marker; the host answers each add, and a marker `capture.json` did not store (it could not be read or written, the label was refused, or it holds an exact twin) leaves the page, with its label back in an empty field and a message saying why; while the field has focus every key edits the field only; a click, drag or double-click on the timeline only moves the reference line; markers stored as `user-click` stay readable. | Test (T-114) |
 | LBA-REQ-115 | The extension shall let the user remove any marker of a capture, from the frame correlator with Undo or from a capture on disk, and let an agent remove one marker through MCP. | Nothing removed a marker: a stray click or a 1.6.7 double-click twin stayed in `capture.json` and in every clip, and an agent could not take back its own cue (#10). | The correlator lists every marker in time order (frame, time, kind, label, ×), twins as separate rows; a row or a pin selects its marker; ×, Delete and Backspace remove the selected marker at once and offer Undo; Undo and Ctrl+Z put back the latest removal first, with its id, label and place in `capture.json`, once the host has stored it again; an Undo the host could not store leaves the marker removed, says why and can be tried again; [ and ] go to the previous and next marker; the host removes the first stored marker with the same `id`, `kind`, `instantMs` and `frameIndex`, leaves `capture.json` unchanged when none matches, and names each removal and restore in the Output channel; **Remove Capture Markers…** lists the markers of the latest or a picked capture with exact twins preselected and removes the chosen ones in one write, or nothing when the markers changed while the pick was open; the MCP tool `remove_capture_marker` removes one marker by `id` or `markerIndex` and refuses an id that several markers have. | Test (T-115) |
+| LBA-REQ-116 | The extension shall tell the user and record in `capture-status.json` when a capture's frame source stops or stops delivering frames, with the reason, the time of the last frame and the frame count. | ffmpeg that exited during a capture was only named in the Output channel, so nobody waiting on the capture knew that it had stopped taking frames, and a recorder that stops sending frames without exiting said nothing at all (#17, upstream #146). | A recorder that exits before Stop is named with its exit code or signal and the last lines of its stderr in the Output channel and in one warning, `capture-status.json` gets `frameSource` with state `stopped`, the reason, `lastFrameAt` and `frames`, the recorder is not restarted and Stop assembles the frames it sent; on the ffmpeg ring path no frame for longer than the larger of 5 s and 10 frame periods marks the source `stalled` with one warning and an Output line, and the next frame marks it `running` again; while capturing, `frames` and `lastFrameAt` are rewritten at most once a second and only when they changed, never once per frame; GNOME Wayland reports only an exit. | Test (T-116) |
 
 ---
 
@@ -3414,8 +3415,9 @@ progressively.
     after that fails stop, after the frames already in the ring are written, saying the last frames may be
     missing. A recorder that Stop had to kill fails stop the same way, saying the frames it had not sent yet
     are missing. An ffmpeg that ends any other way but by quitting with exit code 0 when asked (a nonzero exit
-    code or a signal, before or after Stop) fails stop too, with its exit code or signal; for ffmpeg both
-    failures give the last lines of its stderr. When the ring fails too, stop names both causes. Output that
+    code or a signal after Stop asked) fails stop too, with its exit code or signal; for ffmpeg both
+    failures give the last lines of its stderr. A recorder that exited before Stop was reported when it
+    exited, and Stop assembles the frames it sent (LBA-REQ-116). When the ring fails too, stop names both causes. Output that
     ends inside a frame, with bytes after the last whole PNG when the recorder has closed, fails stop as well,
     naming those bytes and that frame's number, so a cut-off last frame is never assembled as a whole capture;
     a stream the ring has already refused names only that refusal.
@@ -4182,6 +4184,63 @@ progressively.
   or not passed by the host), and captures listed oldest first; in the MCP tool, accepting both an id
   and an index, an empty id or an unknown argument, not routing the tool, dropping index 0, and
   reporting the index as the count left.
+
+### LBA-REQ-116: A capture's frame source that stops or stalls is reported
+
+- Status: Proven
+- Area: Capture / agentic infrastructure (capture lifecycle, `capture-status.json`)
+- Statement: The extension shall tell the user and record in `capture-status.json` when a capture's frame source stops or stops delivering frames, with the reason, the time of the last frame and the frame count.
+- Rationale: An ffmpeg that exited during a capture was named only in the Output channel. The status bar
+  still said capturing, `capture-status.json` still said `capturing`, and an agent or a person waiting on
+  the capture learned it at Stop, if at all. A recorder that stays open but sends no frames said nothing
+  (#17, upstream svelderrainruiz/labview-benchmark-actor#146).
+- Acceptance Criteria:
+  - The frame source is the recorder that feeds the capture: ffmpeg on the RAM-ring path (Windows
+    `gdigrab`, Xorg `x11grab`, Capture Desktop) or the GNOME Shell recorder on Ubuntu Wayland. Frames are
+    counted as the ring takes them in from ffmpeg's stdout. The GNOME Shell recorder writes a video that
+    Stop extracts frames from (LBA-REQ-112), so no frame is seen while it runs: on Wayland only an exit is
+    reported, and `frames`, `lastFrameAt` and `stallThresholdMs` stay null.
+  - A recorder that exits before Stop asks it to (any exit code or signal) stops the frame source. The
+    Output channel says `capture frame source stopped: <recorder> exited with exit code N|signal S during
+    the capture, after N frame(s), the last at <ISO time>; it is not restarted.`, followed by the last 10
+    non-blank lines of its stderr. The user gets one warning that says the same and to Stop the capture to
+    keep the frames taken so far. The GNOME Shell recorder's stderr is now kept for this as well.
+  - The recorder is not restarted. Stop assembles the frames it sent, and does not fail because it exited
+    before Stop (this amends LBA-REQ-109, whose other failures still fail Stop: an exit after Stop asked, a
+    kill, a drive or ring failure, a cut-off last frame).
+  - On the ffmpeg ring path a watchdog looks at the frame count once a second (`FRAME_SOURCE_TICK_MS`),
+    from the moment the capture is handed over until the recorder exits or Stop. No frame for longer than
+    the threshold, the larger of 5 s (`FRAME_SOURCE_STALL_FLOOR_MS`) and 10 frame periods
+    (`FRAME_SOURCE_STALL_PERIODS`, a period being 1 / `captureMaxFps` for a launch and
+    `desktopCaptureIntervalSeconds` for Capture Desktop) rounded up to a millisecond, marks the source
+    stalled: one warning and the Output line `capture frame source stalled: no frame for more than <s> s,
+    after N frame(s), the last at <ISO time>` (or `, before any frame`). The time is measured from the last
+    frame, or from the handover when no frame came. The capture goes on. The first frame after that marks
+    the source running again, with the Output line `capture frame source running again: N frame(s), the
+    last at <ISO time>` and no warning. Each stall warns once; a later stall warns again.
+  - `capture-status.json` gets an optional `frameSource` object, in the capturing beacons and in the
+    final `stopped` or `failed` beacon; the top-level states do not change. Its fields are `state`
+    (`running`, `stalled` or `stopped`), `frames` (the frame count, or null), `lastFrameAt` (ISO time of
+    the last frame, or null), `stallThresholdMs` (or null), `stalls` (how many times it stalled),
+    `reason` (null while running), `exitCode`, `signal` and `stderrTail` (null unless it exited) and
+    `updatedAt`. The capturing beacon is rewritten at the handover, at each stall, resume and exit, and at a
+    tick when the frame count changed: at most once a tick, never once per frame. The beacon of a start
+    that failed has no `frameSource`.
+  - The watchdog timer is cleared when the recorder exits, at Stop and when the start fails, and no report
+    follows Stop.
+- Verification: `node test/frame-source-watch.mjs` (the watchdog on a fake clock and timer), `node
+  test/extension-activation.mjs` (fake ffmpeg and GNOME Shell recorders that stall, die and exit at Stop)
+  and the capture-status self-test in the gate `handoff-capture-status` (T-116). Thirty-seven mutants each
+  fail a check: ignoring the 5 s floor, nine frame periods instead of ten, a stall at exactly the threshold,
+  timing the stall from the creation or the handover instead of the last frame, a repeated stall warning, a
+  stall never cleared or cleared without a frame, a status written per frame or every tick, a frame count off
+  by one, `lastFrameAt` set to the handover, an exit reported twice or after Stop, a timer left running after
+  an exit, at Stop or after a failed start, eleven stderr lines, a signal reported as an exit code, no
+  warning, a beacon without `frameSource` (capturing, stopped, failed, or in the staged builder), frames not
+  counted, the exit not watched, the watch never started, an exit before Stop failing Stop, an exit at Stop
+  passing Stop, a Wayland recorder timed, a desktop capture timed at the maximum frame rate or a launch at
+  the desktop interval, the GNOME Shell recorder's stderr dropped, and the self-test accepting a wrong
+  state, a stall without a reason or a null `frameSource`.
 
 ## Traceability (requirement → architecture view / test)
 

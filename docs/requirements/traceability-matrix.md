@@ -122,5 +122,6 @@
 | LBA-REQ-113 | Captures record each GPU's dedicated memory use and temperature | Proven | §3.7 Agentic-infrastructure | — | T-113 | 6 |
 | LBA-REQ-114 | Correlator markers are added on purpose at the reference line, with a label | Proven | §3.7 Agentic-infrastructure | — | T-114 | 8 |
 | LBA-REQ-115 | Correlator markers can be listed, removed and restored | Proven | §3.7 Agentic-infrastructure | — | T-115 | 11 |
+| LBA-REQ-116 | A capture's frame source that stops or stalls is reported | Proven | §3.3 Actor / run-result | — | T-116 | 8 |
 
-_Generated for 115 requirements._
+_Generated for 116 requirements._

@@ -26,6 +26,7 @@ import { GpuSampler, gpuSeriesReport, nvidiaSmiRunner, startGpuSampler } from '.
 import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
 import { CaptureStorage, captureMinFreeBytes, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
 import { admitCaptureRing, CaptureRing, captureRingBytes, DEFAULT_CAPTURE_RING_MIB, type RecorderExit, recorderExitFailure, stopRecorder } from './captureRing';
+import { frameSourceReport, frameSourceStallMs, FrameSourceWatch } from './frameSourceWatch';
 import { CaptureTdmsSink, TDMS_RAM_RESERVE_BYTES, tdmsFailureLines } from './captureTdms';
 import { ffmpegRunnable, ffmpegVersionText, resolveFfmpegCommand } from './captureHost';
 import { registerHumanTasks } from './humanTasks';
@@ -748,6 +749,36 @@ async function writeCaptureStatusBeacon(
   }
 }
 
+/** LBA-REQ-116: a capture's frame source watch, and the capture-status.json writes its changes make, in order. */
+interface FrameSourceTracker {
+  watch: FrameSourceWatch;
+  /** Settles once every status write asked for so far (the capturing beacon first) is done. */
+  written(): Promise<unknown>;
+}
+
+function trackFrameSource(
+  extensionUri: vscode.Uri,
+  dir: string,
+  startedAt: string,
+  capturingBeacon: Promise<unknown>,
+  stallMs: number | null,
+  recorder: string,
+  output: vscode.OutputChannel
+): FrameSourceTracker {
+  let writes = capturingBeacon;
+  const watch = new FrameSourceWatch({
+    stallMs,
+    recorder,
+    onChange: (status, event) => {
+      const report = frameSourceReport(status, event);
+      if (report.line) output.appendLine(report.line);
+      if (report.warning) void vscode.window.showWarningMessage(report.warning);
+      writes = writes.then(() => writeCaptureStatusBeacon(extensionUri, dir, (b) => b.buildCapturingStatus({ runDir: dir, startedAt, frameSource: status }), output));
+    },
+  });
+  return { watch, written: () => writes };
+}
+
 // --- Handoff Beacon agent->human request barrier (LBA-REQ-056, ADR-0036) -------------------------------------
 // The agent drops an agent-request@1 beacon in handoff/requests/; the extension watches that dir and surfaces the
 // newest unanswered ask as a VS Code notification with 'Mark step done' / 'Skip' actions (also palette commands).
@@ -1025,6 +1056,8 @@ interface ActiveCapture {
   ring?: CaptureRing;
   /** LBA-REQ-110: one frame per second from the ring, written as TDMS for review in Measurement Data Viewer. */
   tdms?: CaptureTdmsSink;
+  /** LBA-REQ-116: tells the user and capture-status.json when the recorder exits or stops sending frames. */
+  frameSource: FrameSourceTracker;
   sampler: ChildProcess;
   gpuSampler: GpuSampler;
   status: vscode.StatusBarItem;
@@ -1053,7 +1086,13 @@ async function startGnomeScreencast(videoTemplate: string, output: vscode.Output
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  recorder.stderr?.on('data', (data: Buffer) => output.append(data.toString()));
+  // The end of its stderr is kept for an exit during the capture (LBA-REQ-116), as ffmpeg's is.
+  let stderrTail = '';
+  recorder.stderr?.on('data', (data: Buffer) => {
+    const text = data.toString();
+    output.append(text);
+    stderrTail = (stderrTail + text).slice(-4000);
+  });
   let markClosed: (exit: RecorderExit) => void = () => undefined;
   const closed = new Promise<RecorderExit>((resolve) => { markClosed = resolve; });
   return new Promise((resolve, reject) => {
@@ -1073,7 +1112,7 @@ async function startGnomeScreencast(videoTemplate: string, output: vscode.Output
     };
     recorder.on('error', (error) => finish(error));
     recorder.on('close', (code, signal) => {
-      markClosed({ code, signal });
+      markClosed({ code, signal, stderrTail });
       finish(new Error(`GNOME Shell screencast exited before capture began (exit ${code})`));
     });
     recorder.stdout?.on('data', (data: Buffer) => {
@@ -1435,6 +1474,18 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   // Handoff beacon: mark the capture in flight so the agent's poll knows one is running (LBA-REQ-055).
   const startedAt = new Date().toISOString();
   const capturingBeacon = writeCaptureStatusBeacon(context.extensionUri, dir, (b) => b.buildCapturingStatus({ runDir: dir, startedAt }), output);
+  // LBA-REQ-116: ffmpeg's frames are counted as they arrive, against a stall threshold of ten frame periods (one frame
+  // period is 1 / the maximum frame rate, or the desktop interval), at least 5 s. The GNOME recorder's frames are taken
+  // from its video at Stop, so only its exit is watched.
+  const frameSource = trackFrameSource(
+    context.extensionUri,
+    dir,
+    startedAt,
+    capturingBeacon,
+    waylandCapture ? null : frameSourceStallMs(desktop ? frameIntervalSeconds ?? 60 : 1 / (maxFps ?? DEFAULT_CAPTURE_MAX_FPS)),
+    waylandCapture ? 'the GNOME Shell recorder' : 'ffmpeg',
+    output
+  );
 
   // 1) Capture the operator-visible desktop: direct ffmpeg on Windows/Xorg, GNOME Shell recorder on Wayland.
   let recorder: ChildProcess;
@@ -1448,7 +1499,7 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
   const failStart = async (step: string, err: unknown): Promise<void> => {
     if (tdms) await finishCaptureTdms(tdms, output);
     const message = err instanceof Error ? err.message : String(err);
-    await capturingBeacon;
+    await frameSource.written();
     await writeCaptureStatusBeacon(context.extensionUri, dir, (b) => b.buildFailedStatus({ runDir: dir, startedAt, stoppedAt: new Date().toISOString(), error: message }), output);
     reportUiError(output, `Capture LabVIEW Launch (${step})`, err);
   };
@@ -1493,15 +1544,15 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
       recorder = ffmpegProcess;
       // An ffmpeg that already stopped reading fails the quit request with EPIPE, an 'error' on the stream, not a throw.
       ffmpegProcess.stdin?.on('error', (error) => output.appendLine(`ffmpeg could not be asked to quit (${error.message}); Stop waits for it to close.`));
-      ffmpegProcess.stdout?.on('data', (chunk: Buffer) => frameRing.write(chunk));
-      // Read stderr so ffmpeg never blocks on a full pipe; keep the end for an unexpected exit.
+      ffmpegProcess.stdout?.on('data', (chunk: Buffer) => {
+        frameRing.write(chunk);
+        frameSource.watch.frames(frameRing.stats().framesReceived);
+      });
+      // Read stderr so ffmpeg never blocks on a full pipe; keep the end for an unexpected exit (LBA-REQ-116).
       let stderrTail = '';
       ffmpegProcess.stderr?.on('data', (data: Buffer) => { stderrTail = (stderrTail + data.toString()).slice(-4000); });
       recorderClosed = new Promise<RecorderExit>((resolve) => {
-        ffmpegProcess.on('close', (code, signal) => {
-          if (code !== 0 && activeCapture?.recorder === ffmpegProcess) output.appendLine(`ffmpeg exited (code ${code}) during the capture:\n${stderrTail}`);
-          resolve({ code, signal, stderrTail });
-        });
+        ffmpegProcess.on('close', (code, signal) => resolve({ code, signal, stderrTail }));
       });
       // An ffmpeg that cannot start emits 'error' instead of throwing: wait for 'spawn', so that failure ends here too.
       await new Promise<void>((resolve, reject) => {
@@ -1521,6 +1572,8 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
     await failStart('screen recorder', err);
     return;
   }
+  // LBA-REQ-116: an exit before Stop stops the frame source; at Stop or after a failed start the watch is stopped first.
+  void recorderClosed.then((exit) => frameSource.watch.recorderExited(exit));
   recorder.on('error', (e) => {
     output.appendLine(`ffmpeg error: ${e.message}. Set "labviewBenchmarkActor.ffmpegPath" to ffmpeg.exe.`);
     void vscode.window.showErrorMessage(
@@ -1596,6 +1649,7 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
       videoFile,
       ring,
       tdms,
+      frameSource,
       sampler,
       gpuSampler,
       status,
@@ -1604,7 +1658,8 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
     activeCapture = captureOwner;
   } catch (err) {
     // Each step is tried on its own; the recorder stops first, so the ring and TDMS worker are finished with every
-    // frame it sent.
+    // frame it sent. The recorder's exit is then not one of the frame source's.
+    frameSource.watch.stop();
     status?.dispose();
     try {
       sampler?.kill();
@@ -1624,6 +1679,7 @@ async function startCaptureLaunch(context: vscode.ExtensionContext, output: vsco
     return;
   }
   writeCaptureSessionState(captureOwner, 'capturing', undefined, output);
+  frameSource.watch.start();
   const rate = desktop ? `one frame every ${frameIntervalSeconds} s` : `up to ${maxFps} fps`;
   output.appendLine(`capture started: ${dir} (${captureOwner.source} ${rate}${passthrough.length > 0 ? `, ${passthrough.join(' ')}` : ''} + CPU/RAM/disk; ${desktop ? 'desktop' : 'LabVIEW launching'})${ring ? ` through a ${ringBytes / 1024 ** 2} MiB RAM ring` : ''}`);
   // A Stop asked for while starting stops it next (captureLaunchCommand): there is nothing to offer a Stop for.
@@ -1659,6 +1715,10 @@ async function stopCaptureCommand(context: vscode.ExtensionContext, output: vsco
 }
 
 async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.OutputChannel, cap: ActiveCapture): Promise<void> {
+  // LBA-REQ-116: from here the recorder ends because Stop asked. One that exited before was reported then, and Stop
+  // keeps the frames it sent instead of failing for that exit.
+  const exitedBeforeStop = cap.frameSource.watch.state === 'stopped';
+  cap.frameSource.watch.stop();
   writeCaptureSessionState(cap, 'finalizing', undefined, output);
   cap.status.dispose();
   try {
@@ -1688,10 +1748,12 @@ async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.
   try {
     const outcome = await stopRecorder(cap.recorder, cap.recorderClosed);
     const ffmpegRecorder = cap.recorderKind === 'frame-sequence';
-    recorderStopFailure = recorderExitFailure(ffmpegRecorder ? 'ffmpeg' : 'the GNOME Shell recorder', await cap.recorderClosed, outcome, ffmpegRecorder);
+    recorderStopFailure = exitedBeforeStop ? undefined : recorderExitFailure(ffmpegRecorder ? 'ffmpeg' : 'the GNOME Shell recorder', await cap.recorderClosed, outcome, ffmpegRecorder);
   } catch (error) {
     recorderStopFailure = error;
   }
+  // The frame source's last capturing beacon is written before the stopped or failed one.
+  await cap.frameSource.written();
   if (cap.recorderKind === 'gnome-video') {
     try {
       if (recorderStopFailure !== undefined) throw recorderStopFailure;
@@ -1725,7 +1787,7 @@ async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.
       const stoppedAt = new Date().toISOString();
       const message = error instanceof Error ? error.message : String(error);
       writeCaptureSessionState(cap, 'failed', stoppedAt, output);
-      await writeCaptureStatusBeacon(context.extensionUri, cap.dir, (b) => b.buildFailedStatus({ runDir: cap.dir, startedAt: cap.startedAt, stoppedAt, error: message }), output);
+      await writeCaptureStatusBeacon(context.extensionUri, cap.dir, (b) => b.buildFailedStatus({ runDir: cap.dir, startedAt: cap.startedAt, stoppedAt, error: message, frameSource: cap.frameSource.watch.status() }), output);
       reportUiError(output, 'Finalize visible Wayland capture', error);
       return;
     }
@@ -1755,7 +1817,7 @@ async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.
     // Handoff beacon FIRST: the rich stop status (which resolves the agent's await poll) also tells us the
     // peak-write frame, so the correlator opens THERE -- the human + agent land on the evidence, not frame 0.
     const samples = readResourceSamples(cap.dir);
-    const status = await writeCaptureStatusBeacon(context.extensionUri, cap.dir, (b) => b.buildCaptureStatus(record, samples, { runDir: cap.dir, startedAt: cap.startedAt, stoppedAt }), output);
+    const status = await writeCaptureStatusBeacon(context.extensionUri, cap.dir, (b) => b.buildCaptureStatus(record, samples, { runDir: cap.dir, startedAt: cap.startedAt, stoppedAt, frameSource: cap.frameSource.watch.status() }), output);
     writeCaptureSessionState(cap, 'stopped', stoppedAt, output);
     const peakIndex = peakFrameIndexOf(status);
     await openCorrelatorForCapture(context, output, cap.dir, record, peakIndex);
@@ -1765,7 +1827,7 @@ async function finalizeCapture(context: vscode.ExtensionContext, output: vscode.
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     writeCaptureSessionState(cap, 'failed', stoppedAt, output);
-    await writeCaptureStatusBeacon(context.extensionUri, cap.dir, (b) => b.buildFailedStatus({ runDir: cap.dir, startedAt: cap.startedAt, stoppedAt, error: message }), output);
+    await writeCaptureStatusBeacon(context.extensionUri, cap.dir, (b) => b.buildFailedStatus({ runDir: cap.dir, startedAt: cap.startedAt, stoppedAt, error: message, frameSource: cap.frameSource.watch.status() }), output);
     reportUiError(output, 'Assemble LabVIEW capture', err);
   }
 }
