@@ -152,11 +152,15 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 - The Benchmark Frame Correlator has an **Add marker** button and a label field. The button, Enter in the field
   and M each add one `user-marker` at the frame under the reference line, with that frame's time and image and
   the label typed: trimmed and at most 80 characters, the check agent cues use. The field shows the characters
-  left and clears after each marker. While it has focus, every key edits the field only. Markers stored as
+  left and clears after each marker. While it has focus, every key edits the field only. A marker that
+  `capture.json` could not store (it could not be read or written, or the label was refused) leaves the
+  correlator again, with its label back in the field and a message saying why. Markers stored as
   `user-click` are still read (LBA-REQ-114, #10).
 - Markers can be removed. The correlator lists every marker under the timeline in time order. **×**, Delete or
   Backspace remove the selected marker at once, and **Undo** or Ctrl+Z puts it back with its id, label and
-  place in `capture.json`; **[** and **]** go to the previous and next marker. **Remove Capture Markers…**
+  place in `capture.json` once the extension has stored it again; when `capture.json` cannot be read or
+  written, the marker stays removed, the correlator says why, and **Undo** can try again, so no marker is
+  lost; **[** and **]** go to the previous and next marker. **Remove Capture Markers…**
   removes markers from the latest or a picked capture, with the exact twins that 1.6.7 wrote already
   selected, and removes nothing if the markers changed while the pick was open. The MCP tool `remove_capture_marker` lets an agent remove one marker by `id` or `markerIndex`.
   Export Clip uses the markers that are left (LBA-REQ-115, #10).

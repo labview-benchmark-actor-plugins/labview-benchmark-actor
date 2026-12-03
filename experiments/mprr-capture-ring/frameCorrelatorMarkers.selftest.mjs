@@ -25,7 +25,7 @@ const frames = [
 // --- built document embeds the marker runtime, its controls and the hint ---
 {
   const html = buildFrameCorrelatorHtml({ title: 'markers', fps: 12, selectedIndex: 0, frames }, 'nonce-1', 'vscode-webview://x');
-  for (const token of ['addAtLine', 'removeMarker', 'undoRemoval', 'stepMarker', 'grabNearestImage', 'data-marker-count', "type: 'frame-marker'", "type: 'frame-marker-removed'", "type: 'frame-marker-restored'", "'user-marker'"]) {
+  for (const token of ['addAtLine', 'removeMarker', 'undoRemoval', 'stepMarker', 'grabNearestImage', 'data-marker-count', "type: 'frame-marker'", "type: 'frame-marker-removed'", "type: 'frame-marker-restored'", "'frame-marker-removal'", "'frame-marker-restore'", "'frame-marker-add'", "'user-marker'"]) {
     assert.ok(html.includes(token), `runtime must embed ${token}`);
   }
   for (const id of ['fc-markreadout', 'fc-label', 'fc-label-left', 'fc-add', 'fc-undo', 'fc-markerlist']) {

@@ -3559,7 +3559,9 @@ check('net-default-graceful', () => {
 // marker runtime, the label field, Add marker, the marker list and Undo, and the authoritative resolveMarkerImageGrab
 // spec the runtime mirrors), plus a REPLAY of the committed REAL-pointer Playwright receipt: a real Chromium click,
 // drag or double-click on the timeline only scrubs; Add marker, Enter and M add one user-marker at the reference
-// line with the trimmed label; x, Delete and Backspace remove the selected marker at once, and Undo and Ctrl+Z put it back.
+// line with the trimmed label; x, Delete and Backspace remove the selected marker at once, and Undo and Ctrl+Z put it
+// back once the host answers that it stored it; a failed Undo keeps it removed and can be tried again; a failed add
+// takes the marker off and puts its label back.
 check('frame-correlator-markers', () => {
   execFileSync(process.execPath, [join(here, 'mprr-capture-ring', 'frameCorrelatorMarkers.selftest.mjs')], { stdio: 'pipe' });
   const r = JSON.parse(readFileSync(join(here, 'mprr-capture-ring', 'fixtures', 'frame-correlator-markers-playwright-receipt.json'), 'utf8'));
@@ -3571,7 +3573,9 @@ check('frame-correlator-markers', () => {
     'Add marker adds exactly one marker', 'the marker is at the reference-line frame', 'the marker is a user-marker with the trimmed label',
     'M and [ typed in the label field go into the label', 'Enter in the label field adds a marker at the line', 'a label over 80 characters is refused',
     'M adds an unlabelled marker at the line', '] and [ select the next and previous marker', 'x removes the marker at once', 'Undo puts the marker back at its index',
-    'Delete and Backspace remove the selected marker', 'Ctrl+Z restores the last removal first', 'Undo restores at the index capture.json gave, after an edit elsewhere', 'no page errors',
+    'Delete and Backspace remove the selected marker', 'Ctrl+Z restores the last removal first', 'Undo restores at the index capture.json gave, after an edit elsewhere',
+    'Undo waits for the host before the marker comes back', 'the marker comes back once the host stored it', 'a failed Undo keeps the marker removed and offers Undo again',
+    'Undo tries the failed restore again', 'a failed add takes the marker off and puts its label back', 'no page errors',
   ]) {
     assert(byName[name] === true, `real-pointer proof: ${name}`);
   }

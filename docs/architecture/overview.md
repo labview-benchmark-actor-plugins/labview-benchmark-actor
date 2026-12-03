@@ -263,13 +263,19 @@ multi-VM / Codespace topology.
   and the temperature as its own curve (LBA-REQ-113).
 - In the correlator, markers are added on purpose: **Add marker**, Enter in the label field or M puts one
   `user-marker` at the frame under the reference line, with a label checked by `validateMarkerLabel`, the
-  check agent cues use. A click on the timeline only scrubs (LBA-REQ-114).
+  check agent cues use. A click on the timeline only scrubs. The page shows the marker at once and posts
+  `frame-marker` with a request number; the host answers with `frame-marker-add`, with `failed` when
+  `capture.json` did not store the marker (unreadable or unwritable, a refused label, or an exact twin),
+  and the page then takes the marker off and puts its label back (LBA-REQ-114).
 - Markers are removed with Undo instead of a confirmation. The page posts `frame-marker-removed` and
-  `frame-marker-restored`; the host matches the stored marker by `id`, `kind`, `instantMs` and `frameIndex`
-  and writes `capture.json` only when one matches. It answers each removal with `frame-marker-removal`,
-  the index the marker had in `capture.json` (or `failed` when the file could not be written, and the page
-  puts the marker back), and Undo restores the marker at that index, so an agent's
-  edit in between does not reorder the file. **Remove Capture Markers…** removes markers from a capture
+  `frame-marker-restored`, each with a request number; the host matches the stored marker by `id`, `kind`,
+  `instantMs` and `frameIndex` and writes `capture.json` only when one matches. It answers each removal
+  with `frame-marker-removal`, the index the marker had in `capture.json` (or `failed` when the file could
+  not be written, and the page puts the marker back), and Undo restores the marker at that index, so an
+  agent's edit in between does not reorder the file. It answers each Undo with `frame-marker-restore` and
+  the index it restored the marker at; the page shows the marker again only then, and on `failed` keeps
+  it removed and its removal on top of the Undo history, so Undo can try again and no marker is lost.
+  **Remove Capture Markers…** removes markers from a capture
   on disk, and the MCP tool `remove_capture_marker` is the agent's counterpart of `add_capture_marker`
   (LBA-REQ-115).
 - `node out/mcp/localModelLoop.js` runs that capture, one streamed prompt to a local Ollama model
