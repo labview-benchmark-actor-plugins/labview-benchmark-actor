@@ -16,5 +16,7 @@ echo no step script C:\lba-run\steps\%S%.ps1 > "C:\results\steps\%S%.log"
 echo 9 > "C:\results\steps\%S%.exit"
 exit /b 9
 :run
+rem A stale exit file from an earlier run of this name must never read as this run's result.
+if exist "C:\results\steps\%S%.exit" del /f /q "C:\results\steps\%S%.exit"
 C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\lba-run\steps\%S%.ps1" > "C:\results\steps\%S%.log" 2>&1
 echo %ERRORLEVEL% > "C:\results\steps\%S%.exit"

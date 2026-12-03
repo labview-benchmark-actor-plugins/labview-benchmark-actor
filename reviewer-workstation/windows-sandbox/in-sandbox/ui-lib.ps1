@@ -78,3 +78,18 @@ function Run-Command([string]$title) {
   Send (Escape-Keys $title) 900
   Send '{ENTER}' 900
 }
+# The extension signs the button the keystrokes reached. The decision must be the one the caller asked for: on a mismatch
+# both copies (the handoff verdict and -Out) are deleted and the attempt fails, so the driver's CLI fallback signs the
+# requested decision and a misplaced Tab never leaves a signed record of another decision.
+function Confirm-UiVerdict {
+  param([Parameter(Mandatory)][string]$VerdictFile, [Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$Label)
+  $want = @{ 'Pass' = 'pass'; 'Request changes' = 'changes'; 'Fail' = 'fail' }[$Label]
+  if (-not $want) { throw "UI_VERDICT_MISMATCH: '$Label' is not a verdict button" }
+  $got = [string](Get-Content -Raw -LiteralPath $VerdictFile | ConvertFrom-Json).verdict.verdict
+  if ($got -ne $want) {
+    Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $VerdictFile
+    Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $Out
+    $left = @(@($VerdictFile, $Out) | Where-Object { Test-Path -LiteralPath $_ })
+    throw "UI_VERDICT_MISMATCH: the extension signed '$got', not the requested '$Label' ($want); deleted the record (left: $($left -join ', '))"
+  }
+}

@@ -16,7 +16,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   the stage-6 measurement, each in a fresh Sandbox with networking disabled. All repository code runs inside the
   Sandbox, the WIN closed loop runs over 127.0.0.1 inside it, and the exact-version keys stay in an owner-only host
   folder mapped read-only into the signing run. Runs queue on the host-wide Sandbox mutex. The new
-  `windows-sandbox-driver` gate checks the drivers against a fake `wsb` client (#21).
+  `windows-sandbox-driver` gate checks the drivers against a fake `wsb` client (#21). The signing run signs only
+  the decision the reviewer asked for: a signed decision that differs from `-Verdict` is refused, and a signed
+  `changes` or `fail` verdict stops the run with exit 5 before any quorum sign-off.
 - Captures record NVIDIA GPU samples: one `nvidia-smi` query per sampling tick, timed by its `timestamp`
   column, with each GPU's index and name. Without nvidia-smi the series is marked unavailable with the reason,
   never zeros. `capture.json` keeps older captures loadable, `get_benchmark_series` returns the series for a

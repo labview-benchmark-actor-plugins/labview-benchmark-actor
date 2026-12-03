@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix as pathPosix } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,8 +39,12 @@ put(join(candidate, 'release-components.json'), JSON.stringify(components));
 for (const f of COMPARED) { mkdirSync(dirname(join(candidate, f)), { recursive: true }); copyFileSync(join(root, f), join(candidate, f)); }
 for (const f of ['reviewer-workstation/await-agent-reply.mjs', 'reviewer-workstation/enroll-reviewer.mjs', 'reviewer-workstation/win-plane-validate.ps1', 'experiments/dett-timing/crosscheck.mjs',
   'experiments/mprr-capture-ring/frame-clock/Invoke-FrameClockProbe.ps1', 'node_modules/typescript/package.json']) put(join(candidate, f), '// fixture stand-in\n');
+// The stand-in node folder holds this node (a hard link, else a copy), whose ProductVersion equals the .nvmrc above.
 const node = join(work, 'node');
-put(join(node, 'node.exe'), ''); // not a PE file, so it carries no version to compare with .nvmrc
+mkdirSync(node, { recursive: true });
+if (isWindows) { try { linkSync(process.execPath, join(node, 'node.exe')); } catch { copyFileSync(process.execPath, join(node, 'node.exe')); } } else put(join(node, 'node.exe'), '');
+const badNode = join(work, 'node-unversioned');
+put(join(badNode, 'node.exe'), ''); // not a PE file: it carries no ProductVersion
 const kit = join(work, 'kit');
 put(join(kit, 'ffmpeg', 'bin', 'ffmpeg.exe'), 'fake ffmpeg');
 put(join(kit, 'wovalab.tdms-viewer-0.6.0.vsix'), 'fake mdv');
@@ -82,6 +86,7 @@ switch ($verb) {
       $results = $results.Substring(0, $results.Length - 2)
       if ($env:FAKE_WSB_PLANT) { Set-Content -LiteralPath (Join-Path $results 'planted.txt') -Value ('-----BEGIN ' + 'PRIVATE KEY-----') }
       if ($env:FAKE_WSB_HANG -and $base -match $env:FAKE_WSB_HANG) { Start-Sleep -Seconds 60; exit 0 }
+      if ($env:FAKE_WSB_SLOW -and $base -match $env:FAKE_WSB_SLOW) { Start-Sleep -Seconds 3 }
       $code = 0
       if ($env:FAKE_WSB_FAIL -and $base -match $env:FAKE_WSB_FAIL) { $code = 7 }
       Set-Content -LiteralPath (Join-Path $results "steps\$base.log") -Value "fake step $base"
@@ -125,6 +130,7 @@ const keyMap = (plan) => (plan.find((s) => s.op === 'wsb-config').detail.match(/
 // A module-level live run against the fake: one station, two steps (the second one per -env), then the finally block.
 function live(name, env = {}, body = '') {
   const out = join(work, `live-${name}`);
+  const extra = typeof body === 'function' ? body(out) : body;
   rmSync(calls, { force: true });
   rmSync(join(fakeDir, 'config.xml'), { force: true });
   const script = `Import-Module '${join(here, 'LbaSandbox.psm1')}' -Force
@@ -133,7 +139,7 @@ Invoke-LbaMain {
   Invoke-LbaStation -Title 'selftest' -Out '${out}' -Maps @([pscustomobject]@{ Host = '${candidate}'; Sandbox = 'C:\\src' }) -LockMinutes 2 -Body {
     [void](Invoke-LbaSandbox -Name 'first' -Script 'Write-Output one')
     [void](Invoke-LbaSandbox -Name 'second step' -TimeoutSec 4 -Script 'Write-Output two')
-    ${body}
+    ${extra}
   }
 }`;
   const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', env: { ...process.env, LBA_WSB: join(fakeDir, 'wsb.ps1'), FAKE_WSB_DIR: fakeDir, ...env } });
@@ -291,6 +297,80 @@ test('S9', 'a failing step exits 4 and a step past its bound exits 3, each namin
   const again = live('fail');
   assert.equal(again.status, 2, 'an existing -Out is refused');
   assert.deepEqual(again.log, [], 'and nothing reached wsb');
+}, { needsPwsh: true });
+
+// A signed verdict in the results folder, as a route step leaves it, and the candidate values the host checks it against.
+const verdictVars = (decision) => `@{ version = '${version}'; component = 'extension'; commit = '${commit}'; vsixSha = '${'a'.repeat(64)}'; verdict = '${decision}'; allowlist = 'C:\\in\\allow.json' }`;
+const plantVerdict = (decision) => (out) => `[IO.File]::WriteAllText((Join-Path '${out}' 'visual-verdict-${version}.json'), (ConvertTo-Json -Depth 5 -InputObject @{ verdict = @{ verdict = '${decision}'; station = 'WINDOWS_VM'
+      target = @{ component = 'extension'; version = '${version}'; commit = '${commit}'; vsixSha256 = '${'a'.repeat(64)}' } } }))`;
+
+test('S10', 'a signed decision other than -Verdict is refused (exit 5, no verification); a signed fail stops with exit 5; a pass is verified', () => {
+  const swapped = live('decision-swap', {}, (out) => `${plantVerdict('pass')(out)}
+    [void](Test-LbaSandboxVerdict -Vars ${verdictVars('fail')})`);
+  assert.equal(swapped.status, 5, swapped.stdout + swapped.stderr);
+  assert.match(swapped.stderr, /LBA_FAIL=LBA_GATE: the signed verdict's decision is 'pass', not the requested 'fail'/);
+  assert.ok(!swapped.log.some((l) => /verify-the-verdict/.test(l)), 'the mismatched verdict was not verified');
+  const failed = live('decision-fail', {}, (out) => `${plantVerdict('fail')(out)}
+    [void](Test-LbaSandboxVerdict -Vars ${verdictVars('fail')})
+    Write-Output 'QUORUM_REACHED'`);
+  assert.equal(failed.status, 5, failed.stdout + failed.stderr);
+  assert.match(failed.stderr, /LBA_FAIL=LBA_GATE: VERDICT_FAIL: the reviewer signed 'fail'/);
+  assert.doesNotMatch(failed.stdout, /QUORUM_REACHED/);
+  const pass = live('decision-pass', {}, (out) => `${plantVerdict('pass')(out)}
+    if (Test-LbaSandboxVerdict -Vars ${verdictVars('pass')}) { Write-Output 'VERIFIED' }`);
+  assert.equal(pass.status, 0, pass.stdout + pass.stderr);
+  assert.match(pass.stdout, /VERIFIED/);
+  assert.equal(pass.log.filter((l) => /step\.cmd \S*-verify-the-verdict/.test(l)).length, 1, pass.log.join('\n'));
+  // The sign-release plan stops after the verdict for -Verdict fail: no quorum step.
+  const plan = ps('sign-release', { ...ARGS['sign-release'](), Verdict: 'fail' }).plan;
+  assert.ok(step(plan, 'stop') > 0 && step(plan, 'sbx-run', 'sign the quorum') < 0, plan.map((x) => `${x.op}:${x.target}`).join(', '));
+}, { needsPwsh: true });
+
+test('S11', 'the UI route deletes a record of another decision and fails; the requested decision is kept', () => {
+  const dir = join(work, 'ui-confirm');
+  const run = (signed, label) => {
+    rmSync(dir, { recursive: true, force: true });
+    put(join(dir, 'handoff.json'), JSON.stringify({ verdict: { verdict: signed } }));
+    put(join(dir, 'out.json'), 'stale copy');
+    const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; $ShotDir = '${dir}'; . '${join(here, 'in-sandbox', 'ui-lib.ps1')}'; Confirm-UiVerdict -VerdictFile '${join(dir, 'handoff.json')}' -Out '${join(dir, 'out.json')}' -Label '${label}'`], { encoding: 'utf8' });
+    return { ...r, left: ['handoff.json', 'out.json'].filter((f) => existsSync(join(dir, f))) };
+  };
+  for (const [signed, label] of [['pass', 'Fail'], ['pass', 'Request changes'], ['fail', 'Pass']]) {
+    const r = run(signed, label);
+    assert.notEqual(r.status, 0, `${signed} signed for ${label}`);
+    assert.match(r.stderr + r.stdout, /UI_VERDICT_MISMATCH: the extension signed/);
+    assert.deepEqual(r.left, [], `no verdict file is left for ${signed} signed as ${label}`);
+  }
+  const ok = run('changes', 'Request changes');
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(ok.left, ['handoff.json', 'out.json']);
+  assert.match(readFileSync(join(here, 'in-sandbox', 'ui-verdict.ps1'), 'utf8'), /\nConfirm-UiVerdict -VerdictFile \$verdictFile -Out \$Out -Label \$Verdict\r?\nCopy-Item -LiteralPath \$verdictFile -Destination \$Out/);
+}, { needsPwsh: true });
+
+test('S12', 'a stale .exit from an earlier step of the same name is removed before the launch and never read as the result', () => {
+  const r = live('stale', { FAKE_WSB_FAIL: 'third', FAKE_WSB_SLOW: 'third' }, (out) => `$tag = & (Get-Module LbaSandbox) { $script:RunTag }
+    Set-Content -LiteralPath (Join-Path '${out}' "steps\\03-$tag-third.exit") -Value 0
+    Set-Content -LiteralPath (Join-Path '${out}' "steps\\03-$tag-third.log") -Value 'stale log'
+    [void](Invoke-LbaSandbox -Name 'third' -TimeoutSec 20 -Script 'Write-Output three')`);
+  assert.equal(r.status, 4, `the stale exit 0 was read as the result: ${r.stdout}${r.stderr}`);
+  assert.match(r.stderr, /Sandbox step 'third' exited 7: fake step 03-\w+-third/);
+  const cmd = readFileSync(join(here, 'in-sandbox', 'step.cmd'), 'utf8');
+  assert.ok(cmd.indexOf('del /f /q "C:\\results\\steps\\%S%.exit"') > 0 && cmd.indexOf('del /f /q') < cmd.indexOf('powershell.exe'), 'step.cmd deletes its .exit before running');
+  // Two invocations never share a step name, so an attached run cannot meet an earlier run's files.
+  const a = live('tag-a').log.filter((l) => /step\.cmd/.test(l)).map((l) => l.match(/step\.cmd (\S+)/)[1]);
+  const b = live('tag-b').log.filter((l) => /step\.cmd/.test(l)).map((l) => l.match(/step\.cmd (\S+)/)[1]);
+  assert.equal(a.length, 2);
+  assert.deepEqual(a.filter((x) => b.includes(x)), [], `${a} vs ${b}`);
+}, { needsPwsh: true });
+
+test('S13', 'a node.exe without the .nvmrc ProductVersion (empty, non-PE) is refused with exit 2', () => {
+  for (const d of ['probe-loopback', 'sign-release']) {
+    const r = ps(d, { ...ARGS[d](), NodeDir: badNode });
+    assert.equal(r.status, 2, `${d}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /node\.exe is node '' \(its ProductVersion\), not the candidate's \.nvmrc/);
+  }
+  const plan = ps('probe-loopback', ARGS['probe-loopback']()).plan;
+  assert.match(plan[step(plan, 'sbx-run', 'bootstrap')].detail, new RegExp(`node --version must be v${process.version.slice(1).replace(/\./g, '\\.')}`));
 }, { needsPwsh: true });
 
 let passed = 0;

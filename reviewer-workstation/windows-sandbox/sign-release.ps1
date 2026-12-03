@@ -14,7 +14,9 @@
     render         -Route UI: in-sandbox\ui-verdict.ps1 drives "Render Reviewer Verdict" (two attempts, then the CLI)
                    -Route Cli: sign-visual-verdict.mjs signs the same request with the same key
                    -Route Manual: the reviewer renders the verdict on the Sandbox desktop; the driver waits
-    verify         verify-visual-review.mjs against -Allowlist; the target must be this candidate on WINDOWS_VM
+    verify         the host checks the signed decision equals -Verdict and the target is this candidate on WINDOWS_VM
+                   (else exit 5); a signed 'changes' or 'fail' verdict ends the run here with exit 5 and no quorum;
+                   a pass is verified with verify-visual-review.mjs against -Allowlist
     quorum         sign-release-quorum.mjs with C:\keys\reviewer-quorum.pem over -Attestation, then verify-quorum-signoff.mjs
   The route actually used is written to sign-route.json and appended to the verdict notes (ADR-0096 decision 6).
   Results (in -Out): visual-verdict-<v>.json, quorum-signoff-<v>.json, review-target.json, sign-route.json, ui\*.png,
@@ -121,12 +123,15 @@ Invoke-LbaMain {
     }
     if ($used -eq 'Manual') { Wait-LbaManualVerdict -Vars $vars -TimeoutSec $ManualTimeoutSec }
     $routeLog.used = $used
-    Test-LbaSandboxVerdict -Vars $vars
-    Invoke-LbaQuorumSign -Vars $vars
-    Test-LbaSandboxQuorum -Vars $vars
     Add-LbaStep 'host-write' 'sign-route.json' 'the requested and used route and each UI attempt'
     if (-not (Test-LbaDryRun)) {
       [IO.File]::WriteAllText((Join-Path $Out 'sign-route.json'), (ConvertTo-Json -InputObject $routeLog -Depth 5) + "`n", (New-Object Text.UTF8Encoding($false)))
+    }
+    # A signed 'changes' or 'fail' verdict ends the run here with exit 5; only a pass goes on to the quorum.
+    if (-not (Test-LbaSandboxVerdict -Vars $vars)) { return }
+    Invoke-LbaQuorumSign -Vars $vars
+    Test-LbaSandboxQuorum -Vars $vars
+    if (-not (Test-LbaDryRun)) {
       Write-Output "sign-release: $Verdict verdict ($used route) and quorum sign-off for $Component $Version in $Out"
     }
   }

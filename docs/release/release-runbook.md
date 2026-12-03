@@ -142,6 +142,12 @@ owner-only ACL, maps it read-write for that run only, and writes only the public
 signing run maps it read-only, and no other run maps it. Every run scans its results for private-key material and
 exits 5 on a hit.
 
+Verdict decision: `sign-release.ps1` (and `render-verdict.ps1 render`) checks on the host that the signed decision is
+the requested `-Verdict`, and exits 5 if it is not. A UI record of another decision is deleted and that attempt fails,
+so the CLI fallback signs the requested decision. With `-Verdict changes` or `-Verdict fail` the run stops after the
+signed verdict with exit 5 (`VERDICT_CHANGES` / `VERDICT_FAIL` on the `LBA_FAIL=` line) and signs no quorum; only a
+verified pass exits 0. Exit 4 is reserved for a step that failed inside the Sandbox.
+
 The steps it composes, for diagnosis: after the WIN reviewer agent reports its stage task, await its correlated
 `DONE` frame and then build the composite-ready artifact:
 

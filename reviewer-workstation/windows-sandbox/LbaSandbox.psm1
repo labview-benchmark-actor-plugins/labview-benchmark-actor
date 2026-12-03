@@ -17,6 +17,8 @@ Import-Module (Join-Path $PSScriptRoot '..\hyperv\LbaHyperV.psm1')
 $script:MutexName = 'Local\ecosystem-wsb-test'
 $script:Station = $null
 $script:StepNo = 0
+$script:RunTag = 'run'
+$script:NodeVersion = $null
 $script:Lock = $null
 
 # The wsb client. LBA_WSB names another one (the selftest's recorder); the default is wsb on PATH.
@@ -126,7 +128,8 @@ function Resolve-LbaKit {
   $nodeExe = Join-Path $NodeDir 'node.exe'
   Assert-LbaArgument (Test-Path -LiteralPath $nodeExe) "$nodeExe does not exist (the kit needs node v$nodeVersion win-x64, the candidate's .nvmrc)"
   $have = [string](Get-Item -LiteralPath $nodeExe).VersionInfo.ProductVersion
-  Assert-LbaArgument ((-not $have) -or $have.TrimStart('v') -eq $nodeVersion) "$nodeExe is node $have, not the candidate's .nvmrc $nodeVersion"
+  Assert-LbaArgument ([bool]$have -and $have.TrimStart('v') -eq $nodeVersion) "$nodeExe is node '$have' (its ProductVersion), not the candidate's .nvmrc $nodeVersion"
+  $script:NodeVersion = $nodeVersion
   $r = [ordered]@{ Kit = $Kit; NodeDir = $NodeDir; NodeVersion = $nodeVersion; GitDir = $null; LbabusExe = $null; VsCodeZip = $null }
   if ($NeedsGit) {
     if (-not $GitDir) { Assert-LbaArgument ([bool]$Kit) 'give -Kit or -GitDir'; $GitDir = Join-Path $Kit 'mingit' }
@@ -288,7 +291,9 @@ function Invoke-LbaSandbox {
   param([Parameter(Mandatory)][string]$Name, [ValidateSet('System', 'User')][string]$As = 'System', [Parameter(Mandatory)][string]$Script,
         [hashtable]$Vars = @{}, [int]$TimeoutSec = 300, [switch]$Background, [switch]$AllowFail, [string]$Describe = '')
   $script:StepNo += 1
-  $base = '{0:D2}-{1}' -f $script:StepNo, ($Name -replace '[^A-Za-z0-9]+', '-').Trim('-')
+  # The run tag is fresh per driver invocation, so a later invocation attached to the same results folder (render-verdict.ps1)
+  # never reuses an earlier step's .exit or .log.
+  $base = '{0:D2}-{1}-{2}' -f $script:StepNo, $script:RunTag, ($Name -replace '[^A-Za-z0-9]+', '-').Trim('-')
   $detail = "as $As"
   if ($Background) { $detail += ', in the background' }
   if ($Describe) { $detail += ": $Describe" }
@@ -308,6 +313,10 @@ function Invoke-LbaSandbox {
   $wsb = Get-LbaWsbCommand
   $handle.ExitFile = Join-Path $st.Results "steps\$base.exit"
   $handle.LogFile = Join-Path $st.Results "steps\$base.log"
+  foreach ($f in @($handle.ExitFile, $handle.LogFile)) {
+    if (Test-Path -LiteralPath $f) { Remove-Item -Force -LiteralPath $f }
+    if (Test-Path -LiteralPath $f) { throw "LBA_HOST: cannot remove the stale $f before Sandbox step '$Name'" }
+  }
   $handle | Add-Member -NotePropertyName Exec -NotePropertyValue @($wsb, $st.Id, $role, "cmd.exe /c C:\lba-run\in-sandbox\step.cmd $base")
   $handle | Add-Member -NotePropertyName Launches -NotePropertyValue 0
   Start-LbaSandboxExec -Handle $handle
@@ -387,8 +396,11 @@ function Use-LbaStation {
   Assert-LbaArgument ([bool](Get-Process -Id $s.ownerPid -ErrorAction SilentlyContinue)) "the driver that owns Sandbox $SandboxId (pid $($s.ownerPid)) is gone"
   Assert-LbaArgument (Test-Path -LiteralPath (Join-Path $s.control 'run\steps')) "the control folder $($s.control) is gone"
   $script:Station = [pscustomobject]@{ Id = $SandboxId; Control = $s.control; Results = $Out; Jobs = (New-Object System.Collections.ArrayList); Title = 'attached' }
-  $script:StepNo = 50 + (Get-Random -Maximum 40)
+  $script:StepNo = 0
+  $script:RunTag = New-LbaRunTag
 }
+
+function New-LbaRunTag { return ((Get-Date).ToUniversalTime().ToString('HHmmss') + [guid]::NewGuid().ToString('N').Substring(0, 4)) }
 
 # One Sandbox lifetime: refuse an existing -Out, write the control folder (step scripts, in-sandbox helpers, the
 # explicit -Inputs), write the .wsb, take the mutex, start, optionally connect, run -Body, and in finally stop the
@@ -411,6 +423,7 @@ function Invoke-LbaStation {
   Add-LbaStep 'wsb-config' "$Out\sandbox.wsb" ('Networking Disable; ' + (Get-LbaMapSummary -Maps $config.Maps))
   $script:Station = [pscustomobject]@{ Id = $null; Control = $control; Results = $Out; Jobs = (New-Object System.Collections.ArrayList); Title = $Title }
   $script:StepNo = 0
+  $script:RunTag = New-LbaRunTag
   if (-not (Test-LbaDryRun)) {
     New-Item -ItemType Directory -Force -Path (Join-Path $Out 'steps'), (Join-Path $control 'run\steps'), (Join-Path $control 'in') | Out-Null
     Copy-Item -Path (Join-Path $PSScriptRoot 'in-sandbox') -Destination (Join-Path $control 'run') -Recurse
@@ -450,12 +463,15 @@ function Assert-LbaLbabusPin {
   return [pscustomobject]@{ Asset = $asset; Sha256 = $pin }
 }
 
-# Station bootstrap (System): the pinned lbabus to C:\lba-tools\lbabus\lbabus.exe, re-hashed inside; VS Code unzipped.
+# Station bootstrap (System): node --version must be the candidate's .nvmrc version (Resolve-LbaKit checked the same on
+# the host); the pinned lbabus to C:\lba-tools\lbabus\lbabus.exe, re-hashed inside; VS Code unzipped.
 function Invoke-LbaBootstrap {
   [CmdletBinding()] param([Parameter(Mandatory)][hashtable]$Vars, [switch]$VsCode)
-  $what = 'copy lbabus to C:\lba-tools\lbabus\lbabus.exe; its sha256 must equal the pin'
+  if (-not $Vars['nodeVersion']) { $Vars['nodeVersion'] = $script:NodeVersion }
+  Assert-LbaArgument ([bool]$Vars['nodeVersion']) 'the expected node version is unknown; call Resolve-LbaKit first'
+  $what = "node --version must be v$($Vars['nodeVersion']); copy lbabus to C:\lba-tools\lbabus\lbabus.exe; its sha256 must equal the pin"
   if ($VsCode) { $what += '; unzip VS Code to C:\Program Files\Microsoft VS Code' }
-  $body = '$a = @(''-NoProfile'', ''-ExecutionPolicy'', ''Bypass'', ''-File'', ''C:\lba-run\in-sandbox\bootstrap.ps1'', ''-Lbabus'', $V.lbabus, ''-LbabusSha256'', $V.pin)'
+  $body = '$a = @(''-NoProfile'', ''-ExecutionPolicy'', ''Bypass'', ''-File'', ''C:\lba-run\in-sandbox\bootstrap.ps1'', ''-Lbabus'', $V.lbabus, ''-LbabusSha256'', $V.pin, ''-NodeVersion'', $V.nodeVersion)'
   if ($VsCode) { $body += "`r`n" + '$a += @(''-VsCodeZip'', $V.vscode)' }
   $body += "`r`n" + 'Invoke-LbaNative powershell.exe $a'
   [void](Invoke-LbaSandbox -Name 'bootstrap' -Describe $what -Vars $Vars -TimeoutSec 600 -Script $body)
@@ -612,6 +628,7 @@ $verdicts = Join-Path $handoff 'verdicts'
 New-Item -ItemType Directory -Force -Path $verdicts | Out-Null
 $key = Join-Path $env:USERPROFILE ('.config\lba\reviewer\' + $V.version + '\reviewer-visual.pem')
 $file = Join-Path $verdicts ($V.component + '-' + $V.version + '.json')
+Remove-Item -Force -ErrorAction SilentlyContinue $file
 Invoke-LbaNative node @('C:\src\reviewer-workstation\sign-visual-verdict.mjs', '--key', $key, '--request', $reqFile, '--out', $file)
 Copy-Item -LiteralPath $file -Destination ('C:\results\visual-verdict-' + $V.version + '.json') -Force
 '@)
@@ -640,19 +657,42 @@ Copy-Item -LiteralPath $file -Destination ('C:\results\visual-verdict-' + $V.ver
 '@)
 }
 
-# Verifies the collected verdict: target, decision and the enrolled visual key (candidate verify-visual-review.mjs).
-function Test-LbaSandboxVerdict {
+# Checks the collected verdict on the host: its target is the candidate on WINDOWS_VM and its decision is the requested
+# -Verdict, so a misplaced click can never turn into another decision. Reads one JSON file; runs no repository code.
+function Assert-LbaVerdictDecision {
   [CmdletBinding()] param([Parameter(Mandatory)][hashtable]$Vars)
-  [void](Invoke-LbaSandbox -Name 'verify the verdict' -Describe "candidate verify-visual-review.mjs --verdict visual-verdict-$($Vars.version).json --allowlist $($Vars.allowlist) --min 1" -Vars $Vars -Script @'
-Invoke-LbaNative node @('C:\src\tools\release-governance\verify-visual-review.mjs', '--verdict', ('C:\results\visual-verdict-' + $V.version + '.json'), '--allowlist', $V.allowlist, '--min', '1')
-'@)
-  Add-LbaStep 'host-check' "visual-verdict-$($Vars.version).json" "the target is $($Vars.component) $($Vars.version) $($Vars.commit) <vsix sha256>; station WINDOWS_VM"
+  Add-LbaStep 'host-check' "visual-verdict-$($Vars.version).json" "the decision is '$($Vars.verdict)'; the target is $($Vars.component) $($Vars.version) $($Vars.commit) <vsix sha256>; station WINDOWS_VM"
   if (Test-LbaDryRun) { return }
   $r = Read-LbaResultJson -Name "visual-verdict-$($Vars.version).json"
+  if ([string]$r.verdict.verdict -ne $Vars.verdict) {
+    throw "LBA_GATE: the signed verdict's decision is '$($r.verdict.verdict)', not the requested '$($Vars.verdict)'; it is not used"
+  }
   $t = $r.verdict.target
   if ($t.component -ne $Vars.component -or $t.version -ne $Vars.version -or $t.commit -ne $Vars.commit -or $t.vsixSha256 -ne $Vars.vsixSha -or $r.verdict.station -ne 'WINDOWS_VM') {
     throw "LBA_GATE: the verdict binds $($t.component) $($t.version) $($t.commit) $($t.vsixSha256) at $($r.verdict.station), not the candidate on WINDOWS_VM"
   }
+}
+
+# A signed 'changes' or 'fail' verdict is the result of the review: the run stops after it with exit 5 (LBA_GATE), with
+# no pass verification and no quorum sign-off. Returns $true under -WhatIf, where the plan ends here.
+function Stop-LbaUnlessPass {
+  [CmdletBinding()] param([Parameter(Mandatory)][hashtable]$Vars)
+  if ($Vars.verdict -eq 'pass') { return $false }
+  Add-LbaStep 'stop' "visual-verdict-$($Vars.version).json" "the signed '$($Vars.verdict)' verdict is the result; no quorum sign-off (exit 5)"
+  if (Test-LbaDryRun) { return $true }
+  throw "LBA_GATE: VERDICT_$($Vars.verdict.ToUpperInvariant()): the reviewer signed '$($Vars.verdict)' for $($Vars.component) $($Vars.version) (visual-verdict-$($Vars.version).json); the release stops here"
+}
+
+# Checks the collected verdict (Assert-LbaVerdictDecision), stops on a signed 'changes' or 'fail', and verifies a pass
+# against the enrolled visual key (candidate verify-visual-review.mjs, which accepts only a pass).
+function Test-LbaSandboxVerdict {
+  [CmdletBinding()] param([Parameter(Mandatory)][hashtable]$Vars)
+  Assert-LbaVerdictDecision -Vars $Vars
+  if (Stop-LbaUnlessPass -Vars $Vars) { return $false }
+  [void](Invoke-LbaSandbox -Name 'verify the verdict' -Describe "candidate verify-visual-review.mjs --verdict visual-verdict-$($Vars.version).json --allowlist $($Vars.allowlist) --min 1" -Vars $Vars -Script @'
+Invoke-LbaNative node @('C:\src\tools\release-governance\verify-visual-review.mjs', '--verdict', ('C:\results\visual-verdict-' + $V.version + '.json'), '--allowlist', $V.allowlist, '--min', '1')
+'@)
+  return $true
 }
 
 # The machine quorum sign-off with C:\keys\reviewer-quorum.pem (read-only), then its verification.
@@ -706,4 +746,4 @@ Export-ModuleMember -Function Start-LbaPlan, Test-LbaDryRun, Add-LbaStep, Get-Lb
   Enter-LbaSandboxLock, Exit-LbaSandboxLock, Start-LbaSandbox, Stop-LbaSandbox, Connect-LbaSandbox, Invoke-LbaSandbox, Wait-LbaSandboxStep, Wait-LbaSandboxLog,
   Use-LbaStation, Invoke-LbaStation, Read-LbaResultJson, Get-LbaStation, Assert-LbaLbabusPin, Invoke-LbaBootstrap, Invoke-LbaStagePlan, Invoke-LbaInstall,
   Assert-LbaStagedFrame, Assert-LbaKeyDirOutsideRepos, Write-LbaControlFile, Invoke-LbaStageVsix, Invoke-LbaGuard, Invoke-LbaConfigureVisual,
-  Set-LbaSandboxTarget, Invoke-LbaUiVerdict, Invoke-LbaCliVerdict, Wait-LbaManualVerdict, Save-LbaSandboxVerdict, Test-LbaSandboxVerdict, Invoke-LbaQuorumSign, Test-LbaSandboxQuorum
+  Set-LbaSandboxTarget, Invoke-LbaUiVerdict, Invoke-LbaCliVerdict, Wait-LbaManualVerdict, Save-LbaSandboxVerdict, Assert-LbaVerdictDecision, Stop-LbaUnlessPass, Test-LbaSandboxVerdict, Invoke-LbaQuorumSign, Test-LbaSandboxQuorum

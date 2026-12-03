@@ -7,7 +7,9 @@
   never takes the mutex: the owning run holds both and stops the Sandbox at its end.
     guard       the staged VSIX must hash to the candidate's sha256 (candidate verify-staged-vsix.mjs)
     set-target  guard, then bind handoff\review-target.json again (build-review-target.mjs)
-    render      drive "Render Reviewer Verdict" with in-sandbox\ui-verdict.ps1 (-Verdict, -Notes)
+    render      drive "Render Reviewer Verdict" with in-sandbox\ui-verdict.ps1 (-Verdict, -Notes); the host checks the
+                signed decision equals -Verdict and the target is the candidate (else exit 5); a signed 'changes' or
+                'fail' verdict then exits 5, as sign-release.ps1 does
     collect     copy handoff\verdicts\<component>-<version>.json to visual-verdict-<version>.json in -Out
   The candidate values (commit, VSIX sha256, extension id, evidence) come from the station's stage-plan.json.
 .EXAMPLE
@@ -52,7 +54,9 @@ Invoke-LbaMain {
       if ($text) { $text += "`n" }
       Write-LbaControlFile -Name $vars.notesFile -Text ($text + 'route: ui (windows-sandbox render-verdict.ps1)')
       $h = Invoke-LbaUiVerdict -Vars $vars -Attempt 1 -TimeoutSec $TimeoutSec
-      if (-not (Test-LbaDryRun) -and $h.Exit -ne 0) { throw "LBA_GUEST: the UI did not write the verdict within $TimeoutSec s (log: $($h.LogFile)); render it by hand in the Sandbox window" }
+      if (-not (Test-LbaDryRun) -and $h.Exit -ne 0) { throw "LBA_GUEST: the UI did not write the '$Verdict' verdict within $TimeoutSec s (log: $($h.LogFile)); render it by hand in the Sandbox window" }
+      Assert-LbaVerdictDecision -Vars $vars
+      [void](Stop-LbaUnlessPass -Vars $vars)
     }
     'collect' { Save-LbaSandboxVerdict -Vars $vars }
   }

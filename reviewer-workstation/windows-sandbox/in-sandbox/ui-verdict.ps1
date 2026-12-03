@@ -1,7 +1,8 @@
 # ui-verdict.ps1 -- runs INSIDE the Windows Sandbox as the logged-on user (ExistingLogin, after wsb connect). Drives
 # "LabVIEW Benchmark Actor: Render Reviewer Verdict" in VS Code with SendKeys: the command palette, the verdict
 # notification (focused with "Notifications: Focus Notification Toast") and the notes input box. Succeeds only when the
-# extension wrote handoff\verdicts\<component>-<version>.json within -TimeoutSec, and copies it to -Out.
+# extension wrote handoff\verdicts\<component>-<version>.json within -TimeoutSec with the -Verdict decision, and copies
+# it to -Out; a record of another decision is deleted and the script fails (Confirm-UiVerdict in ui-lib.ps1).
 # Prints UI_VERDICT_MS=<elapsed> and saves a screenshot after each stage under -ShotDir.
 #   powershell -File C:\lba-run\in-sandbox\ui-verdict.ps1 -Version 2.0.0 -NotesFile C:\in\verdict-notes.txt -Out C:\results\visual-verdict-2.0.0.json
 param(
@@ -46,6 +47,7 @@ while (-not (Test-Path -LiteralPath $verdictFile)) {
 Start-Sleep -Milliseconds 500
 Shot 'signed'
 $ms = [int]((Get-Date) - $started).TotalMilliseconds
+Confirm-UiVerdict -VerdictFile $verdictFile -Out $Out -Label $Verdict
 Copy-Item -LiteralPath $verdictFile -Destination $Out -Force
 $v = Get-Content -Raw -LiteralPath $Out | ConvertFrom-Json
 Write-Output "UI_VERDICT_MS=$ms"

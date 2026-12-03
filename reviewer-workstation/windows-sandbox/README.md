@@ -37,7 +37,13 @@ Add `-WhatIf` (alias of `-DryRun`) to any driver to print the ordered plan, endi
 without calling `wsb`, taking the mutex or writing a file.
 
 Exit codes: 0 pass, 2 usage, 3 timeout, 4 guest (a step inside the Sandbox failed), 5 gate (a check failed, including
-private-key material in the results), 6 host. Every failure names the step on a final `LBA_FAIL=` line.
+private-key material in the results and a signed verdict whose decision is not `-Verdict`; also a signed `changes` or
+`fail` verdict, see below), 6 host. Every failure names the step on a final `LBA_FAIL=` line.
+
+`sign-release.ps1` and `render-verdict.ps1 render` check on the host that the signed decision equals `-Verdict`
+(`LBA_GATE`, exit 5, otherwise). With `-Verdict changes` or `-Verdict fail` they stop right after the signed verdict
+with exit 5 and `LBA_FAIL=LBA_GATE: VERDICT_CHANGES: ...` or `VERDICT_FAIL: ...`: that verdict is the review's result,
+kept as `visual-verdict-<v>.json` in `-Out`, and no quorum is signed. Exit 0 always means a verified pass.
 
 ## Isolation
 
@@ -81,7 +87,7 @@ the results or any other mapped folder, and keys are never overwritten. A key fi
 | `win-plane-validate.ps1 -CandidateRepo -Branch -ExpectCommit [-Bundle] [-NpmCache] [-Kit\|-NodeDir -GitDir] [-TimeoutSec 3600]` | clones `-Bundle` (or a bundle of the candidate's `.git`, made inside the Sandbox), `npm ci` offline (`npm_config_offline=true`) from the cache, runs the candidate's WIN-plane validator | `winPlaneReady` is true and the head equals `-ExpectCommit` |
 | `release-stage-win.ps1 -Version -Commit -Vsix -Attestation -CandidateRepo [-Kit\|-NodeDir -LbabusExe -VsCodeZip] [-TcpPort 7420] [-Reviewer] [-TimeoutSec 300]` | the hyperv order over loopback: compare tooling, lbabus pin, VSIX hash, plan, stage, install, awaiter, send, record | `staged-frame-WIN-<version>.json`: a matched `release-stage@1` DONE from WIN bound to the candidate |
 | `generate-keys.ps1 -Version -CandidateRepo -KeyDir [-Kit\|-NodeDir] [-Reviewer]` | enrolls the visual and quorum keys into `C:\keys` | the public entries in the results; no private key in them |
-| `sign-release.ps1 -Version -Commit -Vsix -Attestation -CandidateRepo -KeyDir [-Kit\|...] [-Allowlist] [-Route UI\|Cli\|Manual] [-Verdict pass\|changes\|fail] [-Notes] [-UiAttempts 2] [-UiTimeoutSec 120] [-NoFallback]` | one signed-in lifetime: stage, guard (reviewed == shipped), install, configure, set the review target, render the visual verdict, verify it, sign and verify the quorum | `visual-verdict-<v>.json` and `quorum-signoff-<v>.json` verify against `-Allowlist` |
+| `sign-release.ps1 -Version -Commit -Vsix -Attestation -CandidateRepo -KeyDir [-Kit\|...] [-Allowlist] [-Route UI\|Cli\|Manual] [-Verdict pass\|changes\|fail] [-Notes] [-UiAttempts 2] [-UiTimeoutSec 120] [-NoFallback]` | one signed-in lifetime: stage, guard (reviewed == shipped), install, configure, set the review target, render the visual verdict, verify it, sign and verify the quorum | `visual-verdict-<v>.json` (decision `pass`) and `quorum-signoff-<v>.json` verify against `-Allowlist`; a signed `changes` or `fail` exits 5 after the verdict |
 | `render-verdict.ps1 guard\|set-target\|render\|collect -SandboxId -Out -Version [-Verdict] [-Notes]` | acts on the Sandbox a running `sign-release.ps1` holds (its `-Out` folder names the id) | as the Hyper-V step |
 | `render-quorum.ps1 sign\|verify\|all -Version -Attestation -CandidateRepo [-KeyDir] [-Signoff] [-Allowlist]` | signs with `C:\keys\reviewer-quorum.pem` (read-only), or verifies a sign-off with no key mapped | `verify-quorum-signoff.mjs` exits 0 |
 | `exercise.ps1 -Suite tc -CandidateRepo -Vsix [-Kit\|...]` | the reviewer manual test cases that can be driven: TC-00/01/04/05/07/10 automated, TC-02/03/06/08 screenshots for review, TC-09/11 reported blocked | `tc\index.json` (statuses and sha256 of every file); exit 5 on a FAIL |
@@ -99,7 +105,9 @@ takes `-Out` (the new results folder), `-WhatIf` and `-Network` (always refused)
 - **UI** (default): `in-sandbox\ui-verdict.ps1` starts VS Code with a quiet workbench (no welcome page, walkthroughs,
   AI onboarding or workspace-trust prompt), runs "Render Reviewer Verdict" from the command palette, answers the
   notification and the notes input box, and waits for `handoff\verdicts\extension-<v>.json` (`-UiTimeoutSec`, 120 s).
-  It tries `-UiAttempts` times; then, unless `-NoFallback`, it falls back to the CLI route.
+  The signed decision must be the button asked for: a record of another decision (a Tab that landed one button off) is
+  deleted and the attempt fails. It tries `-UiAttempts` times; then, unless `-NoFallback`, it falls back to the CLI
+  route, which signs the requested decision.
 - **Cli**: `sign-visual-verdict.mjs` signs the same request with the same key in the Sandbox.
 - **Manual**: the reviewer renders the verdict on the Sandbox desktop; the driver waits up to `-ManualTimeoutSec`.
 
@@ -120,6 +128,8 @@ release data files the builders read are excluded, each with a reason in that fi
 runs every driver with `-WhatIf` and the module against a fake `wsb` client, a PowerShell recorder named by
 `LBA_WSB`. A `wsb.cmd` shim is not used, because `cmd.exe` would re-parse the `.wsb` XML. It proves that every
 configuration disables networking and `-Network` exits 2, that the key map is read-write only in `generate-keys`, that
-no key path is copied in, that `release-stage-win.ps1` keeps the hyperv order, that a planted private key exits 5, and
-that `-WhatIf` calls no `wsb`. The pwsh cases need pwsh on Windows and are reported as skipped elsewhere. Run it inside
+no key path is copied in, that `release-stage-win.ps1` keeps the hyperv order, that a planted private key exits 5, that
+a signed decision other than `-Verdict` is refused (exit 5) and a UI record of another decision is deleted, that a stale
+step `.exit` file is never read as a new step's result, that a `node.exe` without the `.nvmrc` ProductVersion is
+refused, and that `-WhatIf` calls no `wsb`. The pwsh cases need pwsh on Windows and are reported as skipped elsewhere. Run it inside
 a Sandbox or on the Linux workstation, as all repository code.
