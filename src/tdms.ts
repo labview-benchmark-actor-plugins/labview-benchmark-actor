@@ -29,6 +29,12 @@ export const TDMS_SPLIT_CAP_BYTES = 4294967295;
 export const TDMS_GROUP = 'Images';
 export const TDMS_MANIFEST_FILE = 'index.json';
 export const TDMS_JOURNAL_FILE = 'index.journal.jsonl';
+/**
+ * LBA-REQ-110: names the capture whose writer made the series ({"Capture":"<id>"}). A writer given an owner writes it,
+ * synced, once it has created the series' journal exclusively and before it journals its first frame, and it is never
+ * removed: a series that was already in the folder, which the writer refused, never names this capture.
+ */
+export const TDMS_OWNER_FILE = 'index.owner.json';
 export const TDMS_LEAD_IN_BYTES = 28;
 export const TDMS_PIXEL_FORMAT = 'XRGB U32 LE (0x00RRGGBB)';
 /** The writer writes and reads back at most this many bytes at a time, so it can give the drive to PNG frames in between. */
@@ -377,6 +383,11 @@ export class TdmsVerifyError extends Error {
   readonly code = 'TDMS_VERIFY';
 }
 
+/** Recovery was given a capture owner, but its snapshot no longer proves this series belongs to that capture. */
+export class TdmsNotOwnedError extends Error {
+  readonly code = 'TDMS_NOT_OWNED';
+}
+
 const notOwnFolder = (dir: string): TdmsVerifyError =>
   new TdmsVerifyError(`${dir} is not a folder of its own (a symbolic link, a junction or a file), so TDMS neither writes nor recovers a series there`);
 
@@ -495,6 +506,11 @@ export interface TdmsSeriesOptions {
    * replaced since it was made, a link or junction back to it included.
    */
   parent?: OwnFolder;
+  /**
+   * LBA-REQ-110: the capture this series is written for. The writer names it in TDMS_OWNER_FILE before its first frame
+   * is journaled, so Stop recovers or reads, after a worker died, only the series this capture's writer made.
+   */
+  owner?: string;
 }
 
 interface OpenSplit {
@@ -547,6 +563,9 @@ export class TdmsSeriesWriter {
   private readonly parent: OwnFolder | undefined;
   /** Each file this writer created, as it was created: one replaced at its name since is not removed. */
   private readonly made = new Map<string, FileIdentity>();
+  /** The capture named in TDMS_OWNER_FILE, and whether that file is written. */
+  private readonly owner: string | undefined;
+  private claimed = false;
 
   constructor(readonly dir: string, options: TdmsSeriesOptions = {}) {
     this.capBytes = options.capBytes ?? TDMS_SPLIT_CAP_BYTES;
@@ -556,6 +575,7 @@ export class TdmsSeriesWriter {
     this.pace = options.pace;
     this.ioChunkBytes = options.ioChunkBytes ?? TDMS_IO_CHUNK_BYTES;
     this.stream = options.stream;
+    this.owner = options.owner;
     if (this.stream) {
       const metadata = tdmsStreamHeaderMetadata(this.stream);
       this.header = {
@@ -675,7 +695,9 @@ export class TdmsSeriesWriter {
    * and one that committed no frame otherwise (its first frame failed the split cap, the free-space check or its
    * journal line, say) returns its empty manifest without writing index.json. An index.json written by either could
    * replace another series' or hide that series' journal from recovery. A journal it created holds no whole line, and is
-   * removed.
+   * removed. Just before index.json is renamed into place, once both folders are checked, each split it lists and that
+   * split's index must still be the file this writer created (checkSplits): one moved, removed or replaced since, after
+   * a rollover too, is a TdmsVerifyError, the temporary file is removed, and the journal stays for recovery.
    */
   finish(): TdmsSeriesManifest {
     if (!this.finished) {
@@ -701,7 +723,7 @@ export class TdmsSeriesWriter {
     const manifest: TdmsSeriesManifest = { NorthStarPath: '', Frames: this.frames, Splits: this.splits, Hits: [] };
     let unwritten: unknown;
     try {
-      writeManifestSync(this.dir, manifest, () => this.checkFolders());
+      writeManifestSync(this.dir, manifest, () => this.checkFolders(), () => this.checkSplits());
     } catch (error) {
       unwritten = error;
     }
@@ -766,9 +788,67 @@ export class TdmsSeriesWriter {
    */
   private journal(line: Buffer, paced = false): void {
     if (this.journalFd === undefined) this.journalFd = this.create(path.join(this.dir, TDMS_JOURNAL_FILE));
+    if (this.owner !== undefined && !this.claimed) this.claim(this.owner);
     this.writeAll(this.journalFd, line, this.journalLength, paced);
     this.journalLength += line.length;
     this.journaled = true;
+  }
+
+  /**
+   * LBA-REQ-110: writes TDMS_OWNER_FILE, naming `owner`, and syncs it. It is created exclusively (create) only once this
+   * writer created the journal, so a folder that already held a series never gets it. A write that fails removes the
+   * file and is thrown, so no frame is journaled without it.
+   */
+  private claim(owner: string): void {
+    const file = path.join(this.dir, TDMS_OWNER_FILE);
+    const ownerFd = this.create(file);
+    // Like index.json, the owner file is not part of a frame's space check.
+    const left = this.toWrite;
+    let failure: unknown;
+    try {
+      this.writeAll(ownerFd, Buffer.from(`${JSON.stringify({ Capture: owner })}\n`), 0, false);
+      this.io.sync(ownerFd);
+    } catch (error) {
+      failure = error;
+    }
+    this.toWrite = left;
+    try {
+      this.io.close(ownerFd);
+    } catch (error) {
+      failure ??= error;
+    }
+    if (failure !== undefined) {
+      try {
+        this.removeOwn(file);
+      } catch {
+        /* a file left at its name makes the next claim's exclusive create fail, so nothing is journaled */
+      }
+      throw failure;
+    }
+    this.claimed = true;
+  }
+
+  /**
+   * LBA-REQ-110: each split index.json lists, and its index, is still the file this writer created at its name (its
+   * device and inode, from TdmsFileIo.identity), so index.json never counts frames a reader would not find there, or
+   * find in another file. An io without identity (one keeping its files in RAM) has nothing to check.
+   */
+  private checkSplits(): void {
+    for (const split of this.splits) {
+      for (const file of [split.SplitPath, `${split.SplitPath}_index`]) {
+        const created = this.made.get(file);
+        if (created === undefined) continue;
+        let stats: BigIntStats | undefined;
+        try {
+          stats = lstatSync(file, { bigint: true });
+        } catch (error) {
+          if (!isMissing(error)) throw error;
+        }
+        if (!stats?.isFile() || stats.dev !== created.dev || stats.ino !== created.ino) {
+          throw new TdmsVerifyError(`${path.basename(file)} is no longer the file TDMS wrote (it was moved, removed or replaced), so ${TDMS_MANIFEST_FILE} is not written and the journal stays for recovery`);
+        }
+      }
+    }
   }
 
   /**
@@ -982,9 +1062,10 @@ const manifestTempPath = (dir: string): string => path.join(dir, `${TDMS_MANIFES
  * (exclusively, so not through a link), synced, and renamed over index.json, so an index.json that is a hard or
  * symbolic link is replaced, and the file it names is not written. A failure leaves index.json as it was and removes
  * the temporary file. `check` is called before the temporary file is created, after it is opened, before the rename
- * and before a removal, and throws to stop there.
+ * and before a removal, and throws to stop there. `ready` is called once more, after the last `check` and just before
+ * the rename, and throws to stop there.
  */
-function writeManifestSync(dir: string, manifest: TdmsSeriesManifest, check: () => void = () => undefined): void {
+function writeManifestSync(dir: string, manifest: TdmsSeriesManifest, check: () => void = () => undefined, ready: () => void = () => undefined): void {
   check();
   const temp = manifestTempPath(dir);
   const fd = openSync(temp, 'wx');
@@ -997,6 +1078,7 @@ function writeManifestSync(dir: string, manifest: TdmsSeriesManifest, check: () 
       closeSync(fd);
     }
     check();
+    ready();
     renameSync(temp, path.join(dir, TDMS_MANIFEST_FILE));
   } catch (error) {
     try {
@@ -1019,13 +1101,13 @@ const folderAt = (file: string): Error => Object.assign(new Error(`EISDIR: illeg
 /**
  * Reads `file` in a series folder without following a link (O_NOFOLLOW where the platform has it) through a read-only
  * handle checked to be the file checked (same inode), handing each chunk read (TDMS_TEXT_CHUNK_BYTES at most) to
- * `take`, which returns false to read no further. Returns true once read; undefined when it is missing; FOREIGN when it
- * is not the series' own: a hard or symbolic link (it could name another series' file), or a file replaced while it was
- * opened, before any chunk is read. A folder, and any other failure to read it (EIO, EACCES), is thrown. `stop` is
- * called before the check, the open, the handle's check and each read of a chunk, and throws to end it, so a drive that
- * stalls a read is not read again after the deadline.
+ * `take`, which returns false to read no further. Returns the file's identity once read; undefined when it is missing;
+ * FOREIGN when it is not the series' own: a hard or symbolic link (it could name another series' file), or a file
+ * replaced while it was opened, before any chunk is read. A folder, and any other failure to read it (EIO, EACCES), is
+ * thrown. `stop` is called before the check, the open, the handle's check and each read of a chunk, and throws to end
+ * it, so a drive that stalls a read is not read again after the deadline.
  */
-async function readOwnFile(file: string, stop: () => void, take: (chunk: Buffer) => boolean | Promise<boolean>): Promise<true | undefined | typeof FOREIGN> {
+async function readOwnFile(file: string, stop: () => void, take: (chunk: Buffer) => boolean | Promise<boolean>): Promise<FileIdentity | undefined | typeof FOREIGN> {
   try {
     stop();
     const checked = await fsp.lstat(file, { bigint: true });
@@ -1046,7 +1128,7 @@ async function readOwnFile(file: string, stop: () => void, take: (chunk: Buffer)
         position += bytesRead;
         if (!(await take(chunk.subarray(0, bytesRead)))) break;
       }
-      return true;
+      return { dev: opened.dev, ino: opened.ino };
     } finally {
       await handle.close();
     }
@@ -1062,7 +1144,22 @@ async function readOwnFile(file: string, stop: () => void, take: (chunk: Buffer)
 async function readOwnText(file: string, stop: () => void): Promise<string | undefined | typeof FOREIGN> {
   const chunks: Buffer[] = [];
   const read = await readOwnFile(file, stop, (chunk) => (chunks.push(chunk), true));
-  return read === true ? Buffer.concat(chunks).toString('utf8') : read;
+  return read === undefined || read === FOREIGN ? read : Buffer.concat(chunks).toString('utf8');
+}
+
+/**
+ * LBA-REQ-110: whether the series in `dir` was made by the writer of capture `owner`: its TDMS_OWNER_FILE, read as
+ * readOwnFile reads a file (never through a link), names that capture. A missing, foreign or unreadable owner file
+ * names none. Any other failure to read it (EIO, EACCES, a folder at its name) is thrown. `stop` as readOwnFile's.
+ */
+export async function tdmsSeriesOwnedBy(dir: string, owner: string, stop: () => void = () => undefined): Promise<boolean> {
+  const text = await readOwnText(path.join(dir, TDMS_OWNER_FILE), stop);
+  if (typeof text !== 'string') return false;
+  try {
+    return (JSON.parse(text) as { Capture?: unknown } | null)?.Capture === owner;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1085,26 +1182,39 @@ function inOwnSplits(manifest: TdmsSeriesManifest, dir: string): boolean {
   });
 }
 
+/** What readOwnManifest returns for an index.json that is there but not taken. */
+const REJECTED = Symbol('not taken');
+
 /**
- * The index.json in `dir`, or undefined when there is none, it is not a whole manifest (each frame and split entry with
- * every field the writer gives it, each split a file of the series in `dir` and each frame within a split it lists),
- * or it is not the series' own (readOwnText): a hard or symbolic link (it could name another series' index.json), or a
- * file replaced while it was opened. Any other failure to read it (EIO, EACCES) is thrown, so a published series is
- * never taken for one that has none. `stop` is called before the check, the open, the handle's check and the read,
- * and throws to end it.
+ * The index.json in `dir`; undefined when there is none; REJECTED when it is not a whole manifest (each frame and split
+ * entry with every field the writer gives it, each split a file of the series in `dir` and each frame within a split it
+ * lists), or it is not the series' own (readOwnText): a hard or symbolic link (it could name another series'
+ * index.json), or a file replaced while it was opened. Any other failure to read it (EIO, EACCES) is thrown, so a
+ * published series is never taken for one that has none. `stop` is called before the check, the open, the handle's
+ * check and the read, and throws to end it.
  */
-export async function readTdmsManifest(dir: string, stop: () => void = () => undefined): Promise<TdmsSeriesManifest | undefined> {
+async function readOwnManifest(dir: string, stop: () => void): Promise<TdmsSeriesManifest | undefined | typeof REJECTED> {
   const text = await readOwnText(path.join(dir, TDMS_MANIFEST_FILE), stop);
-  if (typeof text !== 'string') return undefined;
+  if (text === undefined) return undefined;
+  if (text === FOREIGN) return REJECTED;
   try {
     const manifest = JSON.parse(text) as TdmsSeriesManifest;
     // An entry the sink cannot summarize, a split outside the series folder or a frame outside the splits listed is
     // not published: recovery replays the journal instead.
     return Array.isArray(manifest?.Frames) && Array.isArray(manifest.Splits)
-      && manifest.Frames.every(isFrameEntry) && manifest.Splits.every(isSplitEntry) && inOwnSplits(manifest, dir) ? manifest : undefined;
+      && manifest.Frames.every(isFrameEntry) && manifest.Splits.every(isSplitEntry) && inOwnSplits(manifest, dir) ? manifest : REJECTED;
   } catch {
-    return undefined;
+    return REJECTED;
   }
+}
+
+/**
+ * The index.json in `dir` as readOwnManifest reads it, or undefined when there is none or it is not taken. `stop` as
+ * readOwnManifest's.
+ */
+export async function readTdmsManifest(dir: string, stop: () => void = () => undefined): Promise<TdmsSeriesManifest | undefined> {
+  const manifest = await readOwnManifest(dir, stop);
+  return manifest === REJECTED ? undefined : manifest;
 }
 
 /**
@@ -1154,8 +1264,9 @@ const TDMS_MAX_METADATA_BYTES = 64 * 1024;
 
 /**
  * Reads a file through its handle a block (TDMS_TEXT_CHUNK_BYTES) at a time, never past `limit`, so a walk over the
- * small heads of a split's segments, or its index's entries, costs a read per block rather than per head. `stop` is
- * called before each read.
+ * small heads of a split's segments, or its index's entries, costs a read per block rather than per head. A read that
+ * returns fewer bytes than asked is not the file's end: reading goes on until the bytes asked for are in or a read
+ * returns none. `stop` is called before each read.
  */
 class BlockReader {
   private block = Buffer.alloc(0);
@@ -1167,12 +1278,17 @@ class BlockReader {
   async at(position: number, length: number): Promise<Buffer | undefined> {
     if (position + length > this.limit) return undefined;
     if (position < this.start || position + length > this.start + this.block.length) {
-      this.stop();
       const block = Buffer.allocUnsafe(Math.min(Math.max(length, TDMS_TEXT_CHUNK_BYTES), this.limit - position));
-      const { bytesRead } = await this.handle.read(block, 0, block.length, position);
-      this.block = block.subarray(0, bytesRead);
+      let filled = 0;
+      while (filled < length) {
+        this.stop();
+        const { bytesRead } = await this.handle.read(block, filled, block.length - filled, position + filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      this.block = block.subarray(0, filled);
       this.start = position;
-      if (bytesRead < length) return undefined;
+      if (filled < length) return undefined;
     }
     return this.block.subarray(position - this.start, position - this.start + length);
   }
@@ -1257,7 +1373,8 @@ async function openOwnFile(file: string, stop: () => void): Promise<{ handle: Fi
 /**
  * LBA-REQ-110: the manifest of a series whose writer died before finish. index.journal.jsonl, what the writer
  * committed, is read first. With no journal there, a whole index.json of the series' own (readTdmsManifest: not a link,
- * and naming only splits in `dir`) is returned as it is. With one, an index.json at the name is not taken (it may be
+ * and naming only splits in `dir`) is returned as it is, and with neither file there an empty series is returned and
+ * nothing is written. With one, an index.json at the name is not taken (it may be
  * another series', left there before this one was written), and the journal is
  * replayed up to its first line that is not a whole record of the writer's (a frame whose SplitLength is not where its
  * pixels end is not one), each line as the chunk that ends it is
@@ -1269,7 +1386,8 @@ async function openOwnFile(file: string, stop: () => void): Promise<{ handle: Fi
  * length means the split's number was taken again, so the earlier frames of that number are left out. index.json is
  * written with the paths of the files in `dir` (to a new file renamed over it, never through a link at its name). Only
  * once it is in place are the split files left out that the journal names, and any temporary index.json file of this
- * process that a writer which died while finishing left, removed, then the journal; a split file the journal does not
+ * process that a writer which died while finishing left, removed, then the journal, only while its name still leads to
+ * the file replayed (a journal put there since is left, and is a TdmsVerifyError); a split file the journal does not
  * name, and another process's temporary file, are never removed. A stop or a failed removal ends that clean-up, and
  * the manifest published is still returned. Only a missing
  * file, a size other than journaled or pixels that do not match leave a split out: any other failure to read or change
@@ -1291,8 +1409,14 @@ async function openOwnFile(file: string, stop: () => void): Promise<{ handle: Fi
  * and again once it is open before it is written, its rename into place, and each removal of the clean-up, the
  * temporary file's after a failure included): one moved,
  * or replaced by another folder, a link or a junction, is a TdmsVerifyError, and nothing more is changed there.
+ * When `expectedOwner` is given, the owner token and owner-file identity are checked against this recovery's folder
+ * snapshot, then revalidated with both folder identities before each change; a mismatch throws TdmsNotOwnedError.
  */
-export async function recoverTdmsSeries(dir: string, aborted: () => boolean = () => false): Promise<TdmsSeriesManifest> {
+export async function recoverTdmsSeries(
+  dir: string,
+  aborted: () => boolean = () => false,
+  expectedOwner?: string,
+): Promise<TdmsSeriesManifest> {
   const stop = (): void => {
     if (aborted()) throw new Error('recovery stopped');
   };
@@ -1314,6 +1438,34 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
       }
     }
   };
+  let ownerIdentity: FileIdentity | undefined;
+  const verifyOwner = async (): Promise<void> => {
+    if (expectedOwner === undefined) return;
+    const chunks: Buffer[] = [];
+    const identity = await readOwnFile(path.join(dir, TDMS_OWNER_FILE), stop, (chunk) => (chunks.push(chunk), true));
+    if (identity === undefined || identity === FOREIGN) {
+      throw new TdmsNotOwnedError(`${TDMS_OWNER_FILE} does not prove this series belongs to the capture being recovered`);
+    }
+    let capture: unknown;
+    try {
+      capture = (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { Capture?: unknown } | null)?.Capture;
+    } catch {
+      /* An unreadable owner record does not prove ownership. */
+    }
+    if (capture !== expectedOwner || (ownerIdentity !== undefined && (identity.dev !== ownerIdentity.dev || identity.ino !== ownerIdentity.ino))) {
+      throw new TdmsNotOwnedError(`${TDMS_OWNER_FILE} changed or does not name the capture being recovered`);
+    }
+    ownerIdentity ??= identity;
+    try {
+      await sameFolders(stop);
+    } catch (error) {
+      if (error instanceof TdmsVerifyError) {
+        throw new TdmsNotOwnedError(`${dir} changed while recovery checked its capture owner`);
+      }
+      throw error;
+    }
+  };
+  await verifyOwner();
   stop();
   const names = await fsp.readdir(dir);
   let frames: TdmsFrameEntry[] = [];
@@ -1384,13 +1536,15 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   // (one published from it before its writer or recovery could remove it, or another series') is not taken. Without
   // one, no frame was journaled since the series was published: a whole index.json of its own is returned as it is.
   // One that was not taken was not published by this series' writer or its recovery (each is taken), so it is left as
-  // it is, not replaced by an empty series.
+  // it is, not replaced by an empty series. Whether index.json is missing or not taken is what the read finds, not the
+  // listing, which a file made since does not show.
   if (journal === undefined) {
-    const published = await readTdmsManifest(dir, stop);
-    if (published) return published;
-    if (names.includes(TDMS_MANIFEST_FILE)) {
-      throw new TdmsVerifyError(`${TDMS_MANIFEST_FILE} is not one this series published (not whole, not its own, or naming files outside its folder) and there is no ${TDMS_JOURNAL_FILE} to recover the series from, so it is left as it is`);
-    }
+    const published = await readOwnManifest(dir, stop);
+    await verifyOwner();
+    // Neither file is there: no frame was committed, so an empty series is returned and nothing is written or removed.
+    if (published === undefined) return { NorthStarPath: '', Frames: [], Splits: [], Hits: [] };
+    if (published !== REJECTED) return published;
+    throw new TdmsVerifyError(`${TDMS_MANIFEST_FILE} is not one this series published (not whole, not its own, or naming files outside its folder) and there is no ${TDMS_JOURNAL_FILE} to recover the series from, so it is left as it is`);
   } else {
     // An index.json not taken is replaced by the series rebuilt; a folder there cannot be, so recovery fails before it
     // changes any file. What is at the name is looked at once the journal is replayed, whether or not it was there when
@@ -1436,6 +1590,7 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
   };
   // Each change on the drive waits until both folders are checked to be still the ones recovery began in.
   const change = async (make: () => Promise<void>): Promise<void> => {
+    await verifyOwner();
     await sameFolders(stop);
     stop();
     await make();
@@ -1503,7 +1658,8 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
       try {
         // Both folders are checked again once the file is open, as writeManifestSync does: one replaced while the open
         // was pending gets no manifest. A stop while the open, or the write, was pending writes, and syncs, nothing more.
-        await sameFolders(stop);
+        if (expectedOwner === undefined) await sameFolders(stop);
+        else await verifyOwner();
         stop();
         await handle.writeFile(manifestText(manifest));
         stop();
@@ -1515,14 +1671,34 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     await change(() => fsp.rename(temp, path.join(dir, TDMS_MANIFEST_FILE)));
   } catch (error) {
     // Through a folder that is no longer the series', even the temporary file is left where it is.
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await sameFolders().then(() => fsp.rm(temp, { force: true })).catch(() => undefined);
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+      await verifyOwner().then(() => sameFolders()).then(() => fsp.rm(temp, { force: true })).catch(() => undefined);
+    }
     throw error;
   }
   // index.json is in place, so the series is recovered: only now are the split files left out, and the temporary
   // index.json files of a writer that died while finishing, removed, then the journal. Only files the writer is known
   // to have made go: a split the journal names, and a temporary index.json of this process (a writer runs in a worker
   // thread of the process that recovers it). Any other file is left as it is. A stop or a failed removal ends the
-  // clean-up there and leaves the rest, which no reader takes (index.json does not name them).
+  // clean-up there and leaves the rest, which no reader takes (index.json does not name them). The journal goes only
+  // while its name still leads to the file replayed (its device and inode): one put there since is not this series',
+  // and recovery throws a TdmsVerifyError and leaves it.
+  const replayedJournal: FileIdentity = journal;
+  const journalFile = path.join(dir, TDMS_JOURNAL_FILE);
+  const removeJournal = async (): Promise<void> => {
+    let stats: BigIntStats;
+    try {
+      stats = await fsp.lstat(journalFile, { bigint: true });
+    } catch (error) {
+      if (isMissing(error)) return;
+      throw error;
+    }
+    if (!stats.isFile() || stats.dev !== replayedJournal.dev || stats.ino !== replayedJournal.ino) {
+      throw new TdmsVerifyError(`${TDMS_JOURNAL_FILE} is no longer the journal recovery replayed (it was replaced), so it is left as it is`);
+    }
+    stop();
+    await fsp.rm(journalFile, { force: true });
+  };
   try {
     const kept = new Set(splits.map((split) => split.SplitPath));
     const ownTemp = `${TDMS_MANIFEST_FILE}.${process.pid}.`;
@@ -1534,11 +1710,13 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
       return MANIFEST_TEMP_FILE.test(name) && name.startsWith(ownTemp);
     };
     for (const name of names.filter(prunable)) await change(() => fsp.rm(path.join(dir, name), { force: true }));
-    await change(() => fsp.rm(path.join(dir, TDMS_JOURNAL_FILE), { force: true }));
+    await change(removeJournal);
   } catch (error) {
-    // A folder replaced since recovery began is not the one the series was published in.
-    if (error instanceof TdmsVerifyError) throw error;
+    // A folder replaced since recovery began is not the one the series was published in, and a journal replaced since
+    // it was replayed is not the one the series was recovered from.
+    if (error instanceof TdmsVerifyError || error instanceof TdmsNotOwnedError) throw error;
     /* a later recovery replays the journal kept again, and publishes the same series */
   }
+  await verifyOwner();
   return manifest;
 }

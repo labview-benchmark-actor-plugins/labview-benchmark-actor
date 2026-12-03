@@ -114,6 +114,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   index does not hold a whole entry for each segment ending at its journaled length, and checks both folders
   again once the temporary `index.json` is open. A split whose close fails at finish is the reason TDMS
   stopped ahead of its stream's failure to publish.
+  Each stream folder TDMS writes gets an `index.owner.json` naming the capture, and Stop reads or rebuilds only
+  a stream whose owner file names this capture, so a stream an earlier capture left is never counted. Finish
+  writes no `index.json` once a split or its `.tdms_index` was moved or replaced, and keeps the journal. A
+  rebuild reads on after a short read, tells a missing `index.json` from one it refuses, and removes the
+  journal only while it is still the one it replayed.
   `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's
