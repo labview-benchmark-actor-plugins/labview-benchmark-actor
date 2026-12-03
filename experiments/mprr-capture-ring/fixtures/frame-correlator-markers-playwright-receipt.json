@@ -10,7 +10,7 @@
   ],
   "producedBy": "LINUX",
   "engine": "headless chromium (playwright)",
-  "producedAt": "2026-12-03T07:35:16.322Z",
+  "producedAt": "2026-12-03T10:43:56.028Z",
   "pass": true,
   "frames": 13,
   "markerToleranceMs": 200,
@@ -126,6 +126,31 @@
       "name": "Undo restores at the index capture.json gave, after an edit elsewhere",
       "pass": true,
       "detail": "{\"index\":0,\"storedNow\":[\"m-833-3\",\"m-83-4\"]}"
+    },
+    {
+      "name": "Undo waits for the host before the marker comes back",
+      "pass": true,
+      "detail": "{\"count\":\"2\",\"toast\":\"Restoring marker at frame 2… \",\"undoDisabled\":true,\"listed\":0,\"held\":1}"
+    },
+    {
+      "name": "the marker comes back once the host stored it",
+      "pass": true,
+      "detail": "count=3"
+    },
+    {
+      "name": "a failed Undo keeps the marker removed and offers Undo again",
+      "pass": true,
+      "detail": "{\"count\":\"2\",\"toast\":\"Could not restore marker at frame 2 (EPERM: operation not permitted); it is still removed. \",\"undoDisabled\":false,\"listed\":0,\"stored\":false}"
+    },
+    {
+      "name": "Undo tries the failed restore again",
+      "pass": true,
+      "detail": "count=3"
+    },
+    {
+      "name": "a failed add takes the marker off and puts its label back",
+      "pass": true,
+      "detail": "{\"atOnce\":{\"count\":\"4\",\"label\":\"\"},\"count\":\"3\",\"label\":\"lost label\",\"toast\":\"Could not add marker at frame 2 (EPERM: operation not permitted); it is not stored. \",\"stored\":false}"
     },
     {
       "name": "no page errors",
