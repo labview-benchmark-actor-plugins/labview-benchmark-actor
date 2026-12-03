@@ -19,8 +19,8 @@
   -Results names a new folder for this run (default %TEMP%\frame-clock-<yyyyMMdd-HHmmss>). A folder that already
   exists is refused before anything runs, as the station drivers refuse an existing -Out; nothing is deleted on this
   host.
-  -MaxFps takes a fractional rate (12.5 stays 12.5): a finite number of at least 1, the rule of captureMaxFps. It
-  reaches frame-clock-probe.mjs --max-fps culture-invariantly.
+  -MaxFps takes a fractional rate (12.5 stays 12.5): a finite number of at least 1, the rule of captureMaxFps, with a
+  dot as the decimal separator (12,5 is refused). It reaches frame-clock-probe.mjs --max-fps culture-invariantly.
 
 .EXAMPLE
   .\Invoke-FrameClockProbe.ps1 -FfmpegDir C:\tools\ffmpeg\bin
@@ -32,7 +32,7 @@ param(
   [string] $Results = '',
   [string] $NodeDir = '',
   [int] $Seconds = 20,
-  [double] $MaxFps = 12,
+  [string] $MaxFps = '12',
   [int] $ControlSeconds = 10,
   [int] $TimeoutMinutes = 20,
   # Skip the two ffmpeg -version runs before the probe.
@@ -40,7 +40,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Results -and (Test-Path -LiteralPath $Results)) { throw "LBA_USAGE: -Results $Results already exists; every run writes a new results folder" }
-if ([double]::IsNaN($MaxFps) -or [double]::IsInfinity($MaxFps) -or $MaxFps -lt 1) { throw "LBA_USAGE: -MaxFps must be a number of frames per second of at least 1, such as 12, 12.5 or 1.3; got $MaxFps" }
+$maxFpsValue = 0.0
+if (-not [double]::TryParse($MaxFps, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$maxFpsValue) -or
+  [double]::IsNaN($maxFpsValue) -or [double]::IsInfinity($maxFpsValue) -or $maxFpsValue -lt 1) {
+  throw "LBA_USAGE: -MaxFps must be a number of frames per second of at least 1 with a dot as the decimal separator, such as 12, 12.5 or 1.3; got $MaxFps"
+}
 if (-not $Repo) { $Repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path }
 $FfmpegDir = (Resolve-Path $FfmpegDir).Path
 if (-not (Test-Path (Join-Path $FfmpegDir 'ffmpeg.exe'))) { throw "no ffmpeg.exe in $FfmpegDir" }
@@ -90,7 +94,7 @@ foreach ($run in 'first', 'second') {
 '@
 if ($Cold) { $warmUp = "Step 'no warm-up: the probe meets ffmpeg''s first start'" }
 $logon = $logon.Replace('__WARMUP__', $warmUp)
-$logon = $logon.Replace('__SECONDS__', "$Seconds").Replace('__MAXFPS__', $MaxFps.ToString('R', [Globalization.CultureInfo]::InvariantCulture)).Replace('__CONTROL__', "$ControlSeconds")
+$logon = $logon.Replace('__SECONDS__', "$Seconds").Replace('__MAXFPS__', $maxFpsValue.ToString('R', [Globalization.CultureInfo]::InvariantCulture)).Replace('__CONTROL__', "$ControlSeconds")
 Set-Content -Path (Join-Path $Results 'logon.ps1') -Value $logon -Encoding Ascii
 
 $config = @"

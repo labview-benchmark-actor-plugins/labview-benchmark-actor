@@ -477,7 +477,7 @@ Check 'inherited'`);
   assert.equal(exitCode, 6);
 }, { needsPwsh: true });
 
-test('S17', 'a fractional fps survives under a de-DE culture: -Fps 12.5 reaches crosscheck as --fps 12.5, -MaxFps 12.5 reaches the harness and --max-fps', () => {
+test('S17', 'a fractional fps survives under a de-DE culture: -Fps 12.5 reaches crosscheck as --fps 12.5, -MaxFps 12.5 reaches the harness and --max-fps; a comma decimal (12,5) is refused', () => {
   const deDE = (script, params) => {
     const named = Object.entries({ Out: freshOut(), ...params }).map(([k, v]) => `-${k} '${String(v)}'`).join(' ');
     const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `[cultureinfo]::CurrentCulture = 'de-DE'; Write-Output ('CULTURE_SAMPLE=' + (12.5).ToString()); & '${join(here, `${script}.ps1`)}' ${named} -WhatIf; exit $LASTEXITCODE`],
@@ -490,10 +490,19 @@ test('S17', 'a fractional fps survives under a de-DE culture: -Fps 12.5 reaches 
   assert.match(m.stdout, /CULTURE_SAMPLE=12,5/, 'the session formats numbers the de-DE way');
   assert.match(m.plan[step(m.plan, 'sbx-run', 'crosscheck')].detail, / --fps 12\.5 /);
   for (const bad of ['0', 'NaN', 'Infinity']) assert.equal(ps('measure-stage6', { ...ARGS['measure-stage6'](), Fps: bad }).status, 2, `-Fps ${bad}`);
+  // A comma is never a decimal (or thousands) separator: 12,5 is refused instead of read as 125, as crosscheck refuses it.
+  for (const bad of ['12,5', '1,000']) {
+    const c = ps('measure-stage6', { ...ARGS['measure-stage6'](), Fps: bad });
+    assert.equal(c.status, 2, `-Fps ${bad}: ${c.stdout}${c.stderr}`);
+    assert.match((c.stdout + c.stderr).replace(/\s+/g, ' '), /-Fps needs a positive number with a dot as the decimal separator, such as 12, 12\.5 or 1\.3/);
+  }
   const e = deDE('exercise', { ...common, Suite: 'painted-clock', Kit: kit, MaxFps: '12.5' });
   assert.equal(e.status, 0, e.stderr + e.stdout);
   assert.match(e.plan[step(e.plan, 'sbx-harness')].detail, / -MaxFps 12\.5 /);
   assert.equal(ps('exercise', { ...common, Suite: 'painted-clock', Kit: kit, MaxFps: '0.5' }).status, 2, '-MaxFps 0.5');
+  const comma = ps('exercise', { ...common, Suite: 'painted-clock', Kit: kit, MaxFps: '12,5' });
+  assert.equal(comma.status, 2, `-MaxFps 12,5: ${comma.stdout}${comma.stderr}`);
+  assert.match((comma.stdout + comma.stderr).replace(/\s+/g, ' '), /-MaxFps must be a number of frames per second of at least 1 with a dot as the decimal separator/);
   // The harness itself writes --max-fps 12.5 into the sandbox's logon script, and refuses a rate below 1.
   const results = join(work, 'fc-fps');
   const p = frameClockProbe({ Results: results, MaxFps: '12.5' }, 'de-DE');
@@ -504,6 +513,11 @@ test('S17', 'a fractional fps survives under a de-DE culture: -Fps 12.5 reaches 
   assert.notEqual(low.status, 0);
   assert.match(low.text, /LBA_USAGE:-MaxFpsmustbeanumberofframespersecondofatleast1/, low.stdout + low.stderr);
   assert.ok(!low.wsbCalled && !existsSync(join(work, 'fc-fps-low')), 'a refused rate runs nothing');
+  const commaRun = frameClockProbe({ Results: join(work, 'fc-fps-comma'), MaxFps: '12,5' });
+  assert.notEqual(commaRun.status, 0);
+  assert.match(commaRun.text, /LBA_USAGE:-MaxFpsmustbeanumberofframespersecondofatleast1withadotasthedecimalseparator/, commaRun.stdout + commaRun.stderr);
+  assert.ok(!commaRun.wsbCalled, 'the harness called wsb for -MaxFps 12,5');
+  assert.ok(!existsSync(join(work, 'fc-fps-comma')), 'the harness created a results folder for -MaxFps 12,5');
 }, { needsPwsh: true });
 
 let passed = 0;

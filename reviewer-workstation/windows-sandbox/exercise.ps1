@@ -21,7 +21,8 @@
     Exit 5 when an automated check fails; REVIEW cases are judged from the screenshots.
   -Suite painted-clock: runs the candidate's own experiments\mprr-capture-ring\frame-clock\Invoke-FrameClockProbe.ps1
     (#19; an offline Sandbox driver that takes the same mutex) with -FfmpegDir, the kit node, -Seconds 20 and -MaxFps
-    12 (a fractional rate such as 12.5 is kept and passed on culture-invariantly; at least 1), into -Out. The
+    12 (a fractional rate such as 12.5 is kept and passed on culture-invariantly; at least 1; a dot is the decimal
+    separator, 12,5 is refused), into -Out. The
     candidate needs node_modules (typescript), which npm ci made inside a Sandbox. Exit 5 when the
     probe misses #19's targets (frame time minus painted time p50 within 20 ms, p95 of its absolute value <= 40 ms).
   -Suite d-check (interactive): -DRoot (D:\lba-sandbox) is mapped read-write at C:\lba-sandbox and subst D: is run in
@@ -45,14 +46,13 @@ param(
   [string]$FfmpegDir,
   [string]$Kit, [string]$NodeDir, [string]$LbabusExe, [string]$VsCodeZip,
   [int]$Seconds = 20,
-  [double]$MaxFps = 12,
+  [string]$MaxFps = '12',
   [int]$HoldMinutes = 45,
   [string]$ExtensionId = 'svelderrainruiz.labview-benchmark-actor',
   [switch]$Network,
   [Alias('WhatIf')][switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
-$maxFpsText = $MaxFps.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
 Import-Module (Join-Path $PSScriptRoot 'LbaSandbox.psm1') -Force
 Start-LbaPlan -DryRun:$DryRun
 
@@ -79,7 +79,10 @@ Invoke-LbaMain {
     Assert-LbaArgument (Test-Path -LiteralPath (Join-Path $CandidateRepo 'node_modules\typescript')) "the candidate has no node_modules\typescript; run npm ci for it inside a Sandbox first (the probe compiles the candidate)"
     if (-not $FfmpegDir) { Assert-LbaArgument ([bool]$Kit) 'give -Kit or -FfmpegDir'; $FfmpegDir = if (Test-Path -LiteralPath (Join-Path $Kit 'ffmpeg\bin\ffmpeg.exe')) { Join-Path $Kit 'ffmpeg\bin' } else { $Kit } }
     Assert-LbaArgument (Test-Path -LiteralPath (Join-Path $FfmpegDir 'ffmpeg.exe')) "$FfmpegDir has no ffmpeg.exe"
-    Assert-LbaArgument (-not [double]::IsNaN($MaxFps) -and -not [double]::IsInfinity($MaxFps) -and $MaxFps -ge 1) "-MaxFps must be a number of frames per second of at least 1, such as 12, 12.5 or 1.3; got $maxFpsText"
+    $maxFpsValue = 0.0
+    $parsed = [double]::TryParse($MaxFps, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$maxFpsValue)
+    Assert-LbaArgument ($parsed -and -not [double]::IsNaN($maxFpsValue) -and -not [double]::IsInfinity($maxFpsValue) -and $maxFpsValue -ge 1) "-MaxFps must be a number of frames per second of at least 1 with a dot as the decimal separator, such as 12, 12.5 or 1.3; got $MaxFps"
+    $maxFpsText = $maxFpsValue.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
     $kitInfo = Resolve-LbaKit -Kit $Kit -CandidateRepo $CandidateRepo -NodeDir $NodeDir
     Assert-LbaArgument (-not (Test-Path -LiteralPath $Out)) "-Out $Out already exists; every run writes a new results folder"
     Add-LbaStep 'lock' 'Local\ecosystem-wsb-test' 'taken by the candidate harness itself (wait up to 120 min)'
