@@ -237,9 +237,15 @@ const SCRIPT = `
   var removals = [];
   // removals posted to the host and not yet acknowledged, by request number; Undo waits for them
   var pendingRemovals = {};
-  // the last removal the host could not write to capture.json, which still holds the marker: { entry, error }
-  var removalFailure = null;
+  // the removal an Undo posted to the host: its marker is shown again only once the host has stored it
+  var restoring = null;
+  // added markers posted to the host and not yet acknowledged, by request number
+  var pendingAdds = {};
+  // what the host last could not do, for the toast: { text, removal }; removal is set when Undo can try it again
+  var failure = null;
   var removalSeq = 0;
+  var restoreSeq = 0;
+  var addSeq = 0;
   var markerSeq = 0;
 
   function fmt(v, suffix) { return (v == null ? '--' : v) + (suffix || ''); }
@@ -372,11 +378,22 @@ const SCRIPT = `
   }
   // an id in the Undo history stays taken, so Undo never brings back a second marker with a new marker's id
   function hasMarkerId(id) {
-    var held = markers.concat(removals.map(function (r) { return r.entry; }), pendingRemovalList().map(function (r) { return r.entry; }));
+    var held = markers.concat(removals.map(function (r) { return r.entry; }), pendingRemovalList().map(function (r) { return r.entry; }), restoring ? [restoring.entry] : []);
     for (var k = 0; k < held.length; k++) { if (held[k].m.id === id) { return true; } }
     return false;
   }
-  // LBA-REQ-114: one user-marker exactly at the reference line (that frame, its tMs, its image), with the trimmed label
+  // takes a marker off the timeline and the list
+  function unlist(entry) {
+    var index = markers.indexOf(entry);
+    if (index < 0) { return -1; }
+    markers.splice(index, 1);
+    if (entry.pin && entry.pin.parentNode) { entry.pin.parentNode.removeChild(entry.pin); }
+    entry.pin = null;
+    if (selected === entry) { selected = null; }
+    return index;
+  }
+  // LBA-REQ-114: one user-marker exactly at the reference line (that frame, its tMs, its image), with the trimmed label.
+  // It is shown at once; the host answers whether capture.json stored it.
   function addAtLine() {
     var label = labelInput.value.trim();
     if (label.length > LABEL_MAX) {
@@ -398,34 +415,38 @@ const SCRIPT = `
     if (label) { m.label = label; }
     m.imageGrab = { nearestFrameIndex: sel, deltaMs: 0, admitted: true, imageSrc: frames[sel].imageSrc || null };
     var entry = addMarker(m, m);
-    post({ type: 'frame-marker', marker: m });
     labelInput.value = '';
     updateLabelLeft();
     selectMarker(entry);
+    failure = null;
+    showUndo();
+    if (vscode) {
+      addSeq += 1;
+      pendingAdds[addSeq] = entry;
+      post({ type: 'frame-marker', marker: m, add: addSeq });
+    }
   }
+  // the toast: a removal or an Undo waiting for the host, else what the host last could not do, else the removal
+  // Undo brings back next
   function showUndo() {
     var pending = pendingRemovalList();
-    if (removalFailure && !pending.length) {
-      toast.className = 'on';
-      toastText.textContent = 'Could not remove marker at ' + frameText(removalFailure.entry.m) + ' (' + removalFailure.error + '); it is still stored. ';
-      undoBtn.disabled = true;
-      return;
-    }
-    var last = pending.length ? pending[pending.length - 1] : removals[removals.length - 1];
-    toast.className = last ? 'on' : '';
-    toastText.textContent = !last ? '' : (pending.length ? 'Removing marker at ' : 'Removed marker at ') + frameText(last.entry.m) + ': ';
-    undoBtn.disabled = pending.length > 0;
+    var last = removals[removals.length - 1];
+    var text = '';
+    undoBtn.disabled = true;
+    if (pending.length) { text = 'Removing marker at ' + frameText(pending[pending.length - 1].entry.m) + ': '; }
+    else if (restoring) { text = 'Restoring marker at ' + frameText(restoring.entry.m) + '\\u2026 '; }
+    else if (failure) { text = failure.text; undoBtn.disabled = !failure.removal || failure.removal !== last; }
+    else if (last) { text = 'Removed marker at ' + frameText(last.entry.m) + ': '; undoBtn.disabled = false; }
+    else { undoBtn.disabled = false; }
+    toast.className = text ? 'on' : '';
+    toastText.textContent = text;
   }
   // LBA-REQ-115: a removal happens at once and offers Undo instead of a confirmation. Undo is offered once the host
   // names the index the marker had in capture.json, which differs from its place here after an edit elsewhere (MCP).
   function removeMarker(entry) {
-    var index = markers.indexOf(entry);
+    var index = unlist(entry);
     if (index < 0) { return; }
-    removalFailure = null;
-    markers.splice(index, 1);
-    if (entry.pin && entry.pin.parentNode) { entry.pin.parentNode.removeChild(entry.pin); }
-    entry.pin = null;
-    if (selected === entry) { selected = null; }
+    failure = null;
     var removal = { entry: entry, index: index, hostIndex: index };
     if (vscode) {
       removalSeq += 1;
@@ -438,33 +459,74 @@ const SCRIPT = `
     renderList();
   }
   // the host's answer to a removal: the index capture.json had the marker at; null when it no longer held it (removed
-  // elsewhere), which leaves nothing to put back; or failed when capture.json could not be written and still holds
-  // the marker, which then comes back here too
+  // elsewhere, or never stored because its add failed), which leaves nothing to put back; or failed when capture.json
+  // could not be read or written and still holds the marker, which then comes back here too, unless its add failed
   function removalAcknowledged(msg) {
     var removal = pendingRemovals[msg.removal];
     if (!removal) { return; }
     delete pendingRemovals[msg.removal];
     if (typeof msg.failed === 'string') {
-      markers.splice(Math.min(removal.index, markers.length), 0, removal.entry);
-      drawMarkerPin(removal.entry);
-      removalFailure = { entry: removal.entry, error: msg.failed };
-      renderList();
+      if (!removal.entry.unstored) {
+        markers.splice(Math.min(removal.index, markers.length), 0, removal.entry);
+        drawMarkerPin(removal.entry);
+        failure = { text: 'Could not remove marker at ' + frameText(removal.entry.m) + ' (' + msg.failed + '); it is still stored. ' };
+        renderList();
+      }
     } else if (typeof msg.index === 'number') {
       removal.hostIndex = msg.index;
       removals.push(removal);
     }
     showUndo();
   }
+  // puts a removed marker back at its place in the list and selects it
+  function putBack(removal) {
+    markers.splice(Math.min(removal.index, markers.length), 0, removal.entry);
+    drawMarkerPin(removal.entry);
+    showUndo();
+    selectMarker(removal.entry);
+  }
+  // Undo / Ctrl+Z: the latest removal, once no removal or Undo waits for the host. With the host, the marker comes
+  // back only when the host has put it back in capture.json, at the index it gave for the removal.
   function undoRemoval() {
-    if (pendingRemovalList().length) { return; }
+    if (pendingRemovalList().length || restoring) { return; }
     var last = removals.pop();
     if (!last) { return; }
-    removalFailure = null;
-    markers.splice(Math.min(last.index, markers.length), 0, last.entry);
-    drawMarkerPin(last.entry);
-    post({ type: 'frame-marker-restored', marker: last.entry.stored, index: last.hostIndex });
+    failure = null;
+    if (!vscode) { putBack(last); return; }
+    restoreSeq += 1;
+    last.restore = restoreSeq;
+    restoring = last;
     showUndo();
-    selectMarker(last.entry);
+    post({ type: 'frame-marker-restored', marker: last.entry.stored, index: last.hostIndex, restore: restoreSeq });
+  }
+  // the host's answer to an Undo: capture.json holds the marker again (index null: it already did), so it comes back
+  // here; or failed when capture.json could not be read or written, which leaves the marker removed and its removal
+  // back on top of the Undo history, so Undo can try again
+  function restoreAcknowledged(msg) {
+    var removal = restoring;
+    if (!removal || msg.restore !== removal.restore) { return; }
+    restoring = null;
+    if (typeof msg.failed === 'string') {
+      removals.push(removal);
+      failure = { text: 'Could not restore marker at ' + frameText(removal.entry.m) + ' (' + msg.failed + '); it is still removed. ', removal: removal };
+      showUndo();
+      return;
+    }
+    putBack(removal);
+  }
+  // the host's answer to an added marker: failed when capture.json did not store it (it could not be read or written,
+  // the host refused the label, or it holds an exact twin): the marker leaves the page, and its label goes back into
+  // the label field when the field is empty
+  function addAcknowledged(msg) {
+    var entry = pendingAdds[msg.add];
+    if (!entry) { return; }
+    delete pendingAdds[msg.add];
+    if (typeof msg.failed !== 'string') { return; }
+    entry.unstored = true;
+    if (unlist(entry) >= 0) { renderList(); }
+    if (labelInput.value === '' && entry.m.label) { labelInput.value = entry.m.label; updateLabelLeft(); }
+    failure = { text: 'Could not add marker at ' + frameText(entry.m) + ' (' + msg.failed + '); it is not stored. ' };
+    showUndo();
   }
   // [ and ]: the previous or next marker in time order (from the selected one, else from the reference line)
   function stepMarker(dir) {
@@ -501,7 +563,10 @@ const SCRIPT = `
   undoBtn.addEventListener('click', function () { undoRemoval(); });
   window.addEventListener('message', function (e) {
     var msg = e.data;
-    if (msg && msg.type === 'frame-marker-removal') { removalAcknowledged(msg); }
+    if (!msg) { return; }
+    if (msg.type === 'frame-marker-removal') { removalAcknowledged(msg); }
+    else if (msg.type === 'frame-marker-restore') { restoreAcknowledged(msg); }
+    else if (msg.type === 'frame-marker-add') { addAcknowledged(msg); }
   });
   labelInput.addEventListener('input', updateLabelLeft);
   document.addEventListener('keydown', function (e) {
@@ -559,12 +624,21 @@ const SCRIPT = `
  *   else a curated default subset); legacy flat {cpuPct,ramMb,diskPct} frames still plot CPU/RAM/disk (back-compat).
  *   The timeline only scrubs (LBA-REQ-114). "Add marker", Enter in the label field or M adds a `user-marker` at the
  *   reference line (that frame, its tMs, its image) with the trimmed label (at most maxMarkerLabelLength, 80 default,
- *   the host's MAX_MARKER_LABEL_LENGTH) and posts { type:'frame-marker', marker }. The marker list removes a marker at
- *   once (x, Delete, Backspace) and posts { type:'frame-marker-removed', marker, removal } with a request number; the
- *   host answers { type:'frame-marker-removal', removal, index } with the index capture.json had the marker at (null
- *   when it held none), and only then does Undo or Ctrl+Z restore it, posting { type:'frame-marker-restored', marker,
- *   index } with that index (LBA-REQ-115). Ids waiting for an answer or in the Undo history are never given to a new
- *   marker. Seeded markers without an imageGrab grab the
+ *   the host's MAX_MARKER_LABEL_LENGTH), shows it at once and posts { type:'frame-marker', marker, add } with a request
+ *   number. The host answers { type:'frame-marker-add', add, failed? }; with failed (capture.json could not be read or
+ *   written, the label was refused, or capture.json holds an exact twin) the marker leaves the page, its label goes
+ *   back into an empty label field, and the toast says "Could not add marker at frame N (reason); it is not stored."
+ *   The marker list removes a marker at once (x, Delete, Backspace) and posts { type:'frame-marker-removed', marker,
+ *   removal } with a request number; the host answers { type:'frame-marker-removal', removal, index, failed? } with
+ *   the index capture.json had the marker at (null when it held none; with failed the marker comes back, unless its
+ *   add failed). Only then can Undo or Ctrl+Z take the latest removal back: they post { type:'frame-marker-restored',
+ *   marker, index, restore } with that index and a request number and show "Restoring marker at frame N…" with Undo
+ *   disabled. The host answers { type:'frame-marker-restore', restore, index, failed? } (index: where capture.json
+ *   got the marker back, null when it already held it). The marker is shown again only then; with failed it stays
+ *   removed, its removal goes back on top of the Undo history and the toast says "Could not restore marker at frame
+ *   N (reason); it is still removed." with Undo enabled, to try again (LBA-REQ-115). Without the host (no
+ *   acquireVsCodeApi) nothing is posted and Undo restores at once. Ids waiting for an answer or in the Undo history
+ *   are never given to a new marker. Seeded markers without an imageGrab grab the
  *   nearest frame image only within markerToleranceMs (200 default).
  * @param {string} nonce per-load CSP nonce
  * @param {string} cspSource the webview.cspSource (so the frame <img> can load VM-local webview URIs)
