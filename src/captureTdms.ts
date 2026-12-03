@@ -263,12 +263,14 @@ export class CaptureTdmsSink {
     }
     const info: TdmsStreamInfo = { stream: stream.stream, width, height, bitDepth, colourType };
     this.lastSecond.set(stream.stream, second);
-    this.posted.set(stream.stream, info);
     this.inFlight += 1;
     this.inFlightRam.push(ram);
     this.inFlightRamBytes += ram;
     try {
       this.backend.post({ type: 'frame', captureMs, png, stream: info }, [png.buffer]);
+      // Only a stream the worker was handed a frame of is salvaged at Stop: a folder of its name that the worker never
+      // wrote to (one left by an earlier capture, say) is not recovered as this capture's.
+      this.posted.set(stream.stream, info);
     } catch (error) {
       this.inFlight -= 1;
       this.inFlightRamBytes -= this.inFlightRam.pop() ?? 0;
