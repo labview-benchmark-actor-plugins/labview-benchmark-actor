@@ -13,7 +13,7 @@ import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
 import type { CaptureShortPacket, CaptureStreamHeader } from './captureRing';
-import { checkOwnFolder, readTdmsManifest, recoverTdmsSeries, tdmsFrameRamBytes, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo } from './tdms';
+import { checkOwnFolder, readTdmsManifest, recoverTdmsSeries, tdmsCloseFailureReason, tdmsFrameRamBytes, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo } from './tdms';
 import type { TdmsCloseFailure, TdmsRequest, TdmsResponse, TdmsStreamResult, TdmsUnpublished, TdmsWorkerData } from './tdmsWorker';
 
 export const CAPTURE_TDMS_SETTING = 'labviewBenchmarkActor.captureTdms';
@@ -114,9 +114,10 @@ export function tdmsFailureLines(tdms: CaptureTdmsSummary, summaryError: string 
     lines.push(`TDMS: index.json could not be written in ${failure.dir} (${failure.error}); any index.journal.jsonl there is left in place for recovery.`);
   }
   // Listed whatever stopped TDMS: a close failure behind another reason is not in `stopped`. Its error says whether the
-  // split stays in index.json or is left out.
-  for (const failure of tdms.closeFailures.filter((f) => f.error !== tdms.stopped)) {
-    lines.push(`TDMS: ${failure.error} in ${failure.dir}.`);
+  // split stays in index.json or is left out. Only the failure that is the reason, with its folder, is in the summary
+  // line already: another stream's close can fail with the same text.
+  for (const failure of tdms.closeFailures.filter((f) => tdmsCloseFailureReason(f) !== tdms.stopped)) {
+    lines.push(`TDMS: ${tdmsCloseFailureReason(failure)}.`);
   }
   if (summaryError !== undefined && tdms.stopped !== summaryError) lines.push(`TDMS: ${summaryError}`);
   return lines;

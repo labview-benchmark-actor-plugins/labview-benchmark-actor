@@ -1672,6 +1672,28 @@ try {
       assert(ringMod.captureMetadataBudget(16 * MiB) === 16384 && ringMod.captureMetadataBudget(8192 * MiB) === 2 * MiB,
         'the default budget is one packet per 4 KiB of ring, and at least 16384');
 
+      // Each picture format's stream stays in RAM until Stop: the first frame of a format past the limit stops the
+      // intake, is not taken, and the frames before it, of formats already taken, still reach the drive.
+      const formats = drive();
+      const formatErrors = [];
+      const capped = new ringMod.CaptureRing(ringDir, 4096, { clock: clock(), writer: formats.writer, maxStreams: 2, onError: (error) => formatErrors.push(error) });
+      for (const frame of [png(1, 8), png(2, 10), png(3, 8), png(4, 12), png(5, 8)]) capped.write(frame);
+      // Finish puts the ring's head back at the frame start anyway: the refused frame's bytes must be gone before it.
+      for (let tries = 0; tries < 400 && capped.stats().framesWritten < 3; tries += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      const usedAfterRefusal = capped.stats().usedBytes;
+      let tooMany = '';
+      try { await capped.finish(); } catch (error) { tooMany = error.message; }
+      const cappedLog = readFileSync(join(ringDir, 'frames.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      const cappedSummary = JSON.parse(readFileSync(join(ringDir, 'ring.json'), 'utf8'));
+      assert(tooMany === 'The capture stopped taking frames after 3 frame(s): frame 4 is 12x12 in a new picture format, and a capture takes at most 2 formats, each kept in RAM until Stop'
+        && formatErrors.length === 1 && formatErrors[0].message === tooMany.replace(/^.*?: /, ''),
+        `a frame of one format more stops the intake (got ${tooMany}, ${formatErrors.map((e) => e.message)})`);
+      assert(cappedLog.map((p) => (p.record === 'stream' ? `stream${p.stream}` : `${p.frameIndex}${p.written ? '' : '?'}`)).join() === 'stream0,1,stream1,2,3'
+        && [...formats.files.keys()].sort().join() === 'frame-00001.png,frame-00002.png,frame-00003.png'
+        && cappedSummary.framesReceived === 3 && cappedSummary.truncatedTailBytes === 0 && cappedSummary.streams.map((s) => s.width).join() === '8,10'
+        && usedAfterRefusal === 0,
+        `the frames of the formats taken are written, and the refused one leaves no packet, file, stream or byte in the ring (got ${JSON.stringify(cappedLog)}, ${JSON.stringify(cappedSummary.streams)}, ${usedAfterRefusal} bytes used)`);
+
       // Stop finishes the ring only after the recorder has closed: ask, then kill, then SIGKILL, then fail.
       const recorderThat = (closesOn) => {
         let close;
