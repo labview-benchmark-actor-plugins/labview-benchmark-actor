@@ -672,6 +672,67 @@ try {
     writer.finish();
     assert.deepEqual(readdirSync(dir), [], 'a split that holds only a header is removed at finish, and no index.json is written');
 
+    // LBA-REQ-110: a split left out (torn, or holding no frame) whose close fails still reports the failure, which says
+    // the split is left out; a torn split's close that fails refuses the next frame, as a rollover's does.
+    const eioClosing = () => Object.assign(new Error('EIO: i/o error, close'), { code: 'EIO' });
+    const failFirstClose = (target) => {
+      let closes = 0;
+      target.close = (fd) => { closes += 1; tdmsMod.nodeTdmsFileIo.close(fd); if (closes === 1) throw eioClosing(); };
+    };
+    const tornPlan = () => ({ write: (n) => (n === 7 ? eio() : undefined), truncate: (n) => (n === 1 ? new Error('EBADF: bad file descriptor') : undefined) });
+    dir = freshDir();
+    ({ io } = scripted(tornPlan()));
+    failFirstClose(io);
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
+    writer.append(T(1), goldenPng(1));
+    assert.throws(() => writer.append(T(2), goldenPng(2)), /could not be cut back/);
+    manifest = writer.finish();
+    assert.deepEqual([manifest.Frames, manifest.Splits, writer.closeFailure],
+      [[], [], 'closing images-00001.tdms failed: EIO: i/o error, close; images-00001.tdms is torn, so it and its frames are left out of index.json'],
+      'a torn split whose close fails at finish is reported, and the report says it is left out');
+    dir = freshDir();
+    ({ io } = scripted(tornPlan()));
+    failFirstClose(io);
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
+    writer.append(T(1), goldenPng(1));
+    assert.throws(() => writer.append(T(2), goldenPng(2)), /could not be cut back/);
+    assert.throws(() => writer.append(T(3), goldenPng(3)), (error) => error.code === 'EIO'
+      && error.message === 'closing images-00001.tdms failed: EIO: i/o error, close; images-00001.tdms is torn, so it and its frames are left out of index.json',
+      'a torn split whose close fails refuses the next frame');
+    writer.append(T(4), goldenPng(4));
+    manifest = writer.finish();
+    assert.deepEqual([manifest.Frames.map((f) => [f.CaptureMs, basename(f.SplitPath)]), manifest.Splits.map((s) => basename(s.SplitPath)), writer.closeFailure],
+      [[[T(4), 'images-00001.tdms']], ['images-00001.tdms'], undefined], 'and the frame after it starts a split of that number');
+    dir = freshDir();
+    ({ io } = scripted({ write: (n) => (n === 4 ? eio() : undefined) }));
+    failFirstClose(io);
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io, stream: RGBA_5x3 });
+    assert.throws(() => writer.append(T(1), goldenPng(1)), /EIO/);
+    manifest = writer.finish();
+    assert.deepEqual([manifest.Frames, manifest.Splits, writer.closeFailure, readdirSync(dir)],
+      [[], [], 'closing images-00001.tdms failed: EIO: i/o error, close; images-00001.tdms holds no frame, so it is left out of index.json', []],
+      'a split that holds only its header and whose close fails at finish is reported, and the report says it is left out');
+
+    // LBA-REQ-110: a frame whose journal line fails is not committed, even when the journal was created for it: a
+    // writer that committed no other frame writes no index.json (one already in the folder stays as it was) and removes
+    // the journal, which holds no whole line.
+    dir = freshDir();
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'index.json'), 'OTHER');
+    ({ io } = scripted({ write: (n) => (n === 4 ? 10 : n === 5 ? eio() : undefined) }));
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
+    assert.throws(() => writer.append(T(1), goldenPng(1)), /EIO/);
+    assert.equal(readFileSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE), 'utf8').length, 10, 'the first frame\'s journal line is cut short');
+    assert.deepEqual([writer.finish(), readFileSync(join(dir, 'index.json'), 'utf8'), readdirSync(dir)],
+      [{ NorthStarPath: '', Frames: [], Splits: [], Hits: [] }, 'OTHER', ['index.json']],
+      'a writer whose only journal line failed commits nothing, writes no index.json and removes its journal');
+    dir = freshDir();
+    ({ io } = scripted({ write: (n) => (n === 4 ? 10 : n === 5 ? eio() : undefined) }));
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { io });
+    assert.throws(() => writer.append(T(1), goldenPng(1)), /EIO/);
+    writer.append(T(2), goldenPng(2));
+    assert.deepEqual(writer.finish().Frames.map((f) => f.CaptureMs), [T(2)], 'a later frame whose journal line is whole is committed and published');
+
     dir = freshDir();
     ({ io } = scripted({ write: (n) => (n === 4 ? eio() : undefined) }));
     writer = new tdmsMod.TdmsSeriesWriter(dir, { io, stream: RGBA_5x3, capBytes: STREAM_HEADER_RGBA + SEGMENT_5x3 });
@@ -1351,6 +1412,31 @@ try {
       w.release();
       assert.equal(recovered.Frames.length, 5, `index.json ${partial} is not whole`);
     }
+    // LBA-REQ-110: an index.json with a frame outside the splits it lists is not whole either: the frame's split is
+    // not listed, or its bytes end past the split's size. One whose frame ends at its split's size is published.
+    {
+      const frame = { CaptureMs: 1, SplitPath: 'images-00001.tdms', AbsoluteByteOffset: 100, ByteLength: 60, TdmsValueOffset: 0, Width: 5, Height: 3, PngSha256Hex: 'A', PixelSha256Hex: 'B' };
+      const manifestOf = (...splits) => JSON.stringify({ NorthStarPath: '', Frames: [frame], Splits: splits.map(([name, size]) => ({ SplitPath: name, StartMs: 1, EndMs: 1, ByteSize: size, Sha256Hex: 'C' })), Hits: [] });
+      const withoutPixels = { ...frame };
+      delete withoutPixels.PixelSha256Hex;
+      for (const [text, why] of [
+        [manifestOf(), 'a frame whose split is not listed'],
+        [manifestOf(['images-00002.tdms', 160]), 'a frame whose split is not listed, beside another split'],
+        [manifestOf(['images-00001.tdms', 159]), 'a frame that ends one byte past its split'],
+        [manifestOf(['images-00001.tdms', 160]).replace(JSON.stringify(frame), JSON.stringify(withoutPixels)), 'a frame without its pixels\' SHA-256, in a split listed'],
+      ]) {
+        const { d, w } = oneSplit((lines) => lines.join('\n'));
+        writeFileSync(join(d, 'index.json'), text);
+        assert.equal(await tdmsMod.readTdmsManifest(d), undefined, `${why} is not a whole index.json`);
+        recovered = await tdmsMod.recoverTdmsSeries(d);
+        w.release();
+        assert.equal(recovered.Frames.length, 5, `${why}: the journal is replayed instead`);
+      }
+      const d = freshDir();
+      mkdirSync(d);
+      writeFileSync(join(d, 'index.json'), manifestOf(['images-00001.tdms', 160]));
+      assert.deepEqual(await tdmsMod.readTdmsManifest(d), JSON.parse(manifestOf(['images-00001.tdms', 160])), 'a frame that ends at its split\'s size is published');
+    }
 
     // Stopped before any change on the drive: everything stays for a later recovery.
     dir = freshDir();
@@ -1476,6 +1562,58 @@ try {
     const longWhole = await traced(dir);
     assert.deepEqual([longWhole.log.filter((entry) => entry === journalRead).length, longWhole.result.Frames.map((f) => f.CaptureMs)], [3, expectedFrames],
       'the long journal is read in two chunks and a read that finds its end, and replayed as the short one');
+
+    // LBA-REQ-110: a journal of many records is replayed TDMS_REPLAY_BATCH records at a time; between batches the
+    // timers run (the deadline's among them) and the stop is checked, so a day-long series neither blocks the
+    // extension host nor outlives its deadline.
+    const batchJournal = (d, records) => {
+      mkdirSync(d);
+      const split = join(d, 'images-00001.tdms');
+      const lines = Array.from({ length: records }, (_, i) => JSON.stringify({
+        Frame: { CaptureMs: i, SplitPath: split, AbsoluteByteOffset: 230 * i + 170, ByteLength: 60, TdmsValueOffset: 0, Width: 5, Height: 3, PngSha256Hex: 'A', PixelSha256Hex: 'B' },
+        SplitLength: 230 * (i + 1),
+        IndexLength: 170 * (i + 1),
+      }));
+      writeFileSync(join(d, tdmsMod.TDMS_JOURNAL_FILE), `${lines.join('\n')}\n`);
+    };
+    dir = freshDir();
+    batchJournal(dir, 2 * tdmsMod.TDMS_REPLAY_BATCH);
+    const batched = await traced(dir);
+    assert.deepEqual([batched.log.slice(batched.log.lastIndexOf(journalRead) + 1, batched.log.indexOf('lstat images-00001.tdms') + 1), batched.result.Frames],
+      [['check', 'check', 'lstat images-00001.tdms'], []],
+      'two batches of records: one stop check between them, then the missing split\'s own check');
+    {
+      dir = freshDir();
+      batchJournal(dir, tdmsMod.TDMS_REPLAY_BATCH + 1);
+      const untouched = filesOf(dir);
+      // The deadline's timer is set as the journal's handle closes; replay reaches the next batch without awaiting.
+      let fired = false;
+      let closed = false;
+      const late = [];
+      const real = { open: fsp.open, lstat: fsp.lstat };
+      fsp.lstat = (target, ...rest) => {
+        if (closed) late.push(basename(String(target)));
+        return real.lstat.call(fsp, target, ...rest);
+      };
+      fsp.open = async (target, ...rest) => {
+        const handle = await real.open.call(fsp, target, ...rest);
+        if (basename(String(target)) === tdmsMod.TDMS_JOURNAL_FILE) {
+          const close = handle.close.bind(handle);
+          handle.close = async () => {
+            await close();
+            setTimeout(() => { fired = true; }, 0);
+            closed = true;
+          };
+        }
+        return handle;
+      };
+      try {
+        await assert.rejects(tdmsMod.recoverTdmsSeries(dir, () => fired), /recovery stopped/);
+      } finally {
+        Object.assign(fsp, real);
+      }
+      assert.deepEqual([late, filesOf(dir)], [[], untouched], 'a deadline whose timer is due when replay ends a batch stops recovery there, before any split is read');
+    }
 
     // A series moved to another folder (a run copied off the capture drive) is recovered where it is now; the folder
     // that its journal names is not touched.
