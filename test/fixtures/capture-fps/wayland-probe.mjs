@@ -66,10 +66,13 @@ for (const [sourceName, sourceSpec] of Object.entries(sources)) {
   const video = join(root, `${sourceName}.mp4`);
   // The encoder's own time base would otherwise be 1/rate, which rounds the jitter back onto the regular grid.
   execFileSync(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc2=size=320x240:rate=${sourceSpec.rate}`, '-t', '4',
-    '-vf', filters, '-fps_mode', 'passthrough', '-enc_time_base', '1:90000', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-video_track_timescale', '90000', video]);
+    '-vf', filters, ...passthrough, '-enc_time_base', '1:90000', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-video_track_timescale', '90000', video]);
   sourceSpec.video = video;
-  sourceSpec.times = execFileSync(ffprobe, ['-v', 'error', '-select_streams', 'v', '-show_entries', 'frame=pts_time', '-of', 'csv=p=0', video], { encoding: 'utf8' })
-    .split(/\r?\n/).filter(Boolean).map(Number);
+  // ffprobe before 5.0 names a frame's time pkt_pts_time, and its CSV writer can append a separator to a frame with side
+  // data (x264's first), so the times are read as JSON under either name.
+  const probed = JSON.parse(execFileSync(ffprobe, ['-v', 'error', '-select_streams', 'v', '-show_entries', 'frame=pts_time,pkt_pts_time', '-of', 'json', video], { encoding: 'utf8' }));
+  sourceSpec.times = (probed.frames ?? []).map((frame) => Number(frame.pts_time ?? frame.pkt_pts_time));
+  if (sourceSpec.times.length === 0 || !sourceSpec.times.every(Number.isFinite)) throw new Error(`ffprobe gave no frame times for ${sourceName}`);
   // How far ffprobe finds the frames from the recording's regular 1/rate grid: above 1 ms only if the jitter survived.
   const [t0] = sourceSpec.times;
   sourceSpec.jitterMs = Number((Math.max(...sourceSpec.times.map((t) => Math.abs(t - t0 - Math.round((t - t0) * sourceSpec.rate) / sourceSpec.rate))) * 1000).toFixed(3));

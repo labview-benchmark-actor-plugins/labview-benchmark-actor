@@ -83,3 +83,15 @@ What it shows:
 - Centred slots keep at most one frame per slot, like `floor`. The last frame can come up to half a slot
   before its slot's centre, so over 4 seconds the achieved rate reads 12.61 for 12.5 and 12.1 for 12. The
   longer the capture, the closer it comes to the maximum.
+
+### Older ffmpeg: `-vsync passthrough` (`wayland-probe-4.4.1.json`, `wayland-probe-5.0.1.json`)
+
+ffmpeg before 5.1 has no `-fps_mode`, so `ffmpegPassthroughArgs` gives it `-vsync passthrough`. To show that this
+path works on a real old ffmpeg, the same script ran in Windows Sandbox on 2026-12-03 with `FFMPEG_BIN` set to
+the 4.4.1 and 5.0.1 essentials builds from the gyan.dev archive (GyanD/codexffmpeg releases). Both picked
+`-vsync passthrough`, encoded the sources with it and `-enc_time_base 1:90000`, and passed all 9 cases. Every
+field of every entry is the same as with ffmpeg 9.1 in `wayland-probe.json`.
+
+ffprobe before 5.0 names a frame's time `pkt_pts_time` instead of `pts_time`, and the 5.0 CSV writer appends a
+separator to a frame with side data (x264's first frame). The script therefore reads the times from ffprobe's
+JSON under either name, and stops if a time is missing or is not a number.
