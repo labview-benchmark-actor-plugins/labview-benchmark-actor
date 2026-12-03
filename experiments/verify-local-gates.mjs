@@ -1891,7 +1891,7 @@ check('release-risk-post-release-closeout', () => {
 check('experiment-lifecycle-local-kpi', () => {
   const result = loadExperimentGovernance();
   assert(result.ok, `experiment governance failed: ${result.reasons.join('; ')}`);
-  assert(result.kpi.total === 62 && result.kpi.governed === 62 && result.kpi.ungoverned === 0, 'experiment governance KPI is not 62/62');
+  assert(result.kpi.total === 63 && result.kpi.governed === 63 && result.kpi.ungoverned === 0, 'experiment governance KPI is not 63/63');
   assert(result.kpi.forbiddenProductionReferences === 0, 'prohibited experiments reach production surfaces');
   assert(result.kpi.prototypes === 1 && result.kpi.superseded === 2, 'prototype/superseded lifecycle baseline drifted');
   assert(readJson(join('experiments', 'governance-overrides.json')).version === '1.0.2', 'experiment-governance/KPI version drifted');
@@ -4075,6 +4075,16 @@ check('acg-crossplane-composite-reseal', () => {
 check('record-release-agreement-selftested', () => {
   execFileSync(process.execPath, [join(here, '..', 'tools', 'release-governance', 'record-release-agreement.selftest.mjs')], { stdio: 'pipe' });
   return { helper: 'tools/release-governance/record-release-agreement.mjs', proof: 'records + minimal-diff + no-clobber + empty-seed (both gates pass)' };
+});
+
+// Stage 6 timing check (#20, LBA-REQ-109): the bounded MS-NRBF reader decodes the committed public DETT trace to
+// its pinned events and refuses every truncation and corruption with a typed error; the streaming tile pass and
+// the crosscheck recover synthetic lags; the CLIs print plain JSON with no path, file name or user name.
+check('dett-timing-selftest', () => {
+  const out = execFileSync(process.execPath, [join(here, 'dett-timing', 'selftest.mjs')], { stdio: 'pipe' }).toString();
+  const m = /dett-timing selftest: (\d+)\/(\d+) passed/.exec(out);
+  assert(m && m[1] === m[2], 'dett-timing selftest must pass every check');
+  return { selftest: `dett-timing ${m[1]}/${m[2]}` };
 });
 
 const passed = checks.filter((c) => c.pass).length;

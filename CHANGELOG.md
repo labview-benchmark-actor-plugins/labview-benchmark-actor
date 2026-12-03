@@ -174,6 +174,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   slowed by TDMS, review in Measurement Data Viewer 0.6.0, each stream's resolution before its frames, and the
   wei05 layout (LBA-SYS-REQ-001 to LBA-SYS-REQ-008). LBA-REQ-108 to LBA-REQ-111 now state what the extension
   shall do and name their system requirements; #6 moves the older system-level rows of the SRS.
+- Stage 6 timing check tooling in `experiments/dett-timing/` (#20). `frame-tiles.mjs` finds the 64-px screen
+  tiles that change between a capture's frames, keeping only the previous frame in memory. `crosscheck.mjs`
+  measures the lag of the taskbar clock and of the indicator redrawn after each DETT run-close event, checks it
+  against #19's thresholds at the capture's frame rate and prints one JSON verdict of aggregates. `nrbf.mjs`
+  reads a DETT trace (a .NET BinaryFormatter stream) as plain data, never deserializing it, with every size
+  bounded. The operator's public 1.6.7 trace is the fixture of the `dett-timing-selftest` gate. The extension
+  is unchanged.
 
 ### Changed
 

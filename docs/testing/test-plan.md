@@ -204,6 +204,34 @@ and the lanes in `docs/testing/not-executed.json` are not run.
 `scripts/check_wiki_canonical.py --out .wiki`, and compares a fresh clone of the published wiki with the canonical build
 from the same evidence (`--check-dir`); a failing gate, test or check stops the job before anything is published.
 
+## Stage 6 timing check (#20)
+
+Stage 6 of the 2.0.0 release (Discussion #149) measures #19's frame-lag thresholds on the operator's canonical
+capture, made while Desktop Execution Trace Toolkit (DETT) traced the VI runs. The tools are in
+`experiments/dett-timing/`; the `dett-timing-selftest` gate runs their self-test over the public 1.6.7 trace
+(`fixtures/dett-1.6.7.det`) and synthetic frames. This runbook is the Stage 6 part of T-117, which #19 adds.
+
+- **A `.det` is never deserialized.** It is a .NET BinaryFormatter (MS-NRBF) stream. `nrbf.mjs` reads its
+  records as plain data and loads no type. It refuses an input over 64 MiB, more than 1,000,000 records, nesting
+  deeper than 64, a string over 1 MiB, an array longer than the bytes left, an unknown record type and a cut-off
+  input, each with a typed error and its byte offset.
+- **Run the tools only in the offline Windows Sandbox** (networking disabled), with the capture's run folder
+  mapped read-only at `C:\capture`. Frames and per-frame data stay in the Sandbox; only the verdict JSON leaves it.
+  1. `node experiments\dett-timing\frame-tiles.mjs C:\capture --out C:\work\tiles.json` compares each frame with
+     the one before it: gray as Pillow's `convert("L")`, a pixel changed when its level moves by more than 24 and
+     a 64-px tile when at least 4 of its pixels did. It keeps only the previous frame in memory and prints a
+     summary without per-frame data.
+  2. `node experiments\dett-timing\crosscheck.mjs --tiles C:\work\tiles.json --det "C:\capture\<trace>.det"`,
+     with the trace DETT saved in the run folder (`Main Application Instance.det` in 1.6.7), prints the verdict:
+     the taskbar-clock tiles and the indicator tile it chose, matched and expected counts with min, p50, p95 and
+     max, #19's thresholds at the capture's frame-rate setting (`captureMaxFps`; `fps` in 1.6.7) and PASS or
+     FAIL for each. It exits 0 for PASS, 1 for FAIL and 2 for a refused input.
+  3. Check the chosen tiles against the screen: the taskbar clock of each monitor and the DETT indicator. If a
+     choice is wrong, run step 2 again with `--clock-tile r,c` (once per clock) and `--indicator-tile r,c`.
+     `--window-ms from,to` keeps only the frames in that span; with `--window-ms 105000,165000` and each clock
+     tile's `everyChange`, the 1.6.7 capture gives the hand-run statistics behind #19's 1.6.7 rows.
+- **Post only the JSON verdict to Discussion #149.** It holds aggregates only: no frame list, path or name.
+
 ## Entry / exit criteria (29119-2)
 
 - **Entry:** the run-result schema and bus message schema are frozen for the
