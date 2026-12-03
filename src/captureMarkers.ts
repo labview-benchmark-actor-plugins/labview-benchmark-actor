@@ -207,10 +207,15 @@ export function restoreCaptureMarker(capturePath: string, marker: unknown, index
 
 /**
  * LBA-REQ-115: remove the stored markers at `indexes` in one write; returns each removed marker with the index
- * it had. Indexes outside the list are ignored; when none is left, capture.json is not written.
+ * it had. Indexes outside the list are ignored; when none is left, capture.json is not written. Given the markers
+ * the indexes were chosen from, it removes nothing and throws when the stored markers are no longer exactly those,
+ * since the indexes may then name other markers.
  */
-export function removeCaptureMarkersAt(capturePath: string, indexes: readonly number[]): Array<{ marker: unknown; index: number }> {
+export function removeCaptureMarkersAt(capturePath: string, indexes: readonly number[], listed?: readonly unknown[]): Array<{ marker: unknown; index: number }> {
   const { record, markers } = readCaptureMarkers(capturePath);
+  if (listed !== undefined && JSON.stringify(markers) !== JSON.stringify(listed)) {
+    throw new Error(`the markers in ${capturePath} changed after they were listed, so none was removed: list them again`);
+  }
   const chosen = new Set(indexes.filter((i) => Number.isInteger(i) && i >= 0 && i < markers.length));
   if (chosen.size === 0) return [];
   const removed = markers.map((marker, index) => ({ marker, index })).filter(({ index }) => chosen.has(index));
@@ -243,7 +248,7 @@ export function removeCaptureMarkerByRef(
     if (holders.length > 1) throw new Error(`id ${JSON.stringify(ref.id)} is held by markers ${holders.join(', ')}; give markerIndex instead`);
     index = holders[0];
   }
-  const [removed] = removeCaptureMarkersAt(capturePath, [index]);
+  const [removed] = removeCaptureMarkersAt(capturePath, [index], markers);
   return { marker: removed.marker, index, remaining: markers.length - 1 };
 }
 

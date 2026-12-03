@@ -1939,7 +1939,8 @@ async function removeCaptureMarkersCommand(context: vscode.ExtensionContext, out
       canPickMany: true
     });
     if (!chosen || chosen.length === 0) return;
-    const removed = removeCaptureMarkersAt(capturePath, chosen.map((item) => item.index));
+    // The picked indexes are into the markers listed above; an agent may have changed capture.json meanwhile.
+    const removed = removeCaptureMarkersAt(capturePath, chosen.map((item) => item.index), markers);
     for (const { marker, index } of removed) {
       const frame = String((marker as { frameIndex?: unknown } | null)?.frameIndex);
       output.appendLine(`removed marker @frame ${frame} (index ${index}) from ${capturePath}: ${JSON.stringify(marker)}`);

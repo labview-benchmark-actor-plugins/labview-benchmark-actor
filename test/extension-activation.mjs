@@ -2860,6 +2860,19 @@ try {
     const removalLines = outputLines.slice(linesBefore).filter((l) => /^removed marker @frame /.test(l));
     assert(removalLines.length === 2 && /^removed marker @frame 6 \(index 2\) from .*capture\.json: \{"id":"m-500-3"/.test(removalLines[0]) && /^removed marker @frame 1 \(index 4\) from .*capture\.json: \{"id":"m-83-5"/.test(removalLines[1]), `each removal is named in the Output channel (got ${JSON.stringify(removalLines)})`);
     assert(infoMessages.at(-1) === `Removed 2 marker(s) from capture ${latestId}.`, `the command reports how many markers it removed (got ${infoMessages.at(-1)})`);
+    // an agent removes a marker while the pick is open: the picked index now names another marker, so none is removed
+    const beforeAgent = readFileSync(latestPath, 'utf8');
+    const afterAgent = `${JSON.stringify({ ...JSON.parse(beforeAgent), markers: JSON.parse(beforeAgent).markers.slice(1) }, null, 2)}\n`;
+    errorsBefore = errorMessages.length;
+    infosBefore = infoMessages.length;
+    quickPickQueue.push((items) => items[0], (items) => {
+      writeFileSync(latestPath, afterAgent);
+      return items.filter((i) => i.index === 1);
+    });
+    await removeCommand.handler();
+    assert(readFileSync(latestPath, 'utf8') === afterAgent && infoMessages.length === infosBefore, 'markers changed during the pick are left as the agent left them');
+    assert(errorMessages.slice(errorsBefore).some((m) => /^Remove Capture Markers failed: .*changed after they were listed, so none was removed/.test(m)), `the user is told to list the markers again (got ${JSON.stringify(errorMessages.slice(errorsBefore))})`);
+    writeFileSync(latestPath, beforeAgent);
     // a capture without markers, and a capture that cannot be read
     quickPickQueue.push((items) => items[1]);
     await removeCommand.handler();

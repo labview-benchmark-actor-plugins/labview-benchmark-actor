@@ -139,7 +139,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   Backspace remove the selected marker at once, and **Undo** or Ctrl+Z puts it back with its id, label and
   place in `capture.json`; **[** and **]** go to the previous and next marker. **Remove Capture Markers…**
   removes markers from the latest or a picked capture, with the exact twins that 1.6.7 wrote already
-  selected. The MCP tool `remove_capture_marker` lets an agent remove one marker by `id` or `markerIndex`.
+  selected, and removes nothing if the markers changed while the pick was open. The MCP tool `remove_capture_marker` lets an agent remove one marker by `id` or `markerIndex`.
   Export Clip uses the markers that are left (LBA-REQ-115, #10).
 - A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
   `System-Requirements-Specification`), holds what the system around the extension shall do: capture storage

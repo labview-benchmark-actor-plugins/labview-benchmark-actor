@@ -528,6 +528,11 @@ const grab = await markersMod.loadMarkerImageGrab(root);
   assert(JSON.stringify(storedMarkers()) === JSON.stringify([one, legacy]), 'the markers that were not chosen stay');
   const keep = readFileSync(capturePath, 'utf8');
   assert(markersMod.removeCaptureMarkersAt(capturePath, [5, -2]).length === 0 && readFileSync(capturePath, 'utf8') === keep, 'no valid index writes nothing');
+  // indexes chosen from a list that is no longer the stored one may name other markers: nothing is removed
+  let stale;
+  try { markersMod.removeCaptureMarkersAt(capturePath, [1], [legacy, one]); } catch (err) { stale = err; }
+  assert(/changed after they were listed, so none was removed/.test(String(stale?.message)) && readFileSync(capturePath, 'utf8') === keep, `a stale list removes nothing and is refused (got ${String(stale?.message)})`);
+  assert(markersMod.removeCaptureMarkersAt(capturePath, [1], [one, legacy]).map((r) => r.marker.id).join() === legacy.id && JSON.stringify(storedMarkers()) === JSON.stringify([one]), 'the list still stored is removed from');
 
   reset([one, twin, legacy]);
   const byIndex = markersMod.removeCaptureMarkerByRef(capturePath, { markerIndex: 2 });
