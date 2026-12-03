@@ -3529,17 +3529,22 @@ progressively.
     symbolic link (to another series' `index.json`) or a file replaced while it is opened is not taken, nor
     is one with a frame or split entry that lacks a field of the journal's records (below), nor one with a
     frame outside the splits it lists (its split not listed, or its bytes ending past that split's size),
-    nor one with a split that is not a split name directly in the series folder (copied from another
-    series' folder, relative, in a folder below it, or not named as the writer names a split).
+    nor one with a split whose path is not exactly a split name joined to the series folder, as the writer
+    and recovery write it (copied from another series' folder, relative, in a folder below it, reached
+    through `..`, or not named as the writer names a split).
     The journal is
     read the same way, and one that is not the series' own fails recovery (`TDMS_VERIFY`) with every file
     kept, since it could list another series' frames; with no journal, an `index.json` that is not taken
     fails recovery (`TDMS_VERIFY`) too and is left as it is, not replaced by an empty series. The
-    replay stops at the first line that is not a whole JSON record of a known kind
-    with every field of that kind (a frame's split, PNG and pixel SHA-256, capture time, size, offsets and
-    length and both file lengths; a split's path, times, size and SHA-256);
+    replay stops at the first line that is not a whole JSON record of exactly one known kind, a frame or a
+    split, with every field of that kind (a frame's split, PNG and pixel SHA-256, capture time, size, offsets and
+    length and both file lengths; a split's path, times, size and SHA-256), and at a line longer than 1 MiB
+    (`TDMS_JOURNAL_MAX_RECORD_BYTES`, several times the longest the writer writes), whole or not, before it
+    is held;
     a split number taken again drops the frames journaled for the earlier file; a closed split is kept only at
-    its journaled size, when every frame journaled in it ends within that size, with its `.tdms_index` at the
+    its journaled size, when every frame journaled in it ends within that size (where each split's frames
+    end is gathered once after the replay, so the check does not grow with frames times splits), with its
+    `.tdms_index` at the
     length journaled for its last frame; an open split is kept only when both files are at least their journaled length and
     each frame's pixels read back with their journaled SHA-256, and is then cut back to its last journaled
     frame. `index.json` is written, and only once it is in place are the split files the journal names that
@@ -3558,6 +3563,13 @@ progressively.
     The `tdms` folder and each stream's folder are created, then checked with `lstat` to be folders of their
     own, since `mkdir` accepts a symbolic link or junction already at the name: a link or junction (even to a
     folder), or a file, stops TDMS at the first frame (`TDMS_VERIFY`) and nothing is written through it.
+    Each keeps the identity `lstat` gave it (device and inode), and a folder moved away and replaced since,
+    by another folder, a link or a junction at its name or a parent's, stops TDMS (`TDMS_VERIFY`): the `tdms`
+    folder is checked again before and after each stream's folder is made in it, and a series folder before
+    and after each file is created in it, before `index.json` is published (before its temporary file is
+    created, after it is opened, before it is renamed into place and before it is removed) and before any
+    file is removed from it. Through a folder replaced, nothing is written, published or removed, at most an
+    empty file or folder is made, and a file created there is closed unwritten.
     Recovery checks the series folder the same way before it reads anything, and fails (`TDMS_VERIFY`) on a
     link, a junction or a file.
     Split files are checked with `lstat`, never through a link, and an open split and its index are read back
@@ -3626,9 +3638,10 @@ progressively.
     back while Stop waits does not extend them. The Output channel gives the counts and, for each stream
     with a frame, the path of the first split its `index.json` lists, to open in Measurement Data Viewer; it
     names each series left unpublished (any journal there is left in place for recovery) and each close failure
-    other than the reason TDMS stopped.
+    other than the one that stopped TDMS. A close failure that stops TDMS is the reason with its series folder,
+    so the Output names its stream, and another stream's close failure with the same text is still listed.
 - Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). Two hundred and
-  fifty-eight mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+  seventy-nine mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
   tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start; and, from the PR #7
@@ -3721,7 +3734,13 @@ progressively.
   (or one that a frame ends exactly at), throwing when a series or `tdms` folder's name is a file instead of
   naming it, not saying that a kept split stays in `index.json` or the Output adding the old suffix, reading
   the journal on past its first line that is not a record, only its first chunk, or dropping a line that
-  spans two chunks. One more mutant, from the fifth round, starting another stream's recovery after the deadline, is
+  spans two chunks; and, from its fifteenth round, making a series folder in a `tdms` folder replaced since it
+  was made (no check before or after, or no folder handed to the writer), creating a split, index or journal
+  file through a series folder replaced meanwhile (no check before or after, or leaving the refused file open),
+  removing a file or publishing `index.json` through one (each of the four checks), taking a journal line of
+  both kinds, a split path through `..`, holding a line over 1 MiB, whole in a chunk or torn across chunks, or
+  refusing one of exactly 1 MiB, checking an open split against every frame, keeping the frames of a split left out, and the
+  Output telling close failures apart by their text or the reason not naming its folder. One more mutant, from the fifth round, starting another stream's recovery after the deadline, is
   equivalent since the eleventh round: each read or recovery of a stream now checks the deadline before its first
   step on the drive, so without the loop's own check no file is touched and the result is the same.
 
@@ -3742,7 +3761,10 @@ progressively.
     whose first chunk is not a 13-byte IHDR is not PNG: as for any bad byte (LBA-REQ-109), the ring stops
     taking frames, keeps the whole frames before it and fails stop, naming the chunk, its length and its byte.
   - The ring numbers streams from 0 in order of first appearance; a change in any of the five fields starts
-    a new stream, and a format seen before rejoins its stream. Each short packet carries `stream`.
+    a new stream, and a format seen before rejoins its stream. Each short packet carries `stream`. A capture
+    takes at most 1,024 formats (`CAPTURE_MAX_STREAMS`), as each stream's key, header and counts stay in RAM
+    until Stop: a frame in a new format past that stops the ring taking frames, as the metadata budget does
+    (LBA-REQ-109), its bytes leave the ring, and the frames before it are still written.
     `frames.jsonl` holds each stream's header (`"record": "stream"`, the stream number, the five fields,
     `firstFrameIndex` and `firstEpochMs`) just before the first packet of that stream, appended with that
     packet while the capture runs, and `ring.json` lists every stream with the frames it received and wrote.
@@ -3760,7 +3782,7 @@ progressively.
   - `tdms.json` lists each stream's folder, size, frames, splits and bytes. The Output channel names the
     `images-00001.tdms` of each stream with a frame, with its stream number and size, to open in
     Measurement Data Viewer.
-- Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-111). Twenty-five
+- Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-111). Twenty-eight
   mutants each fail a check: leaving any of the five fields out of the stream key, never writing a stream
   header, counting a deferred frame as written, accepting an IHDR of the wrong length, accepting any first
   chunk, not resetting the IHDR copy or the chunk count between frames, sharing the one-per-second
@@ -3768,7 +3790,8 @@ progressively.
   only its header, leaving the header out of the free-space check, not counting a split's frames, keeping a
   split that holds only its header, ignoring a width or a height mismatch, writing the wrong stream number,
   leaving the header out of the index, keeping a split whose header failed, leaving the header out of the
-  split hash, opening a new series for every frame, and dropping the whole frames before a bad first chunk. Checked once by hand on a synthetic two-stream
+  split hash, opening a new series for every frame, dropping the whole frames before a bad first chunk, and
+  taking any number of formats or keeping a refused frame's bytes or place in the ring. Checked once by hand on a synthetic two-stream
   capture: npTDMS 1.14.0, the Measurement Data Viewer 0.6.0 reader (commit `32b6302c`) and wei05 `pull` read
   the five properties and every image, and the pulled pixels equal the source frames.
 

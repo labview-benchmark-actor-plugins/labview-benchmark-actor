@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, promises as fsp, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
 import { Worker } from 'node:worker_threads';
@@ -1379,10 +1379,19 @@ try {
       return JSON.stringify(record);
     };
     const third = (change) => (lines) => [...lines.slice(0, 2), change(lines[2]), ...lines.slice(3)].join('\n');
+    const splitRecord = (r) => ({ SplitPath: r.Frame.SplitPath, StartMs: 1, EndMs: 1, ByteSize: 1, Sha256Hex: 'A' });
+    // A frame line padded, with a field of its own, to `bytes` bytes before its newline.
+    const padded = (line, bytes) => {
+      const bare = reshape(line, (r) => { r.Padding = ''; });
+      return reshape(line, (r) => { r.Padding = 'x'.repeat(bytes - Buffer.byteLength(bare)); });
+    };
     for (const [cut, kept, why] of [
       [third(() => '{"Frame":'), 2, 'a line that is not JSON'],
       [third(() => '{"Other":1}'), 2, 'a record of no known kind'],
       [third(() => 'null'), 2, 'a line that is JSON null'],
+      [third((line) => reshape(line, (r) => { r.Split = splitRecord(r); r.Frame = null; })), 2, 'a line with a null Frame beside a whole Split'],
+      [third((line) => reshape(line, (r) => { r.Split = splitRecord(r); })), 2, 'a line that is both a whole Frame and a whole Split record'],
+      [third((line) => padded(line, tdmsMod.TDMS_JOURNAL_MAX_RECORD_BYTES + 1)), 2, 'a whole frame line one byte longer than a record can be'],
       [third((line) => reshape(line, (r) => delete r.Frame.PixelSha256Hex)), 2, 'a frame line without its pixel hash'],
       [third((line) => reshape(line, (r) => { r.Frame.ByteLength = String(r.Frame.ByteLength); })), 2, 'a frame line whose byte length is text'],
       [third((line) => reshape(line, (r) => delete r.IndexLength)), 2, 'a frame line without its index length'],
@@ -1396,6 +1405,13 @@ try {
       w.release();
       assert.deepEqual(recovered.Frames.map((f) => f.CaptureMs), fiveFrames.slice(0, kept).map(([ms]) => ms), `replay stops at ${why}`);
       assert.equal(readFileSync(join(d, 'images-00001.tdms')).length, STREAM_HEADER_RGBA + kept * SEGMENT_5x3, `and the split is cut back to its last replayed frame (${why})`);
+    }
+    {
+      // A whole record as long as a record can be is replayed.
+      const { d, w } = oneSplit(third((line) => padded(line, tdmsMod.TDMS_JOURNAL_MAX_RECORD_BYTES)));
+      recovered = await tdmsMod.recoverTdmsSeries(d);
+      w.release();
+      assert.deepEqual(recovered.Frames.map((f) => f.CaptureMs), fiveFrames.map(([ms]) => ms), 'a frame line as long as a record can be is replayed');
     }
     // A Split line without its hash stops replay there: its split is taken as still open, and the later splits as
     // never journaled.
@@ -1450,7 +1466,9 @@ try {
         [(d) => elsewhere(d, join(`${d}-other-run`, 'images-00001.tdms')), 'a split, and its frame, in another series\' folder'],
         [(d) => elsewhere(d, 'images-00001.tdms'), 'a split named by a relative path'],
         [(d) => elsewhere(d, join(d, 'sub', 'images-00001.tdms')), 'a split in a folder below the series\''],
+        [(d) => elsewhere(d, `${d}${sep}sub${sep}..${sep}images-00001.tdms`), 'a split named through a folder below and back up (..)'],
         [(d) => elsewhere(d, join(d, tdmsMod.TDMS_JOURNAL_FILE)), 'a split not named as the writer names one'],
+        [(d) => { const manifest = JSON.parse(manifestOf(frameIn(d), [join(d, 'images-00001.tdms'), 160])); delete manifest.Splits[0].Sha256Hex; return JSON.stringify(manifest); }, 'a split without its SHA-256, holding its frame'],
       ]) {
         const { d, w } = oneSplit((lines) => lines.join('\n'));
         writeFileSync(join(d, 'index.json'), textOf(d));
@@ -1630,6 +1648,14 @@ try {
     const badLine = await traced(dir);
     assert.deepEqual([badLine.log.filter((entry) => entry === journalRead).length, badLine.result.Frames], [1, []],
       'a journal of many chunks whose third line is not a record is read no further than its first chunk');
+    // LBA-REQ-110: a torn tail longer than a record can be (TDMS_JOURNAL_MAX_RECORD_BYTES) is not held in RAM: the
+    // journal is read no further than the chunk that takes it past that length, and the records before it are replayed.
+    dir = unfinished();
+    appendFileSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE), Buffer.alloc(3 * tdmsMod.TDMS_JOURNAL_MAX_RECORD_BYTES, 0x20));
+    const longTail = await traced(dir);
+    assert.deepEqual([longTail.log.filter((entry) => entry === journalRead).length, longTail.result.Frames.map((f) => f.CaptureMs)],
+      [tdmsMod.TDMS_JOURNAL_MAX_RECORD_BYTES / tdmsMod.TDMS_TEXT_CHUNK_BYTES + 1, expectedFrames],
+      'a torn tail three records long is read only until it is longer than one');
     {
       dir = freshDir();
       batchJournal(dir, tdmsMod.TDMS_REPLAY_BATCH + 1);
@@ -1761,6 +1787,148 @@ try {
       'a worker whose tdms folder is a link stops TDMS at its first frame and writes nothing through it');
   }
 
+  // LBA-REQ-110: a folder TDMS made and checked can be moved away, and another folder, a link or a junction put at its
+  // name, before a file is made in it. The tdms folder is checked before and after each stream folder is made in it, and
+  // a series folder before and after each file is created in it, before index.json is published and before a file is
+  // removed: through the folder at the name, nothing is written, published or removed, and at most an empty file or
+  // folder is made. The writers here keep their files in RAM, as on Windows a folder holding open files cannot be moved.
+  {
+    const fsCjs = require('node:fs');
+    const swappedMessage = (dir) => `${dir} is no longer the folder TDMS made (it was moved, or another folder, a link or a junction is at its name or a parent's), so TDMS creates, publishes and removes nothing more there`;
+    const isSwapped = (dir) => (error) => error instanceof tdmsMod.TdmsVerifyError && error.code === 'TDMS_VERIFY' && error.message === swappedMessage(dir);
+    const swap = (dir) => {
+      renameSync(dir, `${dir}-moved`);
+      mkdirSync(dir);
+    };
+    const inRam = (onOpen = () => undefined) => {
+      const files = new Map();
+      const fds = new Map();
+      const opened = [];
+      let next = 1000;
+      const io = {
+        open: (file) => {
+          onOpen(file);
+          if (files.has(file)) throw Object.assign(new Error(`EEXIST: file already exists, open '${file}'`), { code: 'EEXIST' });
+          files.set(file, Buffer.alloc(0));
+          opened.push(basename(file));
+          fds.set(next, file);
+          return next++;
+        },
+        write: (fd, data, offset, length, position) => {
+          const file = fds.get(fd);
+          const grown = Buffer.alloc(Math.max(files.get(file).length, position + length));
+          files.get(file).copy(grown);
+          Buffer.from(data.buffer, data.byteOffset + offset, length).copy(grown, position);
+          files.set(file, grown);
+          return length;
+        },
+        read: (fd, data, offset, length, position) => files.get(fds.get(fd)).subarray(position, position + length).copy(data, offset),
+        sync: () => undefined,
+        truncate: (fd, length) => { files.set(fds.get(fd), Buffer.from(files.get(fds.get(fd)).subarray(0, length))); },
+        close: (fd) => { fds.delete(fd); },
+      };
+      return { io, files, fds, opened };
+    };
+    const noSeries = { NorthStarPath: '', Frames: [], Splits: [], Hits: [] };
+
+    // The tdms folder replaced before a stream's folder is made in it: the worker stops TDMS and makes nothing there.
+    const tdmsDir = freshDir();
+    const posts = [];
+    const handle = workerMod.createTdmsWorkerHandler({ dir: tdmsDir }, (message) => posts.push(message));
+    swap(tdmsDir);
+    handle({ type: 'frame', captureMs: 1000, png: goldenPng(1), stream: { ...RGBA_5x3, stream: 0 } });
+    handle({ type: 'finish' });
+    assert.deepEqual([posts[0].ok, posts[0].code, posts[0].error, posts[1].error, readdirSync(tdmsDir), readdirSync(`${tdmsDir}-moved`)],
+      [false, 'TDMS_VERIFY', swappedMessage(tdmsDir), swappedMessage(tdmsDir), [], []],
+      'a worker whose tdms folder was replaced since it was made stops TDMS at the next stream and makes no folder in it');
+    // Replaced while the stream's folder is made: the writer refuses the folder it made there, which stays empty.
+    const racedDir = freshDir();
+    const raced = tdmsMod.makeOwnFolderSync(racedDir);
+    const realMkdir = fsCjs.mkdirSync;
+    fsCjs.mkdirSync = (...args) => {
+      fsCjs.mkdirSync = realMkdir;
+      swap(racedDir);
+      return realMkdir(...args);
+    };
+    try {
+      assert.throws(() => new tdmsMod.TdmsSeriesWriter(join(racedDir, 'stream-0-5x3'), { stream: RGBA_5x3, parent: raced }), isSwapped(racedDir),
+        'a series folder made in a tdms folder replaced meanwhile is refused');
+    } finally {
+      fsCjs.mkdirSync = realMkdir;
+    }
+    assert.deepEqual([readdirSync(racedDir), readdirSync(join(racedDir, 'stream-0-5x3'))], [['stream-0-5x3'], []], 'and it holds nothing');
+
+    // A series folder replaced before its first file is created: nothing is opened, and nothing published.
+    let dir = freshDir();
+    let ram = inRam();
+    let writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, io: ram.io });
+    swap(dir);
+    assert.throws(() => writer.append(T(1), goldenPng(1)), isSwapped(dir));
+    assert.deepEqual([ram.opened, writer.finish(), readdirSync(dir)], [[], noSeries, []], 'no file is created through a series folder replaced since it was made');
+    // Replaced while the journal is opened: the journal opened there is closed with nothing written, and the frame is
+    // not committed.
+    dir = freshDir();
+    const journalDir = dir;
+    ram = inRam((file) => { if (basename(file) === tdmsMod.TDMS_JOURNAL_FILE) swap(journalDir); });
+    writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, io: ram.io });
+    assert.throws(() => writer.append(T(1), goldenPng(1)), isSwapped(dir));
+    assert.deepEqual([ram.opened, [...ram.fds.values()].map((file) => basename(file)), ram.files.get(join(dir, tdmsMod.TDMS_JOURNAL_FILE)).length],
+      [['images-00001.tdms', 'images-00001.tdms_index', tdmsMod.TDMS_JOURNAL_FILE], ['images-00001.tdms', 'images-00001.tdms_index'], 0],
+      'a journal created through a series folder replaced meanwhile is closed, and its frame\'s line is not written');
+    assert.deepEqual([writer.finish(), readdirSync(dir)], [noSeries, []], 'and no frame is published');
+
+    // index.json goes only to the series folder made: replaced before the temporary file is created, while it is,
+    // after it is written and closed, or after it is renamed into place (when the journal is removed).
+    const journaledWriter = () => {
+      const d = freshDir();
+      const w = new tdmsMod.TdmsSeriesWriter(d, { stream: RGBA_5x3, io: inRam().io });
+      w.append(T(1), goldenPng(1));
+      return { d, w };
+    };
+    let series = journaledWriter();
+    swap(series.d);
+    assert.throws(() => series.w.finish(), isSwapped(series.d));
+    assert.deepEqual([readdirSync(series.d), readdirSync(`${series.d}-moved`)], [[], []], 'replaced before index.json is written: no file is made for it');
+    for (const [call, after, why] of [['openSync', false, 'while its temporary file is created'], ['closeSync', true, 'after its temporary file is written']]) {
+      series = journaledWriter();
+      const real = fsCjs[call];
+      const { d } = series;
+      fsCjs[call] = (...args) => {
+        fsCjs[call] = real;
+        if (!after) swap(d);
+        const result = real(...args);
+        if (after) swap(d);
+        return result;
+      };
+      try {
+        assert.throws(() => series.w.finish(), isSwapped(d), `replaced ${why}`);
+      } finally {
+        fsCjs[call] = real;
+      }
+      const atName = readdirSync(d);
+      const moved = readdirSync(`${d}-moved`);
+      assert.deepEqual([atName.map((name) => name.replace(/^index\.json\.\d+\.[0-9a-f]{12}\.tmp$/, 'index.json.tmp')), atName.map((name) => statSync(join(d, name)).size), moved.length],
+        after ? [[], [], 1] : [['index.json.tmp'], [0], 0],
+        `replaced ${why}: nothing is written, renamed or removed through the folder at its name, and no index.json is there`);
+    }
+    series = journaledWriter();
+    const realRename = fsCjs.renameSync;
+    fsCjs.renameSync = (...args) => {
+      fsCjs.renameSync = realRename;
+      realRename(...args);
+      swap(series.d);
+      writeFileSync(join(series.d, tdmsMod.TDMS_JOURNAL_FILE), 'another journal');
+    };
+    let published;
+    try {
+      published = series.w.finish();
+    } finally {
+      fsCjs.renameSync = realRename;
+    }
+    assert.deepEqual([published.Frames.length, readdirSync(`${series.d}-moved`), readFileSync(join(series.d, tdmsMod.TDMS_JOURNAL_FILE), 'utf8')],
+      [1, ['index.json'], 'another journal'], 'replaced once index.json is in place: the series is published, and the journal at the name is not removed');
+  }
+
   // ---- Worker message handler: one series per stream (LBA-REQ-111) ----
   const GRAY_4x4 = { stream: 1, width: 4, height: 4, bitDepth: 8, colourType: 0 };
   const grayPng = encodePng(4, 4, 0, samplers[0]);
@@ -1852,7 +2020,8 @@ try {
       tdmsMod.nodeTdmsFileIo.close = realClose;
     }
     const closeFailed = keptClose('images-00001.tdms');
-    assert.deepEqual([posts[1].frames, posts[1].splits, posts[1].error], [1, 1, closeFailed]);
+    assert.deepEqual([posts[1].frames, posts[1].splits, posts[1].error], [1, 1, `${closeFailed} in ${join(closeDir, 'stream-0-5x3')}`],
+      'a close failure that stops TDMS is the reason with its folder');
     assert.deepEqual(posts[1].closeFailures, [{ dir: join(closeDir, 'stream-0-5x3'), error: closeFailed }], 'the close failure is listed with its series');
 
     // LBA-REQ-110: a close failure behind an earlier stop is still listed, and the reason TDMS stopped is kept.
@@ -2420,12 +2589,15 @@ try {
     state.closeHangs = true;
     const sink = new sinkMod.CaptureTdmsSink(runDir, { backend: factory, finishTimeoutMs: 50 });
     sink.offer(packet(T(1)), Buffer.alloc(1), H0);
-    const elsewhere = freshDir();
-    const other = new tdmsMod.TdmsSeriesWriter(elsewhere, { stream: state.posts[0].message.stream });
+    // Published at the stream folder's own path, then moved away and a junction to it put at its name: its index.json
+    // names the files at that path, so only the folder's own check keeps it from being read.
+    const streamDir = join(runDir, 'tdms', 'stream-0-5x3');
+    const other = new tdmsMod.TdmsSeriesWriter(streamDir, { stream: state.posts[0].message.stream });
     other.append(T(1), goldenPng(1));
     other.finish();
-    mkdirSync(join(runDir, 'tdms'));
-    symlinkSync(elsewhere, join(runDir, 'tdms', 'stream-0-5x3'), 'junction');
+    const elsewhere = freshDir();
+    renameSync(streamDir, elsewhere);
+    symlinkSync(elsewhere, streamDir, 'junction');
     const summary = await sink.finish();
     assert.deepEqual([summary.streams, summary.framesWritten, summary.unpublished], [[], 0, []], 'a published series behind a linked stream folder is not read');
   }
@@ -2474,8 +2646,16 @@ try {
       `TDMS: ${closeA.error} in ${closeA.dir}.`,
       `TDMS: ${closeB.error} in ${closeB.dir}.`,
     ], 'every close failure behind another reason is named, as the writer says it: a kept split stays in index.json, a torn one is left out');
-    assert.deepEqual(sinkMod.tdmsFailureLines({ ...base, closeFailures: [closeA, closeB], stopped: closeA.error }, undefined),
+    assert.deepEqual(sinkMod.tdmsFailureLines({ ...base, closeFailures: [closeA, closeB], stopped: `${closeA.error} in ${closeA.dir}` }, undefined),
       [`TDMS: ${closeB.error} in ${closeB.dir}.`], 'the close failure that stopped TDMS is not named twice');
+    // Another stream's split of the same number can fail to close with the same text: only the one in the folder the
+    // reason names is in the summary line already, and a reason with the same text but no folder (a frame's) names none.
+    const closeA2 = { dir: '/run/tdms/stream-1-4x4', error: closeA.error };
+    assert.deepEqual([
+      sinkMod.tdmsFailureLines({ ...base, closeFailures: [closeA, closeA2], stopped: `${closeA.error} in ${closeA.dir}` }, undefined),
+      sinkMod.tdmsFailureLines({ ...base, closeFailures: [closeA, closeA2], stopped: closeA.error }, undefined),
+    ], [[`TDMS: ${closeA.error} in ${closeA2.dir}.`], [`TDMS: ${closeA.error} in ${closeA.dir}.`, `TDMS: ${closeA.error} in ${closeA2.dir}.`]],
+    'a close failure with the same text in another folder is still named');
     assert.deepEqual([sinkMod.tdmsFailureLines({ ...base, stopped: 'x' }, 'tdms.json could not be written: EIO'), sinkMod.tdmsFailureLines({ ...base, stopped: 'tdms.json could not be written: EIO' }, 'tdms.json could not be written: EIO')],
       [['TDMS: tdms.json could not be written: EIO'], []], 'a tdms.json not written is named unless it is why TDMS stopped');
   }

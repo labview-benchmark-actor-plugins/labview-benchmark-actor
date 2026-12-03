@@ -7,7 +7,7 @@
 import * as path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { performance } from 'node:perf_hooks';
-import { decodePngToXrgb, makeOwnFolderSync, TdmsSeriesWriter, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo, type TdmsStreamResult } from './tdms';
+import { decodePngToXrgb, makeOwnFolderSync, type OwnFolder, tdmsCloseFailureReason, TdmsSeriesWriter, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo, type TdmsStreamResult } from './tdms';
 
 export type { TdmsStreamResult } from './tdms';
 
@@ -86,9 +86,11 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
   const series = new Map<number, TdmsSeriesWriter>();
   let stopped: { error: string; code?: string } | undefined;
   let reported = false;
+  let tdmsFolder: OwnFolder | undefined;
   try {
-    // A tdms folder that is a link or junction would take every series outside the run.
-    makeOwnFolderSync(data.dir);
+    // A tdms folder that is a link or junction would take every series outside the run; one replaced after this check
+    // is refused when a later stream's folder is made in it.
+    tdmsFolder = makeOwnFolderSync(data.dir);
   } catch (error) {
     stopped = describe(error);
   }
@@ -106,6 +108,7 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
         capBytes: data.capBytes,
         stream: info,
         pace: () => waitWhilePngBacklog(data.backlog),
+        parent: tdmsFolder,
       });
       series.set(info.stream, writer);
     }
@@ -129,8 +132,10 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
           error ??= failure;
         }
         if (writer.closeFailure !== undefined) {
-          closeFailures.push({ dir: writer.dir, error: writer.closeFailure });
-          error ??= writer.closeFailure;
+          const failure = { dir: writer.dir, error: writer.closeFailure };
+          closeFailures.push(failure);
+          // With its folder: another stream's split of the same number can fail to close with the same text.
+          error ??= tdmsCloseFailureReason(failure);
         }
       }
       const total = (key: 'frames' | 'splits' | 'bytes'): number => streams.reduce((sum, stream) => sum + stream[key], 0);

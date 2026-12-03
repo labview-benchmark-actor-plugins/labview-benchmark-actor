@@ -97,10 +97,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   it as it is and reports it; it leaves out a closed split shorter than a frame in it, and replays the journal
   as each 64 KiB is read. A split that stays in `index.json` after its close fails is reported as staying, and
   a `tdms` or stream folder name taken by a file stops TDMS with that name (`TDMS_VERIFY`).
+  A `tdms` or stream folder replaced since TDMS made it gets no file, `index.json` or removal through it, a
+  rebuild stops at a journal line of both kinds or over 1 MiB and does not take a split path through `..`,
+  and a close failure that stops TDMS names its folder.
   `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's
-  frames. Each stream gets its own TDMS series in `tdms/stream-<n>-<width>x<height>/`, one frame per second
+  frames; a frame in a 1,025th format stops the ring after the frames before it. Each stream gets its own TDMS series in `tdms/stream-<n>-<width>x<height>/`, one frame per second
   per stream, and every split starts with a short header that sets `Stream`, `Width`, `Height`,
   `PixelFormat` and `SourceFormat` on group `Images`, so Measurement Data Viewer shows the resolution before
   any image. The Output channel prints one file to open per stream (LBA-REQ-111, #3).
