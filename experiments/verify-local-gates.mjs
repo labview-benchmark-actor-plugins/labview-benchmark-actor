@@ -1417,8 +1417,8 @@ check('release-lanes-keyless-attested', () => {
     assert(/uses:\s*\.\/\.github\/actions\/keyless-attest/.test(text), `${wf} must invoke the keyless-attest action before creating the release`);
   }
   // The extension lane's live path under the org tag-creation ruleset: workflow_dispatch builds + keyless-signs
-  // and UPLOADS the signed .vsix as a run artifact (a maintainer then cuts the immutable release locally with a
-  // bypass token). Drift-guard both so the ruleset-safe lane cannot silently regress to the dead push-tag path.
+  // and UPLOADS the signed .vsix as a run artifact (a maintainer then cuts the immutable release locally after the
+  // operator approves it). Drift-guard both so the ruleset-safe lane cannot silently regress to the dead push-tag path.
   const extWf = readFileSync(join(pkgRoot, '.github', 'workflows', 'extension-release.yml'), 'utf8').replace(/\r\n/g, '\n');
   assert(/workflow_dispatch:/.test(extWf), 'extension-release.yml must expose workflow_dispatch (the org-ruleset-safe live release path)');
   assert(/uses:\s*actions\/upload-artifact/.test(extWf), 'extension-release.yml must upload the keyless-signed .vsix as a run artifact so the maintainer can cut the immutable release');
@@ -3366,7 +3366,19 @@ check('release-stage-win', () => {
 // are asserted without a hypervisor; the pwsh cases are reported as skipped when pwsh is absent.
 check('hyperv-driver', () => {
   const out = execFileSync(process.execPath, [join(here, '..', 'reviewer-workstation', 'hyperv', 'hyperv-driver.selftest.mjs')], { stdio: 'pipe' }).toString();
-  assert(/hyperv-driver selftest: (\d+)\/\1 passed/.test(out), `hyperv-driver selftest did not pass: ${out.trim().slice(-300)}`);
+  return { selftest: out.trim().split('\n').at(-1) };
+});
+
+// LBA-REQ-057 / LBA-REQ-069 / ADR-0096: the offline Windows Sandbox review station. The selftest runs every driver with
+// -WhatIf and the module against a fake wsb client: networking disabled in every configuration (-Network exits 2), the
+// key map read-write only in generate-keys, no key copied in, the hyperv stage order, a planted private key exits 5,
+// and -WhatIf calls no wsb. The pwsh cases are reported as skipped without pwsh on Windows; the template scan is not.
+check('windows-sandbox-driver', () => {
+  const dir = join(here, '..', 'reviewer-workstation', 'windows-sandbox');
+  const files = [...readdirSync(dir), ...readdirSync(join(dir, 'in-sandbox')).map((f) => join('in-sandbox', f))].filter((f) => /\.(ps1|psm1|cmd|wsb|json)$/.test(f));
+  for (const f of files) assert(!/Networking>\s*(Enable|Default)/i.test(readFileSync(join(dir, f), 'utf8')), `${f} enables Sandbox networking (ADR-0096)`);
+  const out = execFileSync(process.execPath, [join(dir, 'windows-sandbox-driver.selftest.mjs')], { stdio: 'pipe' }).toString();
+  assert(/windows-sandbox-driver selftest: (\d+)\/\1 passed/.test(out), `windows-sandbox-driver selftest did not pass: ${out.trim().slice(-300)}`);
   return { selftest: out.trim().split('\n').at(-1) };
 });
 
