@@ -55,13 +55,16 @@ export const WAYLAND_FRAME_TIME_BASE = 1_000_000;
  * recording at the maximum keeps every frame even when its timestamps jitter. The `metadata` filters list each frame
  * kept in WAYLAND_FRAME_TIMES_FILE, a name relative to the run folder ffmpeg runs in, with its timestamp as an integer
  * `pts` in microseconds (`settb`): older ffmpeg prints `pts_time` to six significant digits only, which after about
- * 10,000 seconds gives neighbouring frames the same time.
+ * 10,000 seconds gives neighbouring frames the same time. A maximum past GNOME_RECORDER_MAX_FRAMERATE selects nothing:
+ * the recorder runs no faster than that, so every recorded frame is kept, and `t*maximum` (1e308) cannot overflow.
  */
 export function waylandFrameExtractionArgs(videoFile: string, framePattern: string, maxFps: number, passthrough: readonly string[]): string[] {
   const fps = captureMaxFps(maxFps);
   const select = `select='isnan(prev_selected_t)+gt(round(t*${fps}),round(prev_selected_t*${fps}))'`;
   const timed = `settb=1/${WAYLAND_FRAME_TIME_BASE},metadata=mode=add:key=lba_frame:value=1,metadata=mode=print:key=lba_frame:file=${WAYLAND_FRAME_TIMES_FILE}`;
-  return ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', videoFile, '-vf', `${select},${timed}`, ...passthrough, framePattern];
+  // Past the recorder's top every recorded frame is kept: GNOME records no faster than that, and t*maximum can overflow to infinity.
+  const filters = fps > GNOME_RECORDER_MAX_FRAMERATE ? timed : `${select},${timed}`;
+  return ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', videoFile, '-vf', filters, ...passthrough, framePattern];
 }
 
 /**
