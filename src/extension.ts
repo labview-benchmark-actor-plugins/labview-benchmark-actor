@@ -15,7 +15,7 @@ import { GpuSampler, nvidiaSmiRunner, startGpuSampler } from './gpuSamples';
 import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
 import { CaptureStorage, captureMinFreeBytes, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
 import { admitCaptureRing, CaptureRing, captureRingBytes, DEFAULT_CAPTURE_RING_MIB, type RecorderExit, recorderExitFailure, stopRecorder } from './captureRing';
-import { CaptureTdmsSink, TDMS_RAM_RESERVE_BYTES } from './captureTdms';
+import { CaptureTdmsSink, TDMS_RAM_RESERVE_BYTES, tdmsFailureLines } from './captureTdms';
 import { ffmpegRunnable, resolveFfmpegCommand } from './captureHost';
 import { registerHumanTasks } from './humanTasks';
 import { resolveLbabusExecutable } from './lbabusPath';
@@ -1726,11 +1726,7 @@ async function finishCaptureTdms(sink: CaptureTdmsSink, output: vscode.OutputCha
       `TDMS: review ${stream.firstSplitPath} (stream ${stream.stream}, ${stream.width}x${stream.height}) in Measurement Data Viewer (VS Code extension wovalab.tdms-viewer).`,
     );
   }
-  for (const failure of tdms.unpublished) {
-    output.appendLine(`TDMS: index.json could not be written in ${failure.dir} (${failure.error}); its index.journal.jsonl stays there for recovery.`);
-  }
-  // A tdms.json that could not be written after TDMS had stopped for another reason is not in `stopped`: say so too.
-  if (sink.summaryError !== undefined && tdms.stopped !== sink.summaryError) output.appendLine(`TDMS: ${sink.summaryError}`);
+  for (const line of tdmsFailureLines(tdms, sink.summaryError)) output.appendLine(line);
 }
 
 async function assembleCapture(context: vscode.ExtensionContext, dir: string): Promise<LaunchCaptureRecord> {

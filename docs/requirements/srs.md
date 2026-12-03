@@ -3500,7 +3500,10 @@ progressively.
     the frame (`EEXIST`), is never written through, truncated or removed, and only files the writer created
     are removed. A writer that met such a file before it journaled a frame publishes nothing: its finish
     fails without writing `index.json`, naming the file, so a series already in the folder keeps its
-    `index.json` or its journal.
+    `index.json` or its journal. A writer that committed no frame for another reason (its first frame failed
+    the split cap or the free-space check before any file was opened, or it was given none) writes no
+    `index.json` either: its finish returns an empty series, so it neither replaces another series'
+    `index.json` nor hides that series' journal from recovery.
     A split with frames that closes is recorded even when closing it or its index fails, since each of its
     frames was fsynced and read back: both files are closed on their own, a rollover whose close fails
     refuses the frame that rolled over (TDMS stops), and a close that fails at finish is reported while
@@ -3539,16 +3542,25 @@ progressively.
     publishes only files in the series folder, whatever folder the journal names: a record's split is taken by
     the name it ends in, read with either platform's separators (a series journaled on Windows is recovered on
     Linux and the other way round), and the replay also stops at a record naming no split of the writer's.
+    The `tdms` folder and each stream's folder are created, then checked with `lstat` to be folders of their
+    own, since `mkdir` accepts a symbolic link or junction already at the name: a link or junction (even to a
+    folder), or a file, stops TDMS at the first frame (`TDMS_VERIFY`) and nothing is written through it.
+    Recovery checks the series folder the same way before it reads anything, and fails (`TDMS_VERIFY`) on a
+    link, a junction or a file.
     Split files are checked with `lstat`, never through a link, and an open split and its index are read back
     and cut through handles on the files checked (opened without following a link where the platform can, and
     checked to be the file seen): a split file that is a link or has another name is left out with its frames,
-    and only its name in the series folder is removed, never the file it names. Recovery checks whether it was
-    stopped before each read (listing the folder, the check, open, check of the opened file and read of
-    `index.json`, reading the journal, each `lstat`, open, check of an opened split and read-back chunk) and
+    and only its name in the series folder is removed, never the file it names. `index.json` and the journal
+    are read 64 KiB at a time (`TDMS_TEXT_CHUNK_BYTES`). Recovery checks whether it was
+    stopped before each read (the check of the series folder, listing the folder, the check, open, check of the
+    opened file and each chunk read of `index.json` and of the journal, each `lstat`, open, check of an opened split and read-back chunk) and
     each cut, removal and write (the temporary `index.json`'s open, write, fsync and rename included),
     so a stopped recovery reads no further and leaves the journal for a later one.
   - The first frame TDMS cannot take, a full drive or a worker that dies stops TDMS once, with a warning that
-    the PNG capture goes on; the capture itself is unaffected. A recorder that cannot start, whether `spawn`
+    the PNG capture goes on; the capture itself is unaffected. TDMS writes at most 32 streams in a capture
+    (`TDMS_MAX_STREAMS`), as each keeps its split, its index and its journal open until Stop: a frame of a
+    33rd stream stops TDMS (`TDMS_STREAMS`) before any file of it is created, and the series already written
+    are still published. A recorder that cannot start, whether `spawn`
     throws or ffmpeg emits `error` (a missing ffmpeg), still finishes the worker and replaces the run's
     capturing beacon with a failed one (`capture-status.json`), and a worker that cannot start warns and leaves
     the PNG capture as it is. A step that fails after the recorder started (the resource sampler, whose `spawn`
@@ -3569,14 +3581,20 @@ progressively.
     while PNG frames waited for the drive, skipped to stay within its RAM and not written, splits, bytes,
     first and last capture time, slowest decode and write, each stream in stream order with the frames, bytes,
     first and last capture time and first split its `index.json` holds, the streams whose `index.json` could not
-    be written or recovered with their error, and why and with which code TDMS stopped, or
+    be written or recovered with their error, the streams whose last split failed to close at Stop with their
+    error (`closeFailures`, also when TDMS had already stopped for another reason; each such split stays in
+    its `index.json`), and why and with which code TDMS stopped, or
     null). The frames written, bytes, splits and capture times are those the streams' `index.json` files hold.
     A finish that cannot be posted to the worker fails like one the worker cannot complete (`TDMS_FINISH`,
     `the TDMS worker could not be told to finish:` and why): the worker is still closed, the frames it held
-    are counted not written and `tdms.json` is written.
+    are counted not written and `tdms.json` is written. Such a worker never wrote its `index.json` files: once
+    its shutdown confirms that it exited, the series it journaled are recovered as for a worker that died.
     When the worker dies, Stop recovers the series of every stream it sent frames to from their journals, once
     the worker's shutdown confirms that it exited; a series whose recovery fails is listed in `unpublished`
-    (`recovery failed:` and why) with its journal kept, unless its folder is missing or the deadline stopped it. The worker has 120 s to finish and exit: Stop waits for its
+    (`recovery failed:` and why) with its journal kept, unless its folder is missing or the deadline stopped it.
+    Nothing is read or recovered through a `tdms` or stream folder that is a symbolic link, a junction or a file:
+    when recovering, such a `tdms` folder is listed in `unpublished` and such a stream folder fails its
+    recovery; otherwise the series behind it is left out. The worker has 120 s to finish and exit: Stop waits for its
     shutdown only until then, also after a reply. A worker that has not finished, or whose shutdown has not
     confirmed that it exited, within 120 s is given up on: Stop does not wait for it to close, its later
     replies change nothing, and only the `index.json` files it has published count, while the other series
@@ -3589,9 +3607,11 @@ progressively.
     it is not, and a `tdms.json` that cannot be written is named in the Output channel also when TDMS had
     already stopped for another reason), so Stop waits at most 240 s for TDMS. These deadlines run on a monotonic clock, so a wall clock set
     back while Stop waits does not extend them. The Output channel gives the counts and, for each stream
-    with a frame, the path of the first split its `index.json` lists, to open in Measurement Data Viewer.
+    with a frame, the path of the first split its `index.json` lists, to open in Measurement Data Viewer; it
+    names each series left unpublished (any journal there is left in place for recovery) and each close failure
+    other than the reason TDMS stopped.
 - Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). Two hundred and
-  eight mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+  thirty-three mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
   tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start; and, from the PR #7
@@ -3665,7 +3685,14 @@ progressively.
   `index.json`, letting a finish that cannot be posted to the worker throw, reading a published
   `index.json` with no stop at the deadline, not checking that a frame fits an empty split, checking it
   without the stream header or as exclusive, and taking an `index.json` whose frame or split entries are
-  not whole. One more mutant, from the fifth round, starting another stream's recovery after the deadline, is
+  not whole; and, from its twelfth round, writing an empty `index.json` for a writer that committed no frame,
+  creating a series or `tdms` folder, or recovering a series, without checking that it is a folder of its own,
+  following a link in either check or no stop check before it, Stop not checking the `tdms` or a stream
+  folder, not naming a linked `tdms` folder or naming one that is missing or was not recovered, not recovering the series of a worker that could not be told to
+  finish or not recording that, reading `index.json` or the journal whole, in chunks larger than 64 KiB or with
+  one stop check for all its chunks, no limit on the streams or one stream too many, not listing a close failure
+  or listing it only while TDMS runs, the sink or `tdms.json` dropping that list, and the Output naming the
+  close failure or the `tdms.json` failure that stopped TDMS a second time. One more mutant, from the fifth round, starting another stream's recovery after the deadline, is
   equivalent since the eleventh round: each read or recovery of a stream now checks the deadline before its first
   step on the drive, so without the loop's own check no file is touched and the result is the same.
 

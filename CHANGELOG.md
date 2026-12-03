@@ -86,6 +86,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   handed to the background thread stops TDMS (`TDMS_OFFER`), and a frame that wraps the ring with no RAM left
   to copy it fails the ring's drive writes like a failed write. A Stop while a capture is starting stops it
   once it has started, and a `gpu.json` or `tdms.json` that cannot be written is named in the Output.
+  A stream that never kept a frame writes no `index.json`, a split that fails to close at Stop is listed in
+  `tdms.json` (`closeFailures`), TDMS never writes or rebuilds through a `tdms` or stream folder that is a
+  link or junction, stops at 32 streams (`TDMS_STREAMS`), reads `index.json` and journals 64 KiB at a time,
+  and rebuilds the series of a background thread that could not be told to finish.
   `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's

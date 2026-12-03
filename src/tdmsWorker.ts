@@ -4,11 +4,10 @@
  * frames wait for the drive in the ring, it waits before each chunk it writes, so the PNG capture has the drive first
  * (LBA-SYS-REQ-005).
  */
-import { mkdirSync } from 'node:fs';
 import * as path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { performance } from 'node:perf_hooks';
-import { decodePngToXrgb, TdmsSeriesWriter, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo, type TdmsStreamResult } from './tdms';
+import { decodePngToXrgb, makeOwnFolderSync, TdmsSeriesWriter, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo, type TdmsStreamResult } from './tdms';
 
 export type { TdmsStreamResult } from './tdms';
 
@@ -22,6 +21,13 @@ export interface TdmsWorkerData {
 
 /** How often a waiting worker checks the PNG backlog again, in case a wake-up was missed. */
 export const TDMS_BACKLOG_WAIT_MS = 1000;
+
+/**
+ * LBA-REQ-110: the most streams TDMS writes in one capture. Each series holds its split, the split's index and its
+ * journal open until Stop, so a capture whose format keeps changing would otherwise use up the process's file
+ * descriptors, which the PNG frames need too. A frame of one stream more stops TDMS (TDMS_STREAMS).
+ */
+export const TDMS_MAX_STREAMS = 32;
 
 /**
  * Waits for as long as the sink says PNG frames are waiting for the drive. The sink follows the ring as frames arrive
@@ -45,10 +51,28 @@ export type TdmsRequest =
 export type TdmsResponse =
   | { type: 'frame'; captureMs: number; ok: true; bytes: number; decodeMs: number; writeMs: number }
   | { type: 'frame'; captureMs: number; ok: false; error?: string; code?: string }
-  | { type: 'finished'; frames: number; splits: number; bytes: number; streams: TdmsStreamResult[]; unpublished: TdmsUnpublished[]; error?: string };
+  | {
+    type: 'finished';
+    frames: number;
+    splits: number;
+    bytes: number;
+    streams: TdmsStreamResult[];
+    unpublished: TdmsUnpublished[];
+    closeFailures: TdmsCloseFailure[];
+    error?: string;
+  };
 
 /** A series whose index.json could not be written: its journal stays in `dir` for recovery. */
 export interface TdmsUnpublished {
+  dir: string;
+  error: string;
+}
+
+/**
+ * A series whose last split failed to close at finish. The split is still in its index.json, as each of its frames was
+ * synced and read back; the failure is listed whatever else stopped TDMS, so it is never lost behind that reason.
+ */
+export interface TdmsCloseFailure {
   dir: string;
   error: string;
 }
@@ -63,13 +87,20 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
   let stopped: { error: string; code?: string } | undefined;
   let reported = false;
   try {
-    mkdirSync(data.dir, { recursive: true });
+    // A tdms folder that is a link or junction would take every series outside the run.
+    makeOwnFolderSync(data.dir);
   } catch (error) {
     stopped = describe(error);
   }
   const seriesOf = (info: TdmsStreamInfo): TdmsSeriesWriter => {
     let writer = series.get(info.stream);
     if (!writer) {
+      if (series.size >= TDMS_MAX_STREAMS) {
+        throw Object.assign(
+          new Error(`TDMS writes at most ${TDMS_MAX_STREAMS} streams in a capture, each with three files open, so stream ${info.stream} (${info.width}x${info.height}) is not started and TDMS stops`),
+          { code: 'TDMS_STREAMS' },
+        );
+      }
       writer = new TdmsSeriesWriter(path.join(data.dir, tdmsStreamDirName(info)), {
         minFreeBytes: data.minFreeBytes,
         capBytes: data.capBytes,
@@ -84,22 +115,26 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
     if (message.type === 'finish') {
       const streams: TdmsStreamResult[] = [];
       const unpublished: TdmsUnpublished[] = [];
+      const closeFailures: TdmsCloseFailure[] = [];
       let error = stopped?.error;
       // Streams are reported by number: a stream whose first frames were deferred can open its series after a later one.
       for (const writer of [...series.values()].sort((a, b) => (a.stream as TdmsStreamInfo).stream - (b.stream as TdmsStreamInfo).stream)) {
         try {
           // What index.json holds: a torn split's frames were written but are left out of it.
           streams.push(tdmsStreamResult(writer.stream as TdmsStreamInfo, writer.dir, writer.finish()));
-          error ??= writer.closeFailure;
         } catch (finishError) {
           // Listed even when TDMS had already stopped, so the folders whose journals still need recovery are named.
           const failure = describe(finishError).error;
           unpublished.push({ dir: writer.dir, error: failure });
           error ??= failure;
         }
+        if (writer.closeFailure !== undefined) {
+          closeFailures.push({ dir: writer.dir, error: writer.closeFailure });
+          error ??= writer.closeFailure;
+        }
       }
       const total = (key: 'frames' | 'splits' | 'bytes'): number => streams.reduce((sum, stream) => sum + stream[key], 0);
-      post({ type: 'finished', frames: total('frames'), splits: total('splits'), bytes: total('bytes'), streams, unpublished, ...(error === undefined ? {} : { error }) });
+      post({ type: 'finished', frames: total('frames'), splits: total('splits'), bytes: total('bytes'), streams, unpublished, closeFailures, ...(error === undefined ? {} : { error }) });
       return;
     }
     if (!stopped) {

@@ -19,7 +19,7 @@
  * split, so a writer that dies before it finishes (its worker crashed) can be recovered by recoverTdmsSeries.
  */
 import { createHash, type Hash, randomBytes } from 'node:crypto';
-import { type BigIntStats, closeSync, constants as fsConstants, fsyncSync, ftruncateSync, mkdirSync, openSync, promises as fsp, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { type BigIntStats, closeSync, constants as fsConstants, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, promises as fsp, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import * as path from 'node:path';
 import { inflateSync } from 'node:zlib';
@@ -33,6 +33,8 @@ export const TDMS_LEAD_IN_BYTES = 28;
 export const TDMS_PIXEL_FORMAT = 'XRGB U32 LE (0x00RRGGBB)';
 /** The writer writes and reads back at most this many bytes at a time, so it can give the drive to PNG frames in between. */
 export const TDMS_IO_CHUNK_BYTES = 4 * 1024 * 1024;
+/** index.json and the journal are read this many bytes at a time, with the deadline checked before each read. */
+export const TDMS_TEXT_CHUNK_BYTES = 64 * 1024;
 const TDMS_TOC = (1 << 1) | (1 << 2) | (1 << 3);
 const TDMS_TOC_METADATA_ONLY = (1 << 1) | (1 << 2);
 const TDMS_VERSION = 4712;
@@ -352,6 +354,28 @@ export class TdmsVerifyError extends Error {
   readonly code = 'TDMS_VERIFY';
 }
 
+const notOwnFolder = (dir: string): TdmsVerifyError =>
+  new TdmsVerifyError(`${dir} is not a folder of its own (a symbolic link, a junction or a file), so TDMS neither writes nor recovers a series there`);
+
+/**
+ * LBA-REQ-110: creates `dir` (and any missing parent) and checks with lstat that it is a folder of its own. mkdir
+ * accepts a symbolic link or junction to a folder already at the name, through which a series would be written, and
+ * recovered, outside the run; such a link, or a file, is a TdmsVerifyError.
+ */
+export function makeOwnFolderSync(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  if (!lstatSync(dir).isDirectory()) throw notOwnFolder(dir);
+}
+
+/**
+ * Checks with lstat that `dir` is a folder of its own, not a symbolic link or junction (even to a folder) or a file,
+ * which is a TdmsVerifyError; a missing one throws ENOENT. `stop` is called before the check, and throws to end it.
+ */
+export async function checkOwnFolder(dir: string, stop: () => void = () => undefined): Promise<void> {
+  stop();
+  if (!(await fsp.lstat(dir)).isDirectory()) throw notOwnFolder(dir);
+}
+
 /**
  * The file calls the writer makes; tests replace them to simulate short writes and failing drives. `open` creates a new
  * file and fails if anything (a file or a link) is already at its name, so the writer never writes through a file it did
@@ -451,7 +475,7 @@ export class TdmsSeriesWriter {
         index: Buffer.concat([tdmsLeadIn('TDSh', metadata.length, 0), metadata]),
       };
     }
-    mkdirSync(dir, { recursive: true });
+    makeOwnFolderSync(dir);
   }
 
   /** Decodes, packs and appends one PNG frame as its own segment. */
@@ -538,17 +562,22 @@ export class TdmsSeriesWriter {
    * returns the manifest. The journal goes once index.json is in place; if
    * index.json cannot be written, the journal is closed and kept for recovery, and the error is thrown. A close that
    * fails is kept in `closeFailure`: the split is still in index.json, as its frames were synced.
-   * A writer whose exclusive open found a name already taken before it created its journal writes no index.json and
-   * throws: the folder holds files it did not create, and an index.json written there could replace another series'
-   * or hide that series' journal from recovery.
+   * Only a writer that created its journal, so committed a frame, owns the folder and writes index.json: one whose
+   * exclusive open found a name already taken before that throws, as the folder holds files it did not create, and one
+   * that committed no frame otherwise (its first frame failed the split cap or the free-space check, say) returns its
+   * empty manifest without writing index.json. An index.json written by either could replace another series' or hide
+   * that series' journal from recovery.
    */
   finish(): TdmsSeriesManifest {
     if (!this.finished) {
       this.finished = true;
       if (this.split) this.closeFailure = this.closeSplit()?.message;
     }
-    if (this.taken !== undefined && !this.journaled) {
-      throw new Error(`${TDMS_MANIFEST_FILE} is not written: ${this.taken} was already in ${this.dir}, so no frame of this series was committed and the folder is left as it was`);
+    if (!this.journaled) {
+      if (this.taken !== undefined) {
+        throw new Error(`${TDMS_MANIFEST_FILE} is not written: ${this.taken} was already in ${this.dir}, so no frame of this series was committed and the folder is left as it was`);
+      }
+      return { NorthStarPath: '', Frames: [], Splits: [], Hits: [] };
     }
     const manifest: TdmsSeriesManifest = { NorthStarPath: '', Frames: this.frames, Splits: this.splits, Hits: [] };
     let unwritten: unknown;
@@ -799,7 +828,8 @@ const FOREIGN = Symbol('not the series\' own');
  * read-only handle checked to be the file checked (same inode). Undefined when it is missing; FOREIGN when it is not
  * the series' own: a hard or symbolic link (it could name another series' file), or a file replaced while it was
  * opened. A folder, and any other failure to read it (EIO, EACCES), is thrown. `stop` is called before the check, the
- * open, the handle's check and the read, and throws to end it.
+ * open, the handle's check and each read of a chunk (TDMS_TEXT_CHUNK_BYTES), and throws to end it, so a drive that
+ * stalls a read is not read again after the deadline.
  */
 async function readOwnText(file: string, stop: () => void): Promise<string | undefined | typeof FOREIGN> {
   try {
@@ -814,8 +844,16 @@ async function readOwnText(file: string, stop: () => void): Promise<string | und
       stop();
       const opened = await handle.stat({ bigint: true });
       if (!ownFile(opened) || opened.ino !== checked.ino) return FOREIGN;
-      stop();
-      return await handle.readFile('utf8');
+      const chunks: Buffer[] = [];
+      for (let position = 0; ;) {
+        stop();
+        const chunk = Buffer.allocUnsafe(TDMS_TEXT_CHUNK_BYTES);
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+        if (bytesRead === 0) break;
+        chunks.push(chunk.subarray(0, bytesRead));
+        position += bytesRead;
+      }
+      return Buffer.concat(chunks).toString('utf8');
     } finally {
       await handle.close();
     }
@@ -959,12 +997,15 @@ async function openOwnFile(file: string, stop: () => void): Promise<{ handle: Fi
  * no split of the writer's. Split files are checked without following a link, and an open split and its index are read
  * back and cut through handles on the files checked: a split file that is a link or has another name is left out, and
  * only its name in `dir` is removed.
- * Throws when `dir` does not exist.
+ * Throws when `dir` does not exist, and a TdmsVerifyError before it reads anything when `dir` is a symbolic link or a
+ * junction (even to a folder) or a file (checkOwnFolder).
  */
 export async function recoverTdmsSeries(dir: string, aborted: () => boolean = () => false): Promise<TdmsSeriesManifest> {
   const stop = (): void => {
     if (aborted()) throw new Error('recovery stopped');
   };
+  // A folder that is a link or junction could hold another series: nothing is read or changed through it.
+  await checkOwnFolder(dir, stop);
   stop();
   const names = await fsp.readdir(dir);
   const published = await readTdmsManifest(dir, stop);

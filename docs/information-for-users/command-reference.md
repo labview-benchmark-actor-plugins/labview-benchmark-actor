@@ -113,7 +113,8 @@ Next to the stream folders:
   bytes, first and last capture time (`firstCaptureMs`, `lastCaptureMs`) and the first split its
   `index.json` lists (`firstSplitPath`), the folder and error of each stream whose `index.json` could not be
   written at Stop, or rebuilt after the background thread died (`unpublished`; its `index.journal.jsonl` stays
-  there for a later rebuild), and why TDMS
+  there for a later rebuild), the folder and error of each stream whose last split failed to close at Stop
+  (`closeFailures`; that split stays in its `index.json`, since its frames were read back), and why TDMS
   stopped, if it did.
 - `frames.jsonl` (in the run folder) holds a stream header (`"record": "stream"` with the stream number,
   width, height, bit depth, colour type, interlace and first frame) just before the first frame of each
@@ -138,6 +139,9 @@ written. If the background thread dies, Stop rebuilds each stream's `index.json`
 `index.journal.jsonl`, keeping every frame that was read back and cutting off a frame it was still writing.
 If the drive fails a read or a change during that rebuild, it stops and keeps every file for a later one. If
 Stop cannot write a stream's `index.json`, the Output channel names the folder and keeps its journal there.
+TDMS writes at most 32 streams in a capture; a 33rd resolution stops TDMS with a warning (`TDMS_STREAMS`)
+and the PNG capture goes on. The `tdms` folder and each stream folder must be real folders: if a symbolic link
+or junction is already at one of those names, TDMS stops at the first frame and writes nothing through it.
 If the GPU series cannot be finished, Stop warns and still stops the capture.
 Stop waits at most 120 s for the background thread and 120 s more to read or rebuild the streams and write
 `tdms.json`; a thread that is still writing after that is left alone, and only the streams with an

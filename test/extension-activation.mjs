@@ -1873,7 +1873,7 @@ try {
       const unpublishedLine = outputLines.find((line) => line.startsWith(`TDMS: index.json could not be written in ${unpublishedStream} (`)
         && /^\((EISDIR|EPERM)\b/.test(line.slice(`TDMS: index.json could not be written in ${unpublishedStream} `.length)));
       const unpublishedJson = JSON.parse(readFileSync(join(unpublishedRun, 'tdms.json'), 'utf8'));
-      assert(unpublishedLine?.endsWith('); its index.journal.jsonl stays there for recovery.') && unpublishedJson.unpublished[0]?.dir === unpublishedStream
+      assert(unpublishedLine?.endsWith('); any index.journal.jsonl there is left in place for recovery.') && unpublishedJson.unpublished[0]?.dir === unpublishedStream
         && existsSync(unpublishedJournal),
       `a series left unpublished is named with its journal kept (got ${JSON.stringify([unpublishedLine, unpublishedJson.unpublished])})`);
 
