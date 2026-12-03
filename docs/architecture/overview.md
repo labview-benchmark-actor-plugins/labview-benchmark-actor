@@ -249,7 +249,9 @@ multi-VM / Codespace topology.
   check agent cues use. A click on the timeline only scrubs (LBA-REQ-114).
 - Markers are removed with Undo instead of a confirmation. The page posts `frame-marker-removed` and
   `frame-marker-restored`; the host matches the stored marker by `id`, `kind`, `instantMs` and `frameIndex`
-  and writes `capture.json` only when one matches. **Remove Capture Markers…** removes markers from a capture
+  and writes `capture.json` only when one matches. It answers each removal with `frame-marker-removal`,
+  the index the marker had in `capture.json`, and Undo restores the marker at that index, so an agent's
+  edit in between does not reorder the file. **Remove Capture Markers…** removes markers from a capture
   on disk, and the MCP tool `remove_capture_marker` is the agent's counterpart of `add_capture_marker`
   (LBA-REQ-115).
 - `node out/mcp/localModelLoop.js` runs that capture, one streamed prompt to a local Ollama model

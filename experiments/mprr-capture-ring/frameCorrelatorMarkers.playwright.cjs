@@ -7,7 +7,9 @@
  *     { type:'frame-marker', marker } to the host (stubbed acquireVsCodeApi); Enter in the label field and M do the same;
  *   - while the label field has focus, M and [ are typed into it; a label over 80 characters is refused;
  *   - [ and ] select the previous and next marker; x, Delete and Backspace remove the selected marker at once and post
- *     { type:'frame-marker-removed' }; Undo and Ctrl+Z put it back and post { type:'frame-marker-restored', index }.
+ *     { type:'frame-marker-removed', removal }; the stubbed host answers with the marker's index in its stored list, and
+ *     Undo and Ctrl+Z put it back and post { type:'frame-marker-restored', index } with that index, even after an edit
+ *     elsewhere shifted the stored list.
  * Emits a receipt to fixtures/frame-correlator-markers-playwright-receipt.json (committed; a local gate replays it).
  *
  * Hosted CI stays browser-free -- this driver is NOT in package.json / npm test. Run with a cached Chromium:
@@ -50,8 +52,16 @@ async function main() {
   const pageErrors = [];
   page.on('pageerror', (e) => pageErrors.push(String(e)));
   // Inject a nonce'd host stub (CSP permits the matching nonce) so it runs BEFORE the runtime defines `vscode`,
-  // proving the real postMessage path in a browser.
-  const stub = '<script nonce="proof-nonce-0001">window.__msgs=[];window.acquireVsCodeApi=function(){return{postMessage:function(m){window.__msgs.push(m);},getState:function(){},setState:function(){}};};</script>';
+  // proving the real postMessage path in a browser. Like the extension, the stub keeps the stored markers and
+  // answers each removal, a moment later, with the index the marker had there.
+  const stub = '<script nonce="proof-nonce-0001">window.__msgs=[];window.__stored=[];'
+    + 'var sameStored=function(a,b){return a.id===b.id&&a.kind===b.kind&&a.instantMs===b.instantMs&&a.frameIndex===b.frameIndex;};'
+    + 'window.acquireVsCodeApi=function(){return{postMessage:function(m){window.__msgs.push(m);var s=window.__stored;'
+    + 'if(m.type==="frame-marker"){s.push(m.marker);}'
+    + 'else if(m.type==="frame-marker-restored"){s.splice(Math.min(m.index,s.length),0,m.marker);}'
+    + 'else if(m.type==="frame-marker-removed"){var i=-1;for(var k=0;k<s.length;k++){if(sameStored(s[k],m.marker)){i=k;break;}}if(i>=0){s.splice(i,1);}'
+    + 'setTimeout(function(){window.postMessage({type:"frame-marker-removal",removal:m.removal,index:i>=0?i:null},"*");},0);}'
+    + '},getState:function(){},setState:function(){}};};</script>';
   await page.setContent(html.replace('<body>', '<body>' + stub), { waitUntil: 'load' });
 
   const attr = (name) => page.evaluate((n) => document.getElementById('fc-root').getAttribute(n), name);
@@ -180,6 +190,18 @@ async function main() {
   await settle();
   posted = await msgs();
   check('Ctrl+Z restores the last removal first', (await count()) === '3' && posted[posted.length - 1].type === 'frame-marker-restored' && posted[posted.length - 1].marker.id === toBackspace);
+
+  // An agent removes the first stored marker elsewhere (MCP), so capture.json no longer matches the list's order: the
+  // host answers the next removal with the marker's index in capture.json, and Undo restores it there.
+  const elsewhere = await page.evaluate(() => { window.__stored.shift(); return window.__stored[0].id; });
+  await page.locator('#fc-markerlist li[data-marker-id="' + elsewhere + '"] button.x').click();
+  await settle();
+  await page.click('#fc-undo');
+  await settle();
+  posted = await msgs();
+  const elsewhereMsg = posted[posted.length - 1];
+  const storedNow = await page.evaluate(() => window.__stored.map((m) => m.id));
+  check('Undo restores at the index capture.json gave, after an edit elsewhere', elsewhereMsg.type === 'frame-marker-restored' && elsewhereMsg.marker.id === elsewhere && elsewhereMsg.index === 0 && storedNow[0] === elsewhere, JSON.stringify({ index: elsewhereMsg.index, storedNow }));
 
   check('no page errors', pageErrors.length === 0, pageErrors.join('; '));
 

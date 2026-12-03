@@ -3571,7 +3571,7 @@ check('frame-correlator-markers', () => {
     'Add marker adds exactly one marker', 'the marker is at the reference-line frame', 'the marker is a user-marker with the trimmed label',
     'M and [ typed in the label field go into the label', 'Enter in the label field adds a marker at the line', 'a label over 80 characters is refused',
     'M adds an unlabelled marker at the line', '] and [ select the next and previous marker', 'x removes the marker at once', 'Undo puts the marker back at its index',
-    'Delete and Backspace remove the selected marker', 'Ctrl+Z restores the last removal first', 'no page errors',
+    'Delete and Backspace remove the selected marker', 'Ctrl+Z restores the last removal first', 'Undo restores at the index capture.json gave, after an edit elsewhere', 'no page errors',
   ]) {
     assert(byName[name] === true, `real-pointer proof: ${name}`);
   }

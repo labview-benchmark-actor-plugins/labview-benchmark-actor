@@ -108,6 +108,11 @@ const mockVscode = {
         webview: {
           _html: '',
           _msgHandler: null,
+          _posted: [],
+          postMessage(message) {
+            this._posted.push(message);
+            return Promise.resolve(true);
+          },
           asWebviewUri: (u) => ({ toString: () => `vscode-resource://${u && u.path ? u.path : u}` }),
           cspSource: 'vscode-webview:',
           onDidReceiveMessage(handler, _thisArg, disposables) {
@@ -2772,18 +2777,23 @@ try {
     const before = readFileSync(capturePath, 'utf8');
     const removedMarker = storedMarkers()[1];
     linesBefore = outputLines.length;
-    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: removedMarker });
+    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: removedMarker, removal: 7 });
     assert(JSON.stringify(storedMarkers().map((m) => m.id)) === JSON.stringify(['m-83-1', 'm-83-3', 'm-0-4']), 'frame-marker-removed removes exactly the stored marker it names');
     assert(outputLines.slice(linesBefore).some((l) => /^removed marker @frame 0 \(index 1\) from .*capture\.json: \{"id":"m-0-2"/.test(l)), `the removal is named in the Output channel (got ${JSON.stringify(outputLines.slice(linesBefore))})`);
+    assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-removal","removal":7,"index":1}', 'the removal is answered with the index capture.json had the marker at, for Undo');
     const afterRemoval = readFileSync(capturePath, 'utf8');
+    const answered = corrPanel.webview._posted.length;
     linesBefore = outputLines.length;
-    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: removedMarker });
+    corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: removedMarker, removal: 8 });
     corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: { ...removedMarker, kind: 'user-marker' } });
     assert(readFileSync(capturePath, 'utf8') === afterRemoval, 'a removal that matches no stored marker leaves capture.json byte-identical');
     assert(outputLines.slice(linesBefore).filter((l) => /^frame-marker-removed: no stored marker matches, capture\.json is unchanged/.test(l)).length === 2, 'a removal that matches nothing is named in the Output channel');
+    assert(corrPanel.webview._posted.length === answered + 1 && JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-removal","removal":8,"index":null}',
+      'a removal that matches nothing is answered with no index; one without a request number is not answered');
     linesBefore = outputLines.length;
-    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: removedMarker, index: 1 });
+    corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: removedMarker, index: 1, removal: 10 });
     assert(readFileSync(capturePath, 'utf8') === before, 'frame-marker-restored puts the marker back at its index: capture.json is as before the removal');
+    assert(corrPanel.webview._posted.length === answered + 1, 'a restore is not answered, even with a request number');
     assert(outputLines.slice(linesBefore).some((l) => /^restored marker @frame 0 at index 1 in .*capture\.json: \{"id":"m-0-2"/.test(l)), 'the restore is named in the Output channel');
     linesBefore = outputLines.length;
     corrPanel.webview._msgHandler({ type: 'frame-marker-restored', marker: removedMarker, index: 0 });
@@ -2796,6 +2806,8 @@ try {
   // a persist failure is swallowed (corrupt capture.json -> the try/catch logs, never throws into the webview)
   writeFileSync(join(captureRunDir, 'capture.json'), 'not json{');
   corrPanel.webview._msgHandler({ type: 'frame-marker', marker: { id: 'm-x', frameIndex: 3 } });
+  corrPanel.webview._msgHandler({ type: 'frame-marker-removed', marker: { id: 'm-x', frameIndex: 3 }, removal: 9 });
+  assert(JSON.stringify(corrPanel.webview._posted.at(-1)) === '{"type":"frame-marker-removal","removal":9,"index":null}', 'a removal that fails to persist is answered with no index');
   // LBA-REQ-115: Remove Capture Markers… removes markers from a capture on disk. run-20260731 is not a run-<uuid>
   // capture, so at first there is none to pick.
   {

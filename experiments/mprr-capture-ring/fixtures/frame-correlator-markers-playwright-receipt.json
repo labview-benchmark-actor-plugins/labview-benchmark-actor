@@ -8,9 +8,9 @@
     "T-114",
     "T-115"
   ],
-  "producedBy": "WIN",
+  "producedBy": "LINUX",
   "engine": "headless chromium (playwright)",
-  "producedAt": "2026-12-03T04:52:00.457Z",
+  "producedAt": "2026-12-03T07:35:16.322Z",
   "pass": true,
   "frames": 13,
   "markerToleranceMs": 200,
@@ -102,7 +102,7 @@
     {
       "name": "x removes the marker at once",
       "pass": true,
-      "detail": "{\"type\":\"frame-marker-removed\",\"marker\":{\"id\":\"m-83-4\",\"instantMs\":83,\"frameIndex\":1,\"kind\":\"user-marker\",\"imageGrab\":{\"nearestFrameIndex\":1,\"deltaMs\":0,\"admitted\":true,\"imageSrc\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA0eEd6QAAAABJRU5ErkJggg==\"}}}"
+      "detail": "{\"type\":\"frame-marker-removed\",\"marker\":{\"id\":\"m-83-4\",\"instantMs\":83,\"frameIndex\":1,\"kind\":\"user-marker\",\"imageGrab\":{\"nearestFrameIndex\":1,\"deltaMs\":0,\"admitted\":true,\"imageSrc\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA0eEd6QAAAABJRU5ErkJggg==\"}},\"removal\":1}"
     },
     {
       "name": "the removal offers Undo",
@@ -121,6 +121,11 @@
     {
       "name": "Ctrl+Z restores the last removal first",
       "pass": true
+    },
+    {
+      "name": "Undo restores at the index capture.json gave, after an edit elsewhere",
+      "pass": true,
+      "detail": "{\"index\":0,\"storedNow\":[\"m-833-3\",\"m-83-4\"]}"
     },
     {
       "name": "no page errors",

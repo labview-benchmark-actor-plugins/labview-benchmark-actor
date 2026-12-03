@@ -993,13 +993,31 @@ const click = (frameIndex, admitted = true, extra = {}) => ({ id: `m-${frameInde
 }
 
 // ---- 13. correlator: markers on purpose (LBA-REQ-114), removal with Undo (LBA-REQ-115) ----------------------------
-function openCorrelator(model) {
+// The host is a capture.json the correlator's messages edit with the extension's own functions; it answers each
+// removal with the index the marker had there, at once or, with hold, when release() is called.
+function openCorrelator(model, { hold = false } = {}) {
   const posted = [];
+  const capturePath = join(mkdtempSync(join(work, 'correlator-')), 'capture.json');
+  writeFileSync(capturePath, JSON.stringify({ markers: model.markers || [] }));
+  const held = [];
+  let hostWindow = null;
+  const answer = (data) => hostWindow.dispatchEvent(new hostWindow.MessageEvent('message', { data }));
+  const host = (m) => {
+    if (m.type === 'frame-marker') markersMod.appendCaptureMarker(capturePath, m.marker);
+    if (m.type === 'frame-marker-restored') markersMod.restoreCaptureMarker(capturePath, m.marker, m.index);
+    if (m.type === 'frame-marker-removed') {
+      const removed = markersMod.removeCaptureMarker(capturePath, m.marker);
+      const reply = { type: 'frame-marker-removal', removal: m.removal, index: removed ? removed.index : null };
+      if (hold) held.push(reply);
+      else answer(reply);
+    }
+  };
   const dom = new JSDOM(buildFrameCorrelatorHtml(model, 'mk-nonce-00000000000000000000000000', 'vscode-webview://render'), {
     runScripts: 'dangerously',
     pretendToBeVisual: true,
     beforeParse(window) {
-      window.acquireVsCodeApi = () => ({ postMessage: (m) => posted.push(m) });
+      hostWindow = window;
+      window.acquireVsCodeApi = () => ({ postMessage: (m) => { posted.push(m); host(m); } });
       window.SVGElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 300, right: 1000, bottom: 300, x: 0, y: 0 });
     }
   });
@@ -1013,6 +1031,9 @@ function openCorrelator(model) {
     doc,
     posted,
     label,
+    capturePath,
+    stored: () => JSON.parse(readFileSync(capturePath, 'utf8')).markers,
+    release: () => { while (held.length) answer(held.shift()); },
     last: () => posted[posted.length - 1],
     attr: (name) => rootEl.getAttribute(name),
     pointer: (type, clientX, target = svg) => target.dispatchEvent(new window.MouseEvent(type, { clientX, clientY: 100, bubbles: true, cancelable: true })),
@@ -1175,7 +1196,67 @@ function openCorrelator(model) {
   ui.pointer('pointerdown', 0, ui.pin(firstId));
   ui.pointer('pointerup', 0);
   assert(ui.attr('data-selected-marker') === firstId && ui.attr('data-selected-index') === '12' && posted.length === afterUndo, 'pressing a pin selects its marker, does not scrub and adds nothing');
+  // Undo puts a twin back in its place: the twin stored first is listed first again
+  ui.row('m-3001-1').querySelector('button.x').click();
+  ui.undo();
+  assert(JSON.stringify(ui.rowIds().slice(0, 2)) === '["m-3001-1","m-3001-2"]' && ui.last().index === 1, 'Undo puts the first twin back ahead of the second, at its stored index');
   ui.window.close();
+
+  // LBA-REQ-115: Undo restores a marker at the index capture.json had it at, which an agent's removal through MCP
+  // shifted after the correlator opened ([A,B,C], A removed elsewhere, B removed here: Undo gives [B,C], not [C,B]).
+  const abc = ['a', 'b', 'c'].map((id, i) => ({ id, instantMs: (i + 1) * 1000 + 0.68, frameIndex: i + 1, kind: 'agent-cue', label: id }));
+  const shifted = openCorrelator({ title: 'elsewhere', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: abc });
+  markersMod.removeCaptureMarkerByRef(shifted.capturePath, { id: 'a' });
+  shifted.row('b').querySelector('button.x').click();
+  assert(shifted.last().type === 'frame-marker-removed' && shifted.last().removal === 1 && JSON.stringify(shifted.stored().map((m) => m.id)) === '["c"]', 'the removal names its request, which the host answers with the index');
+  shifted.undo();
+  assert(shifted.last().type === 'frame-marker-restored' && shifted.last().marker.id === 'b' && shifted.last().index === 0, `Undo posts the index capture.json gave the marker (got ${shifted.last().index})`);
+  assert(JSON.stringify(shifted.stored().map((m) => m.id)) === '["b","c"]' && JSON.stringify(shifted.rowIds()) === '["a","b","c"]', 'capture.json keeps its order; the list shows B back');
+  // a marker capture.json no longer holds is removed from the list, with nothing to put back
+  const beforeGone = shifted.posted.length;
+  shifted.row('a').querySelector('button.x').click();
+  assert(shifted.posted.length === beforeGone + 1 && JSON.stringify(shifted.rowIds()) === '["b","c"]' && shifted.toast().className === '', 'a removal capture.json had nothing for offers no Undo');
+  shifted.undo();
+  shifted.key('z', { ctrlKey: true });
+  assert(shifted.posted.length === beforeGone + 1 && JSON.stringify(shifted.stored().map((m) => m.id)) === '["b","c"]', 'Undo does not bring back a marker capture.json no longer had');
+  shifted.window.close();
+
+  // Undo waits for the host's answer; until then the toast says the marker is being removed and Undo is disabled.
+  // An id waiting for the answer, or in the Undo history, is never given to a new marker (m-1-3 here: two markers
+  // were seeded, so the next id at frame 1 would be m-1-3).
+  const old = { id: 'm-1-3', instantMs: 0.68, frameIndex: 0, kind: 'user-marker', label: 'old' };
+  const cue2 = { id: 'cue-2', instantMs: 2000.68, frameIndex: 2, kind: 'agent-cue', label: 'cue' };
+  const waiting = openCorrelator({ title: 'waiting', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [cue2, old] }, { hold: true });
+  waiting.row('cue-2').querySelector('button.x').click();
+  waiting.release();
+  waiting.row('m-1-3').querySelector('button.x').click();
+  const undoBtn = waiting.doc.getElementById('fc-undo');
+  assert(waiting.toast().className === 'on' && waiting.doc.getElementById('fc-toast-text').textContent === 'Removing marker at frame 1: ' && undoBtn.disabled === true, 'until the host answers, the toast says Removing and Undo is disabled');
+  const beforeWait = waiting.posted.length;
+  waiting.key('z', { ctrlKey: true });
+  assert(waiting.posted.length === beforeWait && waiting.attr('data-marker-count') === '0', 'Ctrl+Z before the answer restores nothing, not even the earlier removal');
+  waiting.key('Home');
+  waiting.type('new');
+  waiting.add();
+  assert(waiting.last().type === 'frame-marker' && waiting.last().marker.id === 'm-1-4', `a new marker does not take the id of one waiting for the host (got ${waiting.last().marker.id})`);
+  waiting.release();
+  assert(waiting.doc.getElementById('fc-toast-text').textContent === 'Removed marker at frame 1: ' && undoBtn.disabled === false, 'the answer offers Undo');
+  waiting.key('z', { ctrlKey: true });
+  waiting.key('z', { ctrlKey: true });
+  const restored = waiting.posted.slice(-2);
+  assert(restored.map((m) => `${m.type}:${m.marker.id}:${m.index}`).join() === 'frame-marker-restored:m-1-3:0,frame-marker-restored:cue-2:0', 'Ctrl+Z restores the latest answered removal first, then the earlier one, at their indexes');
+  assert(JSON.stringify(waiting.stored().map((m) => m.id)) === '["cue-2","m-1-3","m-1-4"]' && waiting.attr('data-marker-count') === '3', 'both come back beside the new marker, each id once');
+  waiting.window.close();
+
+  // without the host's answer pending, an id in the Undo history is still never reused (one seed: the next id is m-1-2)
+  const reused = openCorrelator({ title: 'reuse', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [{ ...old, id: 'm-1-2' }] });
+  reused.row('m-1-2').querySelector('button.x').click();
+  reused.key('Home');
+  reused.add();
+  assert(reused.last().marker.id === 'm-1-3', `a new marker does not take the id of a removed one Undo can bring back (got ${reused.last().marker.id})`);
+  reused.undo();
+  assert(JSON.stringify(reused.rowIds()) === '["m-1-2","m-1-3"]' && JSON.stringify(reused.stored().map((m) => m.id)) === '["m-1-2","m-1-3"]', 'Undo brings the removed marker back beside the new one, with its own id');
+  reused.window.close();
 
   // the label limit comes from the host model (MAX_MARKER_LABEL_LENGTH); anything but a positive integer is 80
   const small = openCorrelator({ title: 'limit', fps: 1, selectedIndex: 0, frames: frames.slice(0, 3), maxMarkerLabelLength: 5 });

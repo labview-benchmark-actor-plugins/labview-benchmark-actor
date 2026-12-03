@@ -4054,11 +4054,17 @@ progressively.
     scrub. Moving the line off the marker clears the selection.
   - **×**, Delete and Backspace remove the selected marker at once. The page shows "Removed marker at frame
     N: Undo". **Undo** and Ctrl+Z (Cmd+Z) put back the latest removal first, and go back through every
-    removal made since the correlator opened. Ctrl+Shift+Z and Ctrl+Alt+Z do not undo.
+    removal made since the correlator opened. Ctrl+Shift+Z and Ctrl+Alt+Z do not undo. Until the host has
+    answered a removal, the page shows "Removing marker at frame N:" and Undo is disabled.
   - **[** and **]** move the reference line to the previous and next marker, from the selected marker or
     from the line.
-  - The page posts `{ type: 'frame-marker-removed', marker }` with the marker as stored, and `{ type:
-    'frame-marker-restored', marker, index }` with its place in `capture.json`. `removeCaptureMarker`
+  - The page posts `{ type: 'frame-marker-removed', marker, removal }` with the marker as stored and a
+    request number. The host answers `{ type: 'frame-marker-removal', removal, index }` with the index the
+    marker had in `capture.json`, or `null` when none matched (an agent removed it first, or the file is
+    unreadable), which leaves nothing to undo. Undo posts `{ type: 'frame-marker-restored', marker, index }`
+    with that index, so a marker comes back at its place in `capture.json` even after an agent removed
+    another marker through MCP. A new marker never takes the id of a marker waiting for the answer or one
+    that Undo can bring back. `removeCaptureMarker`
     removes the first stored marker whose `id`, `kind`, `instantMs` and `frameIndex` all equal the posted
     one, because ids restart in each correlator session. `restoreCaptureMarker` puts it back at that index
     (an index past the end, or one that is not a whole number of at least 0, appends), and refuses a marker
@@ -4078,20 +4084,27 @@ progressively.
   - Any marker kind can be removed. Export Clip and `export_capture_clip` use the markers that are left.
 - Verification: `node test/correlated-capture.mjs` (the page in JSDOM, the capture helpers and the MCP
   tool), `node test/extension-activation.mjs` (the messages, the command and the Output lines), `node
-  test/mcp-server.mjs` (the tool list) and the local gate `frame-correlator-markers` (T-115). Forty-nine
+  test/mcp-server.mjs` (the tool list) and the local gate `frame-correlator-markers` (T-115). Sixty-eight
   mutants each fail a check: in the page, posting the drawn marker instead of the stored one on removal or
   Undo, never removing the first stored marker, no Backspace or no Delete, Undo that appends or restores
   the oldest removal first, Ctrl+Z only with a capital Z, Ctrl+Shift+Z or Ctrl+Alt+Z that undo, [ that
   goes forward, ] that skips a marker, a list not in time order, a row or a pin that does not select or
-  that scrubs, a selection that sticks when the line moves, a removed marker that stays selected, and an
-  Undo bar that stays; in the host, ignoring or not routing a removal or a restore, dropping the restore
-  index, a marker that is its own twin, no twin preselected, a quick pick in stored order, an empty or
-  cancelled choice that writes or fails, never asking for the capture, an unchecked cancel, and frames
-  counted from 0; in the capture helpers, matching a marker without its id, kind, instant or frame, a
-  removal that writes when nothing matches, restoring a marker twice, an unclamped or negative restore
-  index, a shared or unknown id that is not refused, an index at the end that is accepted, and captures
-  listed oldest first; in the MCP tool, accepting both an id and an index, an empty id or an unknown
-  argument, not routing the tool, dropping index 0, and reporting the index as the count left.
+  that scrubs, a selection that sticks when the line moves, a removed marker that stays selected, an
+  Undo bar that stays, a new marker that takes the id of a marker in the Undo history or waiting for the
+  answer, Undo that posts the list's index or ignores the host's, a removal the host matched nothing for
+  that can be undone, Undo before the answer, an Undo button enabled while waiting or never enabled, a
+  "Removed" toast while waiting, an answer nobody listens for and a removal without a request number; in
+  the host, ignoring or not routing a removal or a restore, dropping the restore index, a removal not
+  answered, answered without a request number or for a restore, an answer without the index or the
+  request number, an unmatched removal answered with index 0, a marker that is its own twin, no twin
+  preselected, a quick pick in stored order, an empty or cancelled choice that writes or fails, never
+  asking for the capture, an unchecked cancel, and frames counted from 0; in the capture helpers,
+  matching a marker without its id, kind, instant or frame, a removal that writes when nothing matches,
+  restoring a marker twice, an unclamped or negative restore index, a shared or unknown id that is not
+  refused, an index at the end that is accepted, a stale pick list that removes (unchecked in the helper
+  or not passed by the host), and captures listed oldest first; in the MCP tool, accepting both an id
+  and an index, an empty id or an unknown argument, not routing the tool, dropping index 0, and
+  reporting the index as the count left.
 
 ## Traceability (requirement → architecture view / test)
 

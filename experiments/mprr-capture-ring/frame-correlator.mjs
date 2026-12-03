@@ -229,11 +229,15 @@ const SCRIPT = `
   var toast = document.getElementById('fc-toast');
   var toastText = document.getElementById('fc-toast-text');
   var undoBtn = document.getElementById('fc-undo');
-  // view entries { m, stored, pin, row } in capture.json order, so an entry's position is its stored index
+  // view entries { m, stored, pin, row } in the order capture.json had when the correlator opened
   var markers = [];
   var selected = null;
-  // every removal since the correlator opened, newest last: Undo / Ctrl+Z puts them back in reverse
+  // every removal the host acknowledged since the correlator opened, newest last, each with the index capture.json
+  // gave it (hostIndex): Undo / Ctrl+Z puts them back in reverse, at that index
   var removals = [];
+  // removals posted to the host and not yet acknowledged, by request number; Undo waits for them
+  var pendingRemovals = {};
+  var removalSeq = 0;
   var markerSeq = 0;
 
   function fmt(v, suffix) { return (v == null ? '--' : v) + (suffix || ''); }
@@ -361,8 +365,13 @@ const SCRIPT = `
     labelLeft.className = left < 0 ? 'over' : '';
     labelLeft.textContent = left < 0 ? (-left) + ' characters over the limit of ' + LABEL_MAX : left + ' characters left';
   }
+  function pendingRemovalList() {
+    return Object.keys(pendingRemovals).map(function (key) { return pendingRemovals[key]; });
+  }
+  // an id in the Undo history stays taken, so Undo never brings back a second marker with a new marker's id
   function hasMarkerId(id) {
-    for (var k = 0; k < markers.length; k++) { if (markers[k].m.id === id) { return true; } }
+    var held = markers.concat(removals.map(function (r) { return r.entry; }), pendingRemovalList().map(function (r) { return r.entry; }));
+    for (var k = 0; k < held.length; k++) { if (held[k].m.id === id) { return true; } }
     return false;
   }
   // LBA-REQ-114: one user-marker exactly at the reference line (that frame, its tMs, its image), with the trimmed label
@@ -393,11 +402,14 @@ const SCRIPT = `
     selectMarker(entry);
   }
   function showUndo() {
-    var last = removals[removals.length - 1];
+    var pending = pendingRemovalList();
+    var last = pending.length ? pending[pending.length - 1] : removals[removals.length - 1];
     toast.className = last ? 'on' : '';
-    toastText.textContent = last ? 'Removed marker at ' + frameText(last.entry.m) + ': ' : '';
+    toastText.textContent = !last ? '' : (pending.length ? 'Removing marker at ' : 'Removed marker at ') + frameText(last.entry.m) + ': ';
+    undoBtn.disabled = pending.length > 0;
   }
-  // LBA-REQ-115: a removal happens at once and offers Undo instead of a confirmation
+  // LBA-REQ-115: a removal happens at once and offers Undo instead of a confirmation. Undo is offered once the host
+  // names the index the marker had in capture.json, which differs from its place here after an edit elsewhere (MCP).
   function removeMarker(entry) {
     var index = markers.indexOf(entry);
     if (index < 0) { return; }
@@ -405,18 +417,36 @@ const SCRIPT = `
     if (entry.pin && entry.pin.parentNode) { entry.pin.parentNode.removeChild(entry.pin); }
     entry.pin = null;
     if (selected === entry) { selected = null; }
-    removals.push({ entry: entry, index: index });
-    post({ type: 'frame-marker-removed', marker: entry.stored });
+    var removal = { entry: entry, index: index, hostIndex: index };
+    if (vscode) {
+      removalSeq += 1;
+      pendingRemovals[removalSeq] = removal;
+      post({ type: 'frame-marker-removed', marker: entry.stored, removal: removalSeq });
+    } else {
+      removals.push(removal);
+    }
     showUndo();
     renderList();
   }
+  // the host's answer to a removal: the index capture.json had the marker at, or null when it no longer held it
+  // (removed elsewhere), which leaves nothing to put back
+  function removalAcknowledged(msg) {
+    var removal = pendingRemovals[msg.removal];
+    if (!removal) { return; }
+    delete pendingRemovals[msg.removal];
+    if (typeof msg.index === 'number') {
+      removal.hostIndex = msg.index;
+      removals.push(removal);
+    }
+    showUndo();
+  }
   function undoRemoval() {
+    if (pendingRemovalList().length) { return; }
     var last = removals.pop();
     if (!last) { return; }
-    var index = Math.min(last.index, markers.length);
-    markers.splice(index, 0, last.entry);
+    markers.splice(Math.min(last.index, markers.length), 0, last.entry);
     drawMarkerPin(last.entry);
-    post({ type: 'frame-marker-restored', marker: last.entry.stored, index: index });
+    post({ type: 'frame-marker-restored', marker: last.entry.stored, index: last.hostIndex });
     showUndo();
     selectMarker(last.entry);
   }
@@ -453,6 +483,10 @@ const SCRIPT = `
   svg.addEventListener('lostpointercapture', endGesture);
   addBtn.addEventListener('click', function () { addAtLine(); });
   undoBtn.addEventListener('click', function () { undoRemoval(); });
+  window.addEventListener('message', function (e) {
+    var msg = e.data;
+    if (msg && msg.type === 'frame-marker-removal') { removalAcknowledged(msg); }
+  });
   labelInput.addEventListener('input', updateLabelLeft);
   document.addEventListener('keydown', function (e) {
     // while the label field has focus every key edits the field; only Enter adds the marker
@@ -508,8 +542,11 @@ const SCRIPT = `
  *   The timeline only scrubs (LBA-REQ-114). "Add marker", Enter in the label field or M adds a `user-marker` at the
  *   reference line (that frame, its tMs, its image) with the trimmed label (at most maxMarkerLabelLength, 80 default,
  *   the host's MAX_MARKER_LABEL_LENGTH) and posts { type:'frame-marker', marker }. The marker list removes a marker at
- *   once (x, Delete, Backspace) and posts { type:'frame-marker-removed', marker }; Undo or Ctrl+Z restores it and posts
- *   { type:'frame-marker-restored', marker, index } (LBA-REQ-115). Seeded markers without an imageGrab grab the
+ *   once (x, Delete, Backspace) and posts { type:'frame-marker-removed', marker, removal } with a request number; the
+ *   host answers { type:'frame-marker-removal', removal, index } with the index capture.json had the marker at (null
+ *   when it held none), and only then does Undo or Ctrl+Z restore it, posting { type:'frame-marker-restored', marker,
+ *   index } with that index (LBA-REQ-115). Ids waiting for an answer or in the Undo history are never given to a new
+ *   marker. Seeded markers without an imageGrab grab the
  *   nearest frame image only within markerToleranceMs (200 default).
  * @param {string} nonce per-load CSP nonce
  * @param {string} cspSource the webview.cspSource (so the frame <img> can load VM-local webview URIs)
