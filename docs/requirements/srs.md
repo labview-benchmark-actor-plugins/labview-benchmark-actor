@@ -3877,7 +3877,10 @@ progressively.
     `desktopCaptureIntervalSeconds`.
   - On GNOME Wayland the recorder takes a whole frame rate, so it records at the maximum rounded up (13 for
     12.5, 2 for 1.3); its rate is a signed 32-bit integer, so a maximum past 2,147,483,647 asks the recorder
-    for 2,147,483,647, while the selection below and the capture's metadata keep the configured maximum. GNOME records only when the screen changes, so a recording can be slower than the
+    for 2,147,483,647, while the selection below and the capture's metadata keep the configured maximum. A
+    maximum past 2,147,483,647 selects nothing: the recorder records no faster than that, so Stop keeps every
+    recorded frame; selecting at 1e308 would make `t*<maximum>` infinite after about 1.8 seconds and drop
+    every later frame. GNOME records only when the screen changes, so a recording can be slower than the
     maximum or have gaps. Stop selects the recording's frames and never resamples them: it keeps the first
     frame in each 1/maximum slot of the recording's own timestamps, with the slots centred on multiples of
     1/maximum (`select` on `round(t*<maximum>)`, so a recording at the maximum keeps every frame even when
@@ -3913,13 +3916,16 @@ progressively.
     below two frames or with no time between them), beside the maximum. The start message tells the
     operator the capture takes up to the maximum, as many frames as the computer takes in.
 - Verification: `node test/capture-platform.mjs` and `node test/extension-activation.mjs` (T-112).
-  Fifty-three mutants each fail a check: refusing a maximum of exactly 1, dropping the minimum, putting
+  Fifty-eight mutants each fail a check: refusing a maximum of exactly 1, dropping the minimum, putting
   back a ceiling of 30, reading a recorded launch maximum through the local-model loop's 30 fps limit or
   the loop's rate without it, accepting only whole numbers, accepting infinity or NaN, a default other than
   12, picking `-fps_mode` for 5.0 or `-vsync` for 6.x, ignoring an `n` prefix or a banner before the
   version line, always using either option, dropping the option from the pipe, the extension skipping
   the version probe or the validation, reading no version text, counting the rate over a zero interval or
-  over every frame instead of every interval, rounding GNOME's rate down or not validating it, a fixed
+  over every frame instead of every interval, rounding GNOME's rate down or not validating it, asking the
+  recorder for a rate past its signed 32-bit range or capping it one too high, selecting Wayland frames
+  past the recorder's top, or not selecting at it, or bypassing the selection only where `t*<maximum>`
+  overflows, a fixed
   `-framerate 12` or an unvalidated one, not recording the maximum, a GNOME recorder at the default rate,
   taking Wayland frames at 12 or timing them by position, ordering them by name, running ffmpeg outside the
   run folder, keeping the list of times, not comparing the number of frames with the number of times, a
