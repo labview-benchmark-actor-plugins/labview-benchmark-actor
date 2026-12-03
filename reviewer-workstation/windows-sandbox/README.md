@@ -135,5 +135,6 @@ a signed decision other than `-Verdict` is refused (exit 5) and a UI record of a
 step `.exit` file is never read as a new step's result, that a `node.exe` without the `.nvmrc` ProductVersion is
 refused, that the painted-clock harness refuses an existing `-Results` folder and leaves its files
 untouched, that an existing key folder with another user's rule ends with exactly the owner-only ACL and that the ACL
-check refuses any other rule, a deny rule, inheritance or another owner (exit 6), and that `-WhatIf` calls no `wsb`. The pwsh cases need pwsh on Windows and are reported as skipped elsewhere. Run it inside
+check refuses any other rule, a deny rule, inheritance or another owner (exit 6), that a fractional `-Fps 12.5` or
+`-MaxFps 12.5` reaches crosscheck and the harness as `12.5` under a de-DE culture, and that `-WhatIf` calls no `wsb`. The pwsh cases need pwsh on Windows and are reported as skipped elsewhere. Run it inside
 a Sandbox or on the Linux workstation, as all repository code.

@@ -374,17 +374,25 @@ test('S13', 'a node.exe without the .nvmrc ProductVersion (empty, non-PE) is ref
 }, { needsPwsh: true });
 
 // The candidate's painted-clock harness (exercise.ps1 -Suite painted-clock) runs under Windows PowerShell. Its PATH
-// leads to a wsb.cmd that only records that it was called.
+// leads to a wsb.cmd that only records that it was called and answers no sandbox id, so the harness stops there.
+// With a culture, the harness runs in a session whose thread culture is set to it.
 const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
 const probeScript = join(root, 'experiments', 'mprr-capture-ring', 'frame-clock', 'Invoke-FrameClockProbe.ps1');
-function frameClockProbe(params) {
+function frameClockProbe(params, culture) {
   const bin = join(work, 'fc-bin');
-  put(join(bin, 'wsb.cmd'), '@echo called> "%~dp0called.txt"\r\n@exit /b 1\r\n');
+  put(join(bin, 'wsb.cmd'), '@echo called> "%~dp0called.txt"\r\n@echo not-json\r\n@exit /b 1\r\n');
   rmSync(join(bin, 'called.txt'), { force: true });
   const repo = join(work, 'fc-repo');
   mkdirSync(join(repo, 'node_modules'), { recursive: true });
-  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', probeScript, '-FfmpegDir', join(kit, 'ffmpeg', 'bin'), '-Repo', repo, '-NodeDir', node];
-  for (const [k, v] of Object.entries(params)) args.push(`-${k}`, String(v));
+  const named = { FfmpegDir: join(kit, 'ffmpeg', 'bin'), Repo: repo, NodeDir: node, TimeoutMinutes: 1, ...params };
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass'];
+  if (culture) {
+    const quoted = Object.entries(named).map(([k, v]) => `-${k} '${String(v)}'`).join(' ');
+    args.push('-Command', `[Threading.Thread]::CurrentThread.CurrentCulture = '${culture}'; Write-Output ('CULTURE_SAMPLE=' + (12.5).ToString()); & '${probeScript}' ${quoted}`);
+  } else {
+    args.push('-File', probeScript);
+    for (const [k, v] of Object.entries(named)) args.push(`-${k}`, String(v));
+  }
   const r = spawnSync('powershell.exe', args, { encoding: 'utf8', env: { ...process.env, [pathKey]: `${bin};${process.env[pathKey]}` } });
   return { ...r, text: `${r.stdout}${r.stderr}`.replace(/\s+/g, ''), wsbCalled: existsSync(join(bin, 'called.txt')) };
 }
@@ -467,6 +475,35 @@ Check 'inherited'`);
   assert.match(got['inherited'], /^LBA_HOST: .*inheritance is not disabled/);
   const exitCode = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `Import-Module '${join(here, 'LbaSandbox.psm1')}' -Force\nStart-LbaPlan\nInvoke-LbaMain { Assert-LbaKeyDirAcl -Path '${dir}' -UserSid 'S-1-5-32-544' }`], { encoding: 'utf8' }).status;
   assert.equal(exitCode, 6);
+}, { needsPwsh: true });
+
+test('S17', 'a fractional fps survives under a de-DE culture: -Fps 12.5 reaches crosscheck as --fps 12.5, -MaxFps 12.5 reaches the harness and --max-fps', () => {
+  const deDE = (script, params) => {
+    const named = Object.entries({ Out: freshOut(), ...params }).map(([k, v]) => `-${k} '${String(v)}'`).join(' ');
+    const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `[cultureinfo]::CurrentCulture = 'de-DE'; Write-Output ('CULTURE_SAMPLE=' + (12.5).ToString()); & '${join(here, `${script}.ps1`)}' ${named} -WhatIf; exit $LASTEXITCODE`],
+      { encoding: 'utf8', env: { ...process.env, LBA_WSB: join(fakeDir, 'wsb.ps1'), FAKE_WSB_DIR: fakeDir } });
+    const line = (r.stdout || '').split(/\r?\n/).find((l) => l.startsWith('LBA_PLAN_JSON='));
+    return { ...r, plan: line ? JSON.parse(line.slice('LBA_PLAN_JSON='.length)) : null };
+  };
+  const m = deDE('measure-stage6', { ...ARGS['measure-stage6'](), Fps: '12.5' });
+  assert.equal(m.status, 0, m.stderr + m.stdout);
+  assert.match(m.stdout, /CULTURE_SAMPLE=12,5/, 'the session formats numbers the de-DE way');
+  assert.match(m.plan[step(m.plan, 'sbx-run', 'crosscheck')].detail, / --fps 12\.5 /);
+  for (const bad of ['0', 'NaN', 'Infinity']) assert.equal(ps('measure-stage6', { ...ARGS['measure-stage6'](), Fps: bad }).status, 2, `-Fps ${bad}`);
+  const e = deDE('exercise', { ...common, Suite: 'painted-clock', Kit: kit, MaxFps: '12.5' });
+  assert.equal(e.status, 0, e.stderr + e.stdout);
+  assert.match(e.plan[step(e.plan, 'sbx-harness')].detail, / -MaxFps 12\.5 /);
+  assert.equal(ps('exercise', { ...common, Suite: 'painted-clock', Kit: kit, MaxFps: '0.5' }).status, 2, '-MaxFps 0.5');
+  // The harness itself writes --max-fps 12.5 into the sandbox's logon script, and refuses a rate below 1.
+  const results = join(work, 'fc-fps');
+  const p = frameClockProbe({ Results: results, MaxFps: '12.5' }, 'de-DE');
+  assert.match(p.stdout, /CULTURE_SAMPLE=12,5/, p.stdout + p.stderr);
+  assert.ok(p.wsbCalled, 'the harness reached wsb');
+  assert.match(readFileSync(join(results, 'logon.ps1'), 'utf8'), / --max-fps 12\.5 /);
+  const low = frameClockProbe({ Results: join(work, 'fc-fps-low'), MaxFps: '0.5' });
+  assert.notEqual(low.status, 0);
+  assert.match(low.text, /LBA_USAGE:-MaxFpsmustbeanumberofframespersecondofatleast1/, low.stdout + low.stderr);
+  assert.ok(!low.wsbCalled && !existsSync(join(work, 'fc-fps-low')), 'a refused rate runs nothing');
 }, { needsPwsh: true });
 
 let passed = 0;
