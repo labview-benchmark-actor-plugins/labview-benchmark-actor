@@ -1775,6 +1775,11 @@ try {
     let stops = 0;
     await assert.rejects(tdmsMod.recoverTdmsSeries(linked, () => (stops += 1) > 1), isNotOwn(linked));
     assert.equal(stops, 1, 'recovery checks the time once before it checks the folder');
+    // Stop reads each published index.json only after checkOwnFolder found its tdms and series folders to be their own;
+    // the time is checked first, so a stop ends the read before the folder is looked at.
+    await assert.rejects(tdmsMod.checkOwnFolder(linked), isNotOwn(linked), 'Stop\'s folder check refuses a linked folder');
+    await tdmsMod.checkOwnFolder(elsewhere);
+    await assert.rejects(tdmsMod.checkOwnFolder(linked, () => { throw new Error('read stopped'); }), { message: 'read stopped' }, 'Stop\'s folder check checks the time before the folder');
     // The series folder found through a tdms folder that is a junction is a folder of its own: the tdms folder's check
     // refuses it, after a stop check of its own, before anything is read.
     const realParent = freshDir();
