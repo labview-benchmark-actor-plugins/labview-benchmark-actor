@@ -152,9 +152,20 @@ export function validateCaptureStatus(status) {
   if (s.frameSource !== undefined) {
     const fs = s.frameSource && typeof s.frameSource === 'object' ? s.frameSource : {};
     if (!FRAME_SOURCE_STATES.includes(fs.state)) errors.push(`frameSource.state must be one of ${FRAME_SOURCE_STATES.join('|')}`);
+    for (const field of ['frames', 'lastFrameAt', 'stallThresholdMs', 'stalls', 'reason', 'exitCode', 'signal', 'stderrTail', 'updatedAt']) {
+      if (!Object.hasOwn(fs, field)) errors.push(`frameSource.${field} is required`);
+    }
     if (fs.frames !== null && !(Number.isInteger(fs.frames) && fs.frames >= 0)) errors.push('frameSource.frames must be a frame count or null');
     if (fs.lastFrameAt !== null && typeof fs.lastFrameAt !== 'string') errors.push('frameSource.lastFrameAt must be a time or null');
+    if (fs.stallThresholdMs !== null && !(Number.isFinite(fs.stallThresholdMs) && fs.stallThresholdMs >= 0)) errors.push('frameSource.stallThresholdMs must be a non-negative number or null');
+    if (!(Number.isInteger(fs.stalls) && fs.stalls >= 0)) errors.push('frameSource.stalls must be a non-negative integer');
+    if (fs.reason !== null && typeof fs.reason !== 'string') errors.push('frameSource.reason must be a string or null');
+    if (fs.exitCode !== null && !Number.isInteger(fs.exitCode)) errors.push('frameSource.exitCode must be an integer or null');
+    if (fs.signal !== null && typeof fs.signal !== 'string') errors.push('frameSource.signal must be a string or null');
+    if (fs.stderrTail !== null && typeof fs.stderrTail !== 'string') errors.push('frameSource.stderrTail must be a string or null');
+    if (typeof fs.updatedAt !== 'string' || !Number.isFinite(Date.parse(fs.updatedAt))) errors.push('frameSource.updatedAt must be a valid time');
     if (fs.state !== 'running' && typeof fs.reason !== 'string') errors.push('a stalled or stopped frameSource needs a reason');
+    if (fs.state === 'running' && fs.reason !== null) errors.push('a running frameSource must not have a reason');
   }
   return { ok: errors.length === 0, errors };
 }

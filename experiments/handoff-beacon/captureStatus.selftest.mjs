@@ -106,6 +106,19 @@ ok('LBA-REQ-116: each beacon carries a frameSource when given one, and validate 
   assert.equal(bad({ ...stalled, lastFrameAt: 5 }), false);
   assert.equal(bad({ ...stalled, reason: null }), false);
   assert.equal(bad({ ...stalled, state: 'running', reason: null }), true);
+  for (const field of ['frames', 'lastFrameAt', 'stallThresholdMs', 'stalls', 'reason', 'exitCode', 'signal', 'stderrTail', 'updatedAt']) {
+    const incomplete = { ...stalled };
+    delete incomplete[field];
+    assert.equal(bad(incomplete), false, `missing ${field}`);
+  }
+  assert.equal(bad({ ...stalled, stallThresholdMs: -1 }), false);
+  assert.equal(bad({ ...stalled, stalls: -1 }), false);
+  assert.equal(bad({ ...stalled, stalls: 1.5 }), false);
+  assert.equal(bad({ ...stalled, exitCode: '1' }), false);
+  assert.equal(bad({ ...stalled, signal: 1 }), false);
+  assert.equal(bad({ ...stalled, stderrTail: 1 }), false);
+  assert.equal(bad({ ...stalled, updatedAt: 'not a timestamp' }), false);
+  assert.equal(bad({ ...stalled, state: 'running', reason: 'stale reason' }), false);
   assert.equal(bad(null), false);
 });
 
