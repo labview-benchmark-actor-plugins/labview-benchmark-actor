@@ -2,8 +2,11 @@
 .SYNOPSIS
   Generates the exact-version reviewer keys (visual and quorum) in an offline Windows Sandbox (ADR-0096 decision 3).
 .DESCRIPTION
-  Creates -KeyDir with an owner-only ACL (the signed-in user and SYSTEM), maps it read-write at C:\keys for this run
-  only, and runs the candidate's enroll-reviewer.mjs twice inside the Sandbox:
+  Creates -KeyDir (or takes the existing empty one) and replaces its ACL with an owner-only one: protected (no
+  inherited rule), owned by the signed-in user, and allow FullControl (container and object inherit) for that user and
+  SYSTEM only. The ACL is re-read and verified before the folder is mapped or any key is generated; any other rule,
+  owner or inheritance stops the run (exit 6). It then maps -KeyDir read-write at C:\keys for this run only, and runs
+  the candidate's enroll-reviewer.mjs twice inside the Sandbox:
     reviewer-visual.pem (purposes visual) and reviewer-quorum.pem (purposes quorum), both valid from and through
     -Version.
   The public allowlist entries come back through the results folder (enroll-visual.json, enroll-quorum.json) and are
@@ -39,12 +42,10 @@ Invoke-LbaMain {
   }
   $kitInfo = Resolve-LbaKit -Kit $Kit -CandidateRepo $CandidateRepo -NodeDir $NodeDir
   $station = Get-LbaStationMaps -CandidateRepo $CandidateRepo -KitInfo $kitInfo
-  Add-LbaStep 'key-folder' $KeyDir "create; owner-only ACL ($env:USERNAME and SYSTEM); read-write at C:\keys for this run only"
+  Add-LbaStep 'key-folder' $KeyDir "create if missing; replace the ACL: protected, owner $env:USERNAME, allow FullControl (CI)(OI) for $env:USERNAME and SYSTEM only; re-read and verified (exit 6 otherwise); read-write at C:\keys for this run only"
   if (-not (Test-LbaDryRun)) {
     New-Item -ItemType Directory -Force -Path $KeyDir | Out-Null
-    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    & icacls.exe $KeyDir /inheritance:r /grant:r "${me}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "LBA_HOST: icacls could not restrict $KeyDir" }
+    Protect-LbaKeyDir -Path $KeyDir
   }
   $vars = @{ version = $Version; reviewer = $Reviewer }
 

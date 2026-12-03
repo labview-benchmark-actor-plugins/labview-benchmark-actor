@@ -373,6 +373,153 @@ test('S13', 'a node.exe without the .nvmrc ProductVersion (empty, non-PE) is ref
   assert.match(plan[step(plan, 'sbx-run', 'bootstrap')].detail, new RegExp(`node --version must be v${process.version.slice(1).replace(/\./g, '\\.')}`));
 }, { needsPwsh: true });
 
+// The candidate's painted-clock harness (exercise.ps1 -Suite painted-clock) runs under Windows PowerShell. Its PATH
+// leads to a wsb.cmd that only records that it was called and answers no sandbox id, so the harness stops there.
+// With a culture, the harness runs in a session whose thread culture is set to it.
+const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+const probeScript = join(root, 'experiments', 'mprr-capture-ring', 'frame-clock', 'Invoke-FrameClockProbe.ps1');
+function frameClockProbe(params, culture) {
+  const bin = join(work, 'fc-bin');
+  put(join(bin, 'wsb.cmd'), '@echo called> "%~dp0called.txt"\r\n@echo not-json\r\n@exit /b 1\r\n');
+  rmSync(join(bin, 'called.txt'), { force: true });
+  const repo = join(work, 'fc-repo');
+  mkdirSync(join(repo, 'node_modules'), { recursive: true });
+  const named = { FfmpegDir: join(kit, 'ffmpeg', 'bin'), Repo: repo, NodeDir: node, TimeoutMinutes: 1, ...params };
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass'];
+  if (culture) {
+    const quoted = Object.entries(named).map(([k, v]) => `-${k} '${String(v)}'`).join(' ');
+    args.push('-Command', `[Threading.Thread]::CurrentThread.CurrentCulture = '${culture}'; Write-Output ('CULTURE_SAMPLE=' + (12.5).ToString()); & '${probeScript}' ${quoted}`);
+  } else {
+    args.push('-File', probeScript);
+    for (const [k, v] of Object.entries(named)) args.push(`-${k}`, String(v));
+  }
+  const r = spawnSync('powershell.exe', args, { encoding: 'utf8', env: { ...process.env, [pathKey]: `${bin};${process.env[pathKey]}` } });
+  return { ...r, text: `${r.stdout}${r.stderr}`.replace(/\s+/g, ''), wsbCalled: existsSync(join(bin, 'called.txt')) };
+}
+
+test('S14', 'the painted-clock harness refuses an existing -Results folder before anything runs and leaves its files untouched', () => {
+  const results = join(work, 'fc-existing');
+  put(join(results, 'keep.txt'), 'keep');
+  put(join(results, 'sub', 'nested.txt'), 'nested');
+  const r = frameClockProbe({ Results: results });
+  assert.notEqual(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.text, /LBA_USAGE:-Results.*alreadyexists;everyrunwritesanewresultsfolder/, r.stdout + r.stderr);
+  assert.deepEqual(readdirSync(results).sort(), ['keep.txt', 'sub']);
+  assert.equal(readFileSync(join(results, 'keep.txt'), 'utf8'), 'keep');
+  assert.equal(readFileSync(join(results, 'sub', 'nested.txt'), 'utf8'), 'nested');
+  assert.ok(!r.wsbCalled, 'the harness called wsb');
+}, { needsPwsh: true });
+
+// The key folder's ACL, read back as JSON: protected flag, owner SID and every access rule.
+const aclJson = String.raw`$a = Get-Acl -LiteralPath $d; $t = [Security.Principal.SecurityIdentifier]
+[pscustomobject]@{ protected = $a.AreAccessRulesProtected; owner = $a.GetOwner($t).Value; rules = @($a.GetAccessRules($true, $true, $t) | ForEach-Object { '{0} {1} {2} {3} {4} {5}' -f $_.AccessControlType, $_.IdentityReference.Value, $_.FileSystemRights, $_.InheritanceFlags, $_.PropagationFlags, $_.IsInherited }) } | ConvertTo-Json -Compress`;
+function aclScript(body) {
+  const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'\nImport-Module '${join(here, 'LbaSandbox.psm1')}' -Force\n${body}`], { encoding: 'utf8' });
+  const lines = (r.stdout || '').trim().split(/\r?\n/).filter((l) => l.startsWith('{'));
+  return { ...r, json: lines.map((l) => JSON.parse(l)) };
+}
+const fullRule = (sid) => `Allow ${sid} FullControl ContainerInherit, ObjectInherit None False`;
+
+test('S15', 'an existing empty -KeyDir with an explicit Users rule ends protected, owned by the user, with exactly the user and SYSTEM rules', () => {
+  const dir = join(work, 'acl-existing');
+  mkdirSync(dir, { recursive: true });
+  const r = aclScript(`$d = '${dir}'
+& icacls.exe $d /grant '*S-1-5-32-545:(OI)(CI)(RX)' | Out-Null
+${aclJson}
+Protect-LbaKeyDir -Path $d -UserSid 'S-1-5-32-544'
+${aclJson}`);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const [before, after] = r.json;
+  assert.ok(before.rules.some((x) => x.includes('S-1-5-32-545')), 'the fixture has the Users rule');
+  assert.equal(after.protected, true);
+  assert.equal(after.owner, 'S-1-5-32-544');
+  assert.deepEqual(after.rules.sort(), [fullRule('S-1-5-18'), fullRule('S-1-5-32-544')].sort());
+  // generate-keys itself, on an existing empty -KeyDir with the same Users rule, leaves only the user's and SYSTEM's rules.
+  const keyDir = join(work, 'acl-generate');
+  mkdirSync(keyDir, { recursive: true });
+  assert.equal(spawnSync('icacls.exe', [keyDir, '/grant', '*S-1-5-32-545:(OI)(CI)(RX)'], { encoding: 'utf8' }).status, 0);
+  const g = ps('generate-keys', { ...ARGS['generate-keys'](), KeyDir: keyDir }, { flags: [] });
+  assert.notEqual(g.status, 6, g.stderr + g.stdout);
+  const k = aclScript(`$d = '${keyDir}'\n${aclJson}\n[pscustomobject]@{ me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } | ConvertTo-Json -Compress`);
+  const [acl, { me }] = k.json;
+  assert.equal(acl.protected, true);
+  assert.equal(acl.owner, me);
+  assert.deepEqual(acl.rules.sort(), [...new Set([me, 'S-1-5-18'])].map(fullRule).sort());
+}, { needsPwsh: true });
+
+test('S16', 'the key-folder ACL check refuses an extra rule, a deny rule, inherited rules and another owner (LBA_HOST, exit 6)', () => {
+  const dir = join(work, 'acl-check');
+  mkdirSync(dir, { recursive: true });
+  const r = aclScript(`$d = '${dir}'
+function Check([string]$name, [string]$sid = 'S-1-5-32-544') {
+  try { Assert-LbaKeyDirAcl -Path $d -UserSid $sid; [pscustomobject]@{ case = $name; error = '' } | ConvertTo-Json -Compress }
+  catch { [pscustomobject]@{ case = $name; error = $_.Exception.Message } | ConvertTo-Json -Compress }
+}
+Protect-LbaKeyDir -Path $d -UserSid 'S-1-5-32-544'
+Check 'owner-only'
+Check 'other owner' 'S-1-5-32-545'
+& icacls.exe $d /grant '*S-1-5-32-545:(OI)(CI)(RX)' | Out-Null
+Check 'extra rule'
+Protect-LbaKeyDir -Path $d -UserSid 'S-1-5-32-544'
+& icacls.exe $d /deny '*S-1-5-32-545:(W)' | Out-Null
+Check 'deny rule'
+Protect-LbaKeyDir -Path $d -UserSid 'S-1-5-32-544'
+& icacls.exe $d /inheritance:e | Out-Null
+Check 'inherited'`);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const got = Object.fromEntries(r.json.map((x) => [x.case, x.error]));
+  assert.equal(got['owner-only'], '');
+  assert.match(got['other owner'], /^LBA_HOST: the ACL of the key folder .* is not owner-only: .*the owner is S-1-5-32-544, not S-1-5-32-545/);
+  assert.match(got['extra rule'], /^LBA_HOST: .*unexpected rule: Allow S-1-5-32-545/);
+  assert.match(got['deny rule'], /^LBA_HOST: .*unexpected rule: Deny S-1-5-32-545/);
+  assert.match(got['inherited'], /^LBA_HOST: .*inheritance is not disabled/);
+  const exitCode = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `Import-Module '${join(here, 'LbaSandbox.psm1')}' -Force\nStart-LbaPlan\nInvoke-LbaMain { Assert-LbaKeyDirAcl -Path '${dir}' -UserSid 'S-1-5-32-544' }`], { encoding: 'utf8' }).status;
+  assert.equal(exitCode, 6);
+}, { needsPwsh: true });
+
+test('S17', 'a fractional fps survives under a de-DE culture: -Fps 12.5 reaches crosscheck as --fps 12.5, -MaxFps 12.5 reaches the harness and --max-fps; a comma decimal (12,5) is refused', () => {
+  const deDE = (script, params) => {
+    const named = Object.entries({ Out: freshOut(), ...params }).map(([k, v]) => `-${k} '${String(v)}'`).join(' ');
+    const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `[cultureinfo]::CurrentCulture = 'de-DE'; Write-Output ('CULTURE_SAMPLE=' + (12.5).ToString()); & '${join(here, `${script}.ps1`)}' ${named} -WhatIf; exit $LASTEXITCODE`],
+      { encoding: 'utf8', env: { ...process.env, LBA_WSB: join(fakeDir, 'wsb.ps1'), FAKE_WSB_DIR: fakeDir } });
+    const line = (r.stdout || '').split(/\r?\n/).find((l) => l.startsWith('LBA_PLAN_JSON='));
+    return { ...r, plan: line ? JSON.parse(line.slice('LBA_PLAN_JSON='.length)) : null };
+  };
+  const m = deDE('measure-stage6', { ...ARGS['measure-stage6'](), Fps: '12.5' });
+  assert.equal(m.status, 0, m.stderr + m.stdout);
+  assert.match(m.stdout, /CULTURE_SAMPLE=12,5/, 'the session formats numbers the de-DE way');
+  assert.match(m.plan[step(m.plan, 'sbx-run', 'crosscheck')].detail, / --fps 12\.5 /);
+  for (const bad of ['0', 'NaN', 'Infinity']) assert.equal(ps('measure-stage6', { ...ARGS['measure-stage6'](), Fps: bad }).status, 2, `-Fps ${bad}`);
+  // A comma is never a decimal (or thousands) separator: 12,5 is refused instead of read as 125, as crosscheck refuses it.
+  for (const bad of ['12,5', '1,000']) {
+    const c = ps('measure-stage6', { ...ARGS['measure-stage6'](), Fps: bad });
+    assert.equal(c.status, 2, `-Fps ${bad}: ${c.stdout}${c.stderr}`);
+    assert.match((c.stdout + c.stderr).replace(/\s+/g, ' '), /-Fps needs a positive number with a dot as the decimal separator, such as 12, 12\.5 or 1\.3/);
+  }
+  const e = deDE('exercise', { ...common, Suite: 'painted-clock', Kit: kit, MaxFps: '12.5' });
+  assert.equal(e.status, 0, e.stderr + e.stdout);
+  assert.match(e.plan[step(e.plan, 'sbx-harness')].detail, / -MaxFps 12\.5 /);
+  assert.equal(ps('exercise', { ...common, Suite: 'painted-clock', Kit: kit, MaxFps: '0.5' }).status, 2, '-MaxFps 0.5');
+  const comma = ps('exercise', { ...common, Suite: 'painted-clock', Kit: kit, MaxFps: '12,5' });
+  assert.equal(comma.status, 2, `-MaxFps 12,5: ${comma.stdout}${comma.stderr}`);
+  assert.match((comma.stdout + comma.stderr).replace(/\s+/g, ' '), /-MaxFps must be a number of frames per second of at least 1 with a dot as the decimal separator/);
+  // The harness itself writes --max-fps 12.5 into the sandbox's logon script, and refuses a rate below 1.
+  const results = join(work, 'fc-fps');
+  const p = frameClockProbe({ Results: results, MaxFps: '12.5' }, 'de-DE');
+  assert.match(p.stdout, /CULTURE_SAMPLE=12,5/, p.stdout + p.stderr);
+  assert.ok(p.wsbCalled, 'the harness reached wsb');
+  assert.match(readFileSync(join(results, 'logon.ps1'), 'utf8'), / --max-fps 12\.5 /);
+  const low = frameClockProbe({ Results: join(work, 'fc-fps-low'), MaxFps: '0.5' });
+  assert.notEqual(low.status, 0);
+  assert.match(low.text, /LBA_USAGE:-MaxFpsmustbeanumberofframespersecondofatleast1/, low.stdout + low.stderr);
+  assert.ok(!low.wsbCalled && !existsSync(join(work, 'fc-fps-low')), 'a refused rate runs nothing');
+  const commaRun = frameClockProbe({ Results: join(work, 'fc-fps-comma'), MaxFps: '12,5' });
+  assert.notEqual(commaRun.status, 0);
+  assert.match(commaRun.text, /LBA_USAGE:-MaxFpsmustbeanumberofframespersecondofatleast1withadotasthedecimalseparator/, commaRun.stdout + commaRun.stderr);
+  assert.ok(!commaRun.wsbCalled, 'the harness called wsb for -MaxFps 12,5');
+  assert.ok(!existsSync(join(work, 'fc-fps-comma')), 'the harness created a results folder for -MaxFps 12,5');
+}, { needsPwsh: true });
+
 let passed = 0;
 let skipped = 0;
 try {

@@ -8,6 +8,9 @@
     1  node experiments\dett-timing\frame-tiles.mjs C:\capture --out C:\work\tiles.json   (tiles stay in the Sandbox)
     2  node experiments\dett-timing\crosscheck.mjs --tiles C:\work\tiles.json --det "C:\capture\<trace>.det"
        [--clock-tile r,c]... [--indicator-tile r,c] [--fps n] [--window-ms from,to]  > C:\results\stage6-verdict.json
+  -Fps takes a fractional rate (12.5 stays 12.5): any finite number above 0, the rule of crosscheck --fps, with a dot
+  as the decimal separator (12,5 is refused). It is passed on culture-invariantly, so 12.5 reaches crosscheck as
+  --fps 12.5 under any culture.
   The .det is read by a structural MS-NRBF reader and never deserialized. The verdict holds aggregates only (no frame
   list, path or name): post only it to Discussion #149. Step 1 prints a summary without per-frame data. Never capture
   this host's desktop.
@@ -25,7 +28,7 @@ param(
   [string]$Det,
   [string[]]$ClockTile = @(),
   [string]$IndicatorTile,
-  [int]$Fps,
+  [string]$Fps,
   [string]$WindowMs,
   [string]$Kit, [string]$NodeDir,
   [int]$TimeoutSec = 1800,
@@ -33,6 +36,7 @@ param(
   [Alias('WhatIf')][switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
+$fpsGiven = $PSBoundParameters.ContainsKey('Fps')
 Import-Module (Join-Path $PSScriptRoot 'LbaSandbox.psm1') -Force
 Start-LbaPlan -DryRun:$DryRun
 Invoke-LbaMain {
@@ -47,13 +51,18 @@ Invoke-LbaMain {
   Assert-LbaArgument ($Det -notmatch '[\\/]' -and (Test-Path -LiteralPath (Join-Path $RunFolder $Det) -PathType Leaf)) "-Det must name a .det file in -RunFolder: $Det"
   foreach ($t in @($ClockTile) + @($IndicatorTile | Where-Object { $_ })) { Assert-LbaArgument ($t -match '^\d+,\d+$') "a tile is r,c: $t" }
   if ($WindowMs) { Assert-LbaArgument ($WindowMs -match '^\d+,\d+$') "-WindowMs is from,to: $WindowMs" }
+  $fpsValue = 0.0
+  if ($fpsGiven) {
+    $parsed = [double]::TryParse($Fps, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$fpsValue)
+    Assert-LbaArgument ($parsed -and -not [double]::IsNaN($fpsValue) -and -not [double]::IsInfinity($fpsValue) -and $fpsValue -gt 0) "-Fps needs a positive number with a dot as the decimal separator, such as 12, 12.5 or 1.3; got $Fps"
+  }
   $kitInfo = Resolve-LbaKit -Kit $Kit -CandidateRepo $CandidateRepo -NodeDir $NodeDir
   $station = Get-LbaStationMaps -CandidateRepo $CandidateRepo -KitInfo $kitInfo
   $maps = @($station.Maps) + @([pscustomobject]@{ Host = (Resolve-Path -LiteralPath $RunFolder).Path; Sandbox = 'C:\capture' })
   $cross = @('--tiles', 'C:\work\tiles.json', '--det', ('C:\capture\' + $Det))
   foreach ($t in $ClockTile) { $cross += @('--clock-tile', $t) }
   if ($IndicatorTile) { $cross += @('--indicator-tile', $IndicatorTile) }
-  if ($Fps) { $cross += @('--fps', [string]$Fps) }
+  if ($fpsGiven) { $cross += @('--fps', $fpsValue.ToString('R', [Globalization.CultureInfo]::InvariantCulture)) }
   if ($WindowMs) { $cross += @('--window-ms', $WindowMs) }
   $vars = @{ cross = $cross }
 
