@@ -123,6 +123,6 @@
 | LBA-REQ-114 | Correlator markers are added on purpose at the reference line, with a label | Proven | §3.7 Agentic-infrastructure | — | T-114 | 8 |
 | LBA-REQ-115 | Correlator markers can be listed, removed and restored | Proven | §3.7 Agentic-infrastructure | — | T-115 | 11 |
 | LBA-REQ-116 | A capture's frame source that stops or stalls is reported | Proven | §3.3 Actor / run-result | — | T-116 | 8 |
-| LBA-REQ-117 | Each frame is timed when ffmpeg grabbed it | Proven | §3.3 Actor / run-result | — | T-117 | 13 |
+| LBA-REQ-117 | Each frame is timed when ffmpeg grabbed it | Proven | §3.3 Actor / run-result | — | T-117 | 15 |
 
 _Generated for 117 requirements._
