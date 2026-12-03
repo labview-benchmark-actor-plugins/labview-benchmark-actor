@@ -186,9 +186,9 @@ multi-VM / Codespace topology.
   later), ffmpeg runs in the run folder and lists each frame's wall-clock grab time in
   `frame-grab-times.txt` as the frame passes; a stamper gives ring frame k the listed frame k-1's time, and the
   ring puts it in the short packet, the stream header and the file's mtime, so TDMS, `capture.json` and clips
-  follow it. The first grab time it cannot trust (not listed yet, out of order, ahead of the clock or too old)
-  times that frame and every later one by its arrival, so one capture never mixes the two clocks.
-  `capture-meta.json` and `capture.json` record `frameClock` (`recorder`, `arrival` with the reason, or
+  follow it. The first grab time it cannot trust (not listed yet, not after the previous frame's, ahead of the
+  clock or too old) times that frame and every later one by its arrival, so one capture never mixes the two
+  clocks. `capture-meta.json` and `capture.json` record `frameClock` (`recorder`, `arrival` with the reason, or
   `recording` on GNOME Wayland). The stall watch still counts arrivals (LBA-REQ-117).
 
 ### 3.4 Viewer view — addresses LBA-REQ-004, LBA-REQ-005

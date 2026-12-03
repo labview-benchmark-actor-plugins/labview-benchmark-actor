@@ -153,9 +153,9 @@ export interface FrameGrabStamperOptions {
 
 /**
  * LBA-REQ-117: gives each frame the time ffmpeg grabbed it, as long as that time can be trusted: it is listed by the
- * time the frame arrives, it is a number, it is no earlier than the previous frame's time, it is no later than the
- * wall clock plus FRAME_GRAB_MAX_AHEAD_MS, and it is no older than `maxAgeMs`. At the first frame that fails, that
- * frame and every later one keep their arrival time, the source is closed and `onFallback` is called.
+ * time the frame arrives, it is a number, it is later than the previous frame's time, it is no later than the wall
+ * clock plus FRAME_GRAB_MAX_AHEAD_MS, and it is no older than `maxAgeMs`. At the first frame that fails, that frame
+ * and every later one keep their arrival time, the source is closed and `onFallback` is called.
  */
 export class FrameGrabStamper {
   private readonly source: FrameGrabTimeSource;
@@ -213,7 +213,13 @@ export class FrameGrabStamper {
     if (pts === undefined) return `ffmpeg had not listed the frame's grab time in ${FRAME_GRAB_TIMES_FILE} when the frame arrived`;
     const ms = pts / (FRAME_GRAB_TIME_BASE / 1000);
     if (!Number.isFinite(ms)) return 'ffmpeg listed the frame with no grab time';
-    if (ms < this.lastMs) return `the frame's grab time is ${(this.lastMs - ms).toFixed(1)} ms before the previous frame's`;
+    // gdigrab and x11grab read the wall clock in microseconds before each copy of the screen, so no two frames share a
+    // grab time: a list that gives a frame the previous frame's time is not trusted either.
+    if (ms <= this.lastMs) {
+      return ms === this.lastMs
+        ? "the frame's grab time equals the previous frame's"
+        : `the frame's grab time is ${(this.lastMs - ms).toFixed(1)} ms before the previous frame's`;
+    }
     const now = this.now();
     if (ms > now + FRAME_GRAB_MAX_AHEAD_MS) return `the frame's grab time is ${(ms - now).toFixed(1)} ms after the wall clock`;
     if (ms < now - this.maxAgeMs) return `the frame's grab time is ${(now - ms).toFixed(1)} ms before the wall clock, more than the ${Math.round(this.maxAgeMs)} ms allowed`;

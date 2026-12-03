@@ -112,9 +112,9 @@ try {
   };
   const arrivals = [now - 900, now - 800, now - 700, now - 600, now - 500];
 
-  const trustedTimes = [us(now - 2000), us(now - 1916.667), us(now - 1916.667), us(now - 1000)];
+  const trustedTimes = [us(now - 2000), us(now - 1916.667), us(now - 1916.667) + 1, us(now - 1000)];
   const trusted = stamped(trustedTimes);
-  assert.deepEqual(trusted.times(arrivals.slice(0, 4)), trustedTimes.map((pts) => pts / 1000), 'each frame takes its grab time, a tie included');
+  assert.deepEqual(trusted.times(arrivals.slice(0, 4)), trustedTimes.map((pts) => pts / 1000), 'each frame takes its grab time, one a microsecond after the previous included');
   assert.deepEqual(trusted.s.asked, [0, 1, 2, 3], 'ring frame k is listed as frame k-1');
   assert.deepEqual(trusted.stamper.state(), { clock: 'recorder' });
   assert.equal(trusted.fallbacks.length + trusted.s.closed, 0);
@@ -124,6 +124,7 @@ try {
     ['not listed', undefined, now, /^ffmpeg had not listed the frame's grab time in frame-grab-times\.txt when the frame arrived$/],
     ['NOPTS', Number.NaN, now, /^ffmpeg listed the frame with no grab time$/],
     ['before the previous frame', us(now - 1500.5), now, /^the frame's grab time is 0\.5 ms before the previous frame's$/],
+    ['equal to the previous frame', us(now - 1500), now, /^the frame's grab time equals the previous frame's$/],
     ['in the future', us(now + FRAME_GRAB_MAX_AHEAD_MS + 0.5), now, /^the frame's grab time is 50\.5 ms after the wall clock$/],
     ['too old', us(now - 1400), now - 1400 + FRAME_GRAB_MAX_AGE_MS + 1, /^the frame's grab time is 60001\.0 ms before the wall clock, more than the 60000 ms allowed$/],
     ['older than the age given', us(now - 1400), now - 1400 + 30_001, /^the frame's grab time is 30001\.0 ms before the wall clock, more than the 30000 ms allowed$/, { maxAgeMs: 30_000 }],
