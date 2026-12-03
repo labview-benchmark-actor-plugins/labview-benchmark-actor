@@ -125,21 +125,23 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
       let first = stopped;
       // Streams are reported by number: a stream whose first frames were deferred can open its series after a later one.
       for (const writer of [...series.values()].sort((a, b) => (a.stream as TdmsStreamInfo).stream - (b.stream as TdmsStreamInfo).stream)) {
+        let unwritten: { error: string; code?: string } | undefined;
         try {
           // What index.json holds: a torn split's frames were written but are left out of it.
           streams.push(tdmsStreamResult(writer.stream as TdmsStreamInfo, writer.dir, writer.finish()));
         } catch (finishError) {
           // Listed even when TDMS had already stopped, so the folders whose journals still need recovery are named.
-          const failure = describe(finishError);
-          unpublished.push({ dir: writer.dir, error: failure.error });
-          first ??= failure;
+          unwritten = describe(finishError);
+          unpublished.push({ dir: writer.dir, error: unwritten.error });
         }
+        // finish closes the last split before it publishes index.json, so a close that failed is the earlier failure.
         if (writer.closeFailure !== undefined) {
           const failure = { dir: writer.dir, error: writer.closeFailure };
           closeFailures.push(failure);
           // With its folder: another stream's split of the same number can fail to close with the same text.
           first ??= { error: tdmsCloseFailureReason(failure) };
         }
+        if (unwritten !== undefined) first ??= unwritten;
       }
       const total = (key: 'frames' | 'splits' | 'bytes'): number => streams.reduce((sum, stream) => sum + stream[key], 0);
       const failed = first === undefined ? {} : { error: first.error, ...(first.code === 'TDMS_VERIFY' ? { code: first.code } : {}) };
