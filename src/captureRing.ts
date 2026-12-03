@@ -263,6 +263,13 @@ export function captureMetadataBudget(ringBytes: number): number {
   return Math.max(MIN_CAPTURE_METADATA_BUDGET, Math.floor(ringBytes / 4096));
 }
 
+/**
+ * The most picture formats (streams) one capture takes. Each stream's header and summary stay in RAM until Stop, for
+ * ring.json, so a capture whose format keeps changing stops taking frames at the first frame of one more, as at a
+ * used-up metadata budget, instead of growing RAM for the rest of the capture.
+ */
+export const CAPTURE_MAX_STREAMS = 1024;
+
 /** The open frames.jsonl: appends and a close (a node FileHandle by default). */
 export interface CaptureLogFile {
   appendFile(text: string): Promise<void>;
@@ -285,6 +292,8 @@ export interface CaptureRingOptions {
    * that stalls cannot grow RAM use for the rest of the capture.
    */
   metadataBudget?: number;
+  /** How many picture formats (streams) the capture takes (default CAPTURE_MAX_STREAMS); tests make it small. */
+  maxStreams?: number;
   /**
    * Called after each frame's file is written, before its ring bytes are released (LBA-REQ-110 TDMS), with the
    * header of the frame's stream (LBA-REQ-111). `bytes` is a view of the ring and is only valid during the call; an
@@ -384,6 +393,7 @@ export class CaptureRing {
   private readonly openLog: (file: string) => Promise<CaptureLogFile>;
   private readonly onError?: (error: Error) => void;
   private readonly metadataBudget: number;
+  private readonly maxStreams: number;
   private readonly onFrameWritten?: (packet: CaptureShortPacket, bytes: Uint8Array, stream: CaptureStreamHeader) => void;
   private readonly onBacklogChange?: () => void;
   private head = 0;
@@ -433,6 +443,7 @@ export class CaptureRing {
     this.openLog = options.openLog ?? ((file) => fsp.open(file, 'w'));
     this.onError = options.onError;
     this.metadataBudget = options.metadataBudget ?? captureMetadataBudget(capacityBytes);
+    this.maxStreams = options.maxStreams ?? CAPTURE_MAX_STREAMS;
     this.onFrameWritten = options.onFrameWritten;
     this.onBacklogChange = options.onBacklogChange;
   }
@@ -557,10 +568,18 @@ export class CaptureRing {
 
   private publish(format: PngFrameFormat): void {
     const { ticks, epochMs } = this.clock.now();
-    const frameIndex = this.nextIndex;
-    this.nextIndex += 1;
     const key = `${format.width}x${format.height}/${format.bitDepth}/${format.colourType}/${format.interlace}`;
     let stream = this.streamOfFormat.get(key);
+    if (stream === undefined && this.streams.length >= this.maxStreams) {
+      // Not taken: its bytes leave the ring, as a deferred frame's do, and the frames before it still reach the drive.
+      this.head = this.frameStart;
+      this.frameBytes = 0;
+      this.dropping = false;
+      this.stopIntake(new Error(`frame ${this.nextIndex} is ${format.width}x${format.height} in a new picture format, and a capture takes at most ${this.maxStreams} formats, each kept in RAM until Stop`));
+      return;
+    }
+    const frameIndex = this.nextIndex;
+    this.nextIndex += 1;
     if (stream === undefined) {
       stream = this.streams.length;
       this.streamOfFormat.set(key, stream);

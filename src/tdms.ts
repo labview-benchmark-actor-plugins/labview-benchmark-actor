@@ -40,6 +40,12 @@ export const TDMS_TEXT_CHUNK_BYTES = 64 * 1024;
  * journal neither blocks the extension host nor outlives the deadline.
  */
 export const TDMS_REPLAY_BATCH = 1024;
+/**
+ * The longest journal record recovery takes, well above the longest the writer emits (a frame whose split path is as
+ * long as any platform allows): replay stops at a longer one, or at a tail that grows past it without a newline, as at
+ * a line that is not a record, so a damaged journal cannot hold the extension host's RAM while Stop recovers it.
+ */
+export const TDMS_JOURNAL_MAX_RECORD_BYTES = 1024 * 1024;
 const TDMS_TOC = (1 << 1) | (1 << 2) | (1 << 3);
 const TDMS_TOC_METADATA_ONLY = (1 << 1) | (1 << 2);
 const TDMS_VERSION = 4712;
@@ -308,16 +314,25 @@ const isSplitEntry = (value: unknown): value is TdmsSplitEntry => {
 
 /**
  * A parsed journal line as the record the writer wrote, or undefined when it is not one: replay stops there, as at a
- * line that is not whole, so a damaged line never puts a frame or split into index.json with a missing field.
+ * line that is not whole, so a damaged line never puts a frame or split into index.json with a missing field. A record
+ * holds exactly one kind, Frame or Split, and only the fields of its kind are returned.
  */
 function journalRecordOf(value: unknown): TdmsJournalRecord | undefined {
   const record = fieldsOf(value);
-  if (record && fieldsOf(record.Frame)) {
-    return isFrameEntry(record.Frame) && isCount(record.SplitLength) && isCount(record.IndexLength) ? (record as unknown as TdmsJournalRecord) : undefined;
+  if (!record || ('Frame' in record) === ('Split' in record)) return undefined;
+  if ('Frame' in record) {
+    const { Frame, SplitLength, IndexLength } = record;
+    return isFrameEntry(Frame) && isCount(SplitLength) && isCount(IndexLength) ? { Frame, SplitLength, IndexLength } : undefined;
   }
-  if (record && fieldsOf(record.Split)) return isSplitEntry(record.Split) ? (record as unknown as TdmsJournalRecord) : undefined;
-  return undefined;
+  const { Split } = record;
+  return isSplitEntry(Split) ? { Split } : undefined;
 }
+
+/**
+ * LBA-REQ-110: a close failure as Stop names it, with its series folder: when it is the reason TDMS stopped, the
+ * summary line names the stream, and only that series' failure is left out of the lines after it.
+ */
+export const tdmsCloseFailureReason = (failure: { dir: string; error: string }): string => `${failure.error} in ${failure.dir}`;
 
 /** One stream's series, as its index.json holds it (LBA-REQ-111). The capture bounds are null for a series without frames. */
 export interface TdmsStreamResult {
@@ -362,19 +377,41 @@ export class TdmsVerifyError extends Error {
 const notOwnFolder = (dir: string): TdmsVerifyError =>
   new TdmsVerifyError(`${dir} is not a folder of its own (a symbolic link, a junction or a file), so TDMS neither writes nor recovers a series there`);
 
+/** A folder of its own as lstat saw it when it was made: a folder put at its name since has another identity. */
+export interface OwnFolder {
+  readonly dir: string;
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
 /**
  * LBA-REQ-110: creates `dir` (and any missing parent) and checks with lstat that it is a folder of its own. mkdir
  * accepts a symbolic link or junction to a folder already at the name, through which a series would be written, and
- * recovered, outside the run; such a link, or a file, is a TdmsVerifyError.
+ * recovered, outside the run; such a link, or a file, is a TdmsVerifyError. Returns the folder's identity, for
+ * checkSameFolderSync.
  */
-export function makeOwnFolderSync(dir: string): void {
+export function makeOwnFolderSync(dir: string): OwnFolder {
   try {
     mkdirSync(dir, { recursive: true });
   } catch (error) {
     // A file at the name fails mkdir with EEXIST; the check below names it as it names a link.
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }
-  if (!lstatSync(dir).isDirectory()) throw notOwnFolder(dir);
+  const stats = lstatSync(dir, { bigint: true });
+  if (!stats.isDirectory()) throw notOwnFolder(dir);
+  return { dir, dev: stats.dev, ino: stats.ino };
+}
+
+/**
+ * LBA-REQ-110: checks with lstat that `folder` is still the folder makeOwnFolderSync made. A folder moved away and
+ * replaced, or a link or junction put at its name or at a parent's, has another identity: a TdmsVerifyError, so no
+ * file is created, published or removed through it. A missing one throws ENOENT.
+ */
+export function checkSameFolderSync(folder: OwnFolder): void {
+  const stats = lstatSync(folder.dir, { bigint: true });
+  if (!stats.isDirectory() || stats.dev !== folder.dev || stats.ino !== folder.ino) {
+    throw new TdmsVerifyError(`${folder.dir} is no longer the folder TDMS made (it was moved, or another folder, a link or a junction is at its name or a parent's), so TDMS creates, publishes and removes nothing more there`);
+  }
 }
 
 /**
@@ -426,6 +463,11 @@ export interface TdmsSeriesOptions {
   pace?: () => boolean | void;
   /** Bytes per write and read-back chunk (TDMS_IO_CHUNK_BYTES); tests make it small. */
   ioChunkBytes?: number;
+  /**
+   * LBA-REQ-110: the folder `dir` is made in (the worker's tdms folder), checked before and after `dir` is made, so a
+   * series folder is never made through a tdms folder replaced since it was checked.
+   */
+  parent?: OwnFolder;
 }
 
 interface OpenSplit {
@@ -472,6 +514,8 @@ export class TdmsSeriesWriter {
   closeFailure: string | undefined;
   private readonly frames: TdmsFrameEntry[] = [];
   private readonly splits: TdmsSplitEntry[] = [];
+  /** The series folder as it was made: each file is created, published and removed only while it is still this one. */
+  private readonly folder: OwnFolder;
 
   constructor(readonly dir: string, options: TdmsSeriesOptions = {}) {
     this.capBytes = options.capBytes ?? TDMS_SPLIT_CAP_BYTES;
@@ -488,7 +532,9 @@ export class TdmsSeriesWriter {
         index: Buffer.concat([tdmsLeadIn('TDSh', metadata.length, 0), metadata]),
       };
     }
-    makeOwnFolderSync(dir);
+    if (options.parent) checkSameFolderSync(options.parent);
+    this.folder = makeOwnFolderSync(dir);
+    if (options.parent) checkSameFolderSync(options.parent);
   }
 
   /** Decodes, packs and appends one PNG frame as its own segment. */
@@ -597,7 +643,7 @@ export class TdmsSeriesWriter {
         this.journalFd = undefined;
         try {
           this.io.close(fd);
-          rmSync(path.join(this.dir, TDMS_JOURNAL_FILE), { force: true });
+          this.removeOwn(path.join(this.dir, TDMS_JOURNAL_FILE));
         } catch {
           /* it holds no whole line, so recovery replays nothing from it */
         }
@@ -610,7 +656,7 @@ export class TdmsSeriesWriter {
     const manifest: TdmsSeriesManifest = { NorthStarPath: '', Frames: this.frames, Splits: this.splits, Hits: [] };
     let unwritten: unknown;
     try {
-      writeManifestSync(this.dir, manifest);
+      writeManifestSync(this.dir, manifest, () => checkSameFolderSync(this.folder));
     } catch (error) {
       unwritten = error;
     }
@@ -620,7 +666,7 @@ export class TdmsSeriesWriter {
       try {
         this.io.close(fd);
         // Without index.json, the journal is what recovery reads: it stays.
-        if (unwritten === undefined) rmSync(path.join(this.dir, TDMS_JOURNAL_FILE), { force: true });
+        if (unwritten === undefined) this.removeOwn(path.join(this.dir, TDMS_JOURNAL_FILE));
       } catch {
         /* recovery reads index.json before any journal */
       }
@@ -677,14 +723,37 @@ export class TdmsSeriesWriter {
     this.journaled = true;
   }
 
-  /** Creates `file` exclusively (TdmsFileIo.open); a name already taken (EEXIST) is kept for finish. */
+  /**
+   * Creates `file` exclusively (TdmsFileIo.open) while the series folder is still the one made, checked before and
+   * after the open: one replaced meanwhile gets nothing written, and its file is closed. A name already taken (EEXIST)
+   * is kept for finish.
+   */
   private create(file: string): number {
+    checkSameFolderSync(this.folder);
+    let fd: number;
     try {
-      return this.io.open(file);
+      fd = this.io.open(file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') this.taken ??= path.basename(file);
       throw error;
     }
+    try {
+      checkSameFolderSync(this.folder);
+    } catch (error) {
+      try {
+        this.io.close(fd);
+      } catch {
+        /* the folder's change is the reason reported */
+      }
+      throw error;
+    }
+    return fd;
+  }
+
+  /** Removes `file` from the series folder while it is still the one made: through another folder, nothing goes. */
+  private removeOwn(file: string): void {
+    checkSameFolderSync(this.folder);
+    rmSync(file, { force: true });
   }
 
   /** Reads the segment's pixels back from the drive, a chunk at a time, and checks them against the pixels written. */
@@ -749,8 +818,8 @@ export class TdmsSeriesWriter {
       const name = path.basename(file);
       attempt(`closing ${name}`, () => this.io.close(fd));
       if (indexFd !== undefined) attempt(`closing ${name}_index`, () => this.io.close(indexFd as number));
-      attempt(`removing ${name}`, () => rmSync(file, { force: true }));
-      if (indexFd !== undefined) attempt(`removing ${name}_index`, () => rmSync(`${file}_index`, { force: true }));
+      attempt(`removing ${name}`, () => this.removeOwn(file));
+      if (indexFd !== undefined) attempt(`removing ${name}_index`, () => this.removeOwn(`${file}_index`));
       if (failed.length > 0 && error instanceof Error) error.message += `; cleaning up the split also failed (${failed.join('; ')})`;
       throw error;
     }
@@ -795,8 +864,8 @@ export class TdmsSeriesWriter {
       for (let i = this.frames.length - 1; i >= 0 && this.frames[i].SplitPath === split.path; i -= 1) this.frames.pop();
       this.splitCount -= 1;
       try {
-        rmSync(split.path, { force: true });
-        rmSync(`${split.path}_index`, { force: true });
+        this.removeOwn(split.path);
+        this.removeOwn(`${split.path}_index`);
       } catch {
         /* it is out of index.json either way; a file left at its name makes the next split's exclusive open fail */
       }
@@ -830,21 +899,27 @@ const manifestTempPath = (dir: string): string => path.join(dir, `${TDMS_MANIFES
  * Writes index.json as a whole and never through what is at its name: the manifest goes to a file created in `dir`
  * (exclusively, so not through a link), synced, and renamed over index.json, so an index.json that is a hard or
  * symbolic link is replaced, and the file it names is not written. A failure leaves index.json as it was and removes
- * the temporary file.
+ * the temporary file. `check` is called before the temporary file is created, after it is opened, before the rename
+ * and before a removal, and throws to stop there.
  */
-function writeManifestSync(dir: string, manifest: TdmsSeriesManifest): void {
+function writeManifestSync(dir: string, manifest: TdmsSeriesManifest, check: () => void = () => undefined): void {
+  check();
   const temp = manifestTempPath(dir);
   const fd = openSync(temp, 'wx');
   try {
     try {
+      check();
       writeFileSync(fd, manifestText(manifest));
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
+    check();
     renameSync(temp, path.join(dir, TDMS_MANIFEST_FILE));
   } catch (error) {
     try {
+      // Through a folder that is no longer the series', even the temporary file is left where it is.
+      check();
       rmSync(temp, { force: true });
     } catch {
       /* index.json is unchanged; only the temporary file is left */
@@ -906,14 +981,18 @@ async function readOwnText(file: string, stop: () => void): Promise<string | und
 }
 
 /**
- * Whether `manifest` names only the series' own files in `dir`: each split entry's path is a split name the writer
- * gives directly in `dir` (an index.json copied from another series' folder names that folder's files), and each
- * frame lies in a split it lists (its SplitPath is that entry's, and its bytes end within the split's ByteSize). The
- * writer and recovery only publish such entries, each path joined to the series folder, and a split left out takes its
- * frames with it.
+ * Whether `manifest` names only the series' own files in `dir`: each split entry's path is exactly the path the writer
+ * and recovery give a split, a split name joined to `dir` (an index.json copied from another series' folder names that
+ * folder's files, and a path through other folders, `..` included, may not be where Stop opens it), and each frame lies
+ * in a split it lists (its SplitPath is that entry's, and its bytes end within the split's ByteSize). A split left out
+ * takes its frames with it.
  */
 function inOwnSplits(manifest: TdmsSeriesManifest, dir: string): boolean {
-  if (!manifest.Splits.every((split) => SPLIT_NAME.test(path.relative(dir, split.SplitPath)))) return false;
+  const generated = (splitPath: string): boolean => {
+    const name = path.basename(splitPath);
+    return SPLIT_NAME.test(name) && splitPath === path.join(dir, name);
+  };
+  if (!manifest.Splits.every((split) => generated(split.SplitPath))) return false;
   const sizes = new Map(manifest.Splits.map((split) => [split.SplitPath, split.ByteSize]));
   return manifest.Frames.every((frame) => {
     const size = sizes.get(frame.SplitPath);
@@ -1111,18 +1190,24 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     return true;
   };
   // Each line is replayed as the chunk that ends it is read, so a day-long journal is never held whole; a line is cut
-  // at its newline byte, which no UTF-8 sequence holds, and a last line without one is torn and not replayed.
+  // at its newline byte, which no UTF-8 sequence holds, and a last line without one is torn and not replayed. A line
+  // longer than TDMS_JOURNAL_MAX_RECORD_BYTES, whole or not, ends replay before it is held.
   const pending: Buffer[] = [];
+  let pendingBytes = 0;
   const journal = await readOwnFile(path.join(dir, TDMS_JOURNAL_FILE), stop, async (chunk) => {
     let start = 0;
     for (let newline = chunk.indexOf(0x0a); newline !== -1; newline = chunk.indexOf(0x0a, start)) {
+      if (pendingBytes + newline - start > TDMS_JOURNAL_MAX_RECORD_BYTES) return false;
       pending.push(chunk.subarray(start, newline));
       const line = Buffer.concat(pending).toString('utf8');
       pending.length = 0;
+      pendingBytes = 0;
       // Replay, and the reading of the journal, end at the first line that is not a record.
       if (!(await replay(line))) return false;
       start = newline + 1;
     }
+    pendingBytes += chunk.length - start;
+    if (pendingBytes > TDMS_JOURNAL_MAX_RECORD_BYTES) return false;
     pending.push(chunk.subarray(start));
     return true;
   });
@@ -1135,8 +1220,20 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     throw new TdmsVerifyError(`${TDMS_MANIFEST_FILE} is not one this series published (not whole, not its own, or naming files outside its folder) and there is no ${TDMS_JOURNAL_FILE} to recover the series from, so it is left as it is`);
   }
   const splits: TdmsSplitEntry[] = [];
+  // Each split's frames, and where its last frame ends, are gathered once after replay, so checking a split costs only
+  // its own frames, not the whole capture's.
+  const framesOf = new Map<string, TdmsFrameEntry[]>();
+  const framesEnd = new Map<string, number>();
+  for (const frame of frames) {
+    const own = framesOf.get(frame.SplitPath);
+    if (own) own.push(frame);
+    else framesOf.set(frame.SplitPath, [frame]);
+    framesEnd.set(frame.SplitPath, Math.max(framesEnd.get(frame.SplitPath) ?? 0, frame.AbsoluteByteOffset + frame.ByteLength));
+  }
+  // A split left out takes its frames with it; they are dropped together once every split is checked.
+  const leftOut = new Set<string>();
   const leaveOut = (name: string): void => {
-    frames = frames.filter((frame) => frame.SplitPath !== name);
+    leftOut.add(name);
   };
   // Only files in `dir` are touched and published, whatever folder the journal names.
   const local = (name: string): string => path.join(dir, name);
@@ -1160,7 +1257,7 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     // A split closed with no frame journaled has no index length to check against, and one whose journaled size ends
     // before a frame journaled in it would publish a frame outside its split (an index.json no reader takes): either is
     // left out with its frames.
-    const whole = frames.every((frame) => frame.SplitPath !== split.SplitPath || frame.AbsoluteByteOffset + frame.ByteLength <= split.ByteSize)
+    const whole = (framesEnd.get(split.SplitPath) ?? 0) <= split.ByteSize
       && (await ownSizeOrMissing(file)) === split.ByteSize && (await ownSizeOrMissing(`${file}_index`)) === indexLength;
     if (whole) splits.push(split);
     else leaveOut(split.SplitPath);
@@ -1176,7 +1273,7 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
       handles.push(index.handle);
       // A split shorter than journaled fails its read-back below; the index is not read back, so its size is checked.
       if (index.size < lengths.indexLength) throw new TdmsVerifyError(`${name}_index is shorter than its journaled frames`);
-      const own = frames.filter((frame) => frame.SplitPath === name);
+      const own = framesOf.get(name) ?? [];
       // The same check as the writer's read-back: a split number taken again before its new file journaled a
       // frame can be as long as the old one, with other pixels.
       const { sha256Hex, framesMatch } = await readBackSplit(split.handle, name, lengths.length, own, stop);
@@ -1199,6 +1296,7 @@ export async function recoverTdmsSeries(dir: string, aborted: () => boolean = ()
     }
   }
   splits.sort((a, b) => (a.SplitPath < b.SplitPath ? -1 : 1));
+  if (leftOut.size > 0) frames = frames.filter((frame) => !leftOut.has(frame.SplitPath));
   const manifest: TdmsSeriesManifest = {
     NorthStarPath: '',
     Frames: frames.map((frame) => ({ ...frame, SplitPath: local(frame.SplitPath) })),
