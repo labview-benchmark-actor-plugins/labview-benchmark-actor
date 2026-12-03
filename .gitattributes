@@ -83,3 +83,6 @@ experiments/mprr-ring/contract/mprr-shared-contract.v1.json -text
 test/fixtures/tdms/** -text
 # The public DETT trace (#20) is an MS-NRBF stream; the dett-timing selftest checks its SHA-256.
 experiments/dett-timing/fixtures/*.det binary
+
+# The Windows Sandbox step launcher is a batch file: cmd.exe mis-reads labels in an LF batch file, so it keeps CRLF.
+reviewer-workstation/windows-sandbox/in-sandbox/*.cmd text eol=crlf

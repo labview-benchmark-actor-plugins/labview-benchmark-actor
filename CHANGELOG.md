@@ -10,6 +10,15 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 
 - A Windows host running Hyper-V can run the WIN-plane validate, release-stage, verdict and quorum steps
   against a reviewer guest with the PowerShell driver in `reviewer-workstation/hyperv/` (#124, ADR-0094).
+- A Windows 11 host with Windows Sandbox can act as the WIN release review station without a reviewer VM
+  (ADR-0096). The PowerShell drivers in `reviewer-workstation/windows-sandbox/` run the loopback probe, WIN-plane
+  validate, release stage, key generation, signing (visual verdict and quorum), the reviewer exercise suites and
+  the stage-6 measurement, each in a fresh Sandbox with networking disabled. All repository code runs inside the
+  Sandbox, the WIN closed loop runs over 127.0.0.1 inside it, and the exact-version keys stay in an owner-only host
+  folder mapped read-only into the signing run. Runs queue on the host-wide Sandbox mutex. The new
+  `windows-sandbox-driver` gate checks the drivers against a fake `wsb` client (#21). The signing run signs only
+  the decision the reviewer asked for: a signed decision that differs from `-Verdict` is refused, and a signed
+  `changes` or `fail` verdict stops the run with exit 5 before any quorum sign-off.
 - Captures record NVIDIA GPU samples: one `nvidia-smi` query per sampling tick, timed by its `timestamp`
   column, with each GPU's index and name. Without nvidia-smi the series is marked unavailable with the reason,
   never zeros. `capture.json` keeps older captures loadable, `get_benchmark_series` returns the series for a
@@ -192,6 +201,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 
 ### Changed
 
+- The release runbook and procedure name the Windows Sandbox station, dispatch the corroboration grid on
+  `release/X.Y.Z` and accept it only when its head is the candidate, and state that an `ext-v*` tag push starts
+  `extension-release.yml` (it re-validates and creates nothing). The stale "authorized bypass token" text is
+  replaced by the live rule: the operator approves every LBA deployment, the `marketplace` environment approval
+  is his alone, and the agent never calls `pending_deployments` (#21).
 - A click, drag or double-click on the frame correlator timeline only moves the reference line. It no longer
   places a marker, so stray clicks and double-click twins are not written; markers are added with
   **Add marker** (LBA-REQ-114, #10).
