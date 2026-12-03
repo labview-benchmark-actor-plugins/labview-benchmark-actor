@@ -3725,7 +3725,8 @@ progressively.
     release number. Capture Desktop takes the same option, and its rate stays one frame every
     `desktopCaptureIntervalSeconds`.
   - On GNOME Wayland the recorder takes a whole frame rate, so it records at the maximum rounded up (13 for
-    12.5, 2 for 1.3). GNOME records only when the screen changes, so a recording can be slower than the
+    12.5, 2 for 1.3); its rate is a signed 32-bit integer, so a maximum past 2,147,483,647 asks the recorder
+    for 2,147,483,647, while the selection below and the capture's metadata keep the configured maximum. GNOME records only when the screen changes, so a recording can be slower than the
     maximum or have gaps. Stop selects the recording's frames and never resamples them: it keeps the first
     frame in each 1/maximum slot of the recording's own timestamps, with the slots centred on multiples of
     1/maximum (`select` on `round(t*<maximum>)`, so a recording at the maximum keeps every frame even when

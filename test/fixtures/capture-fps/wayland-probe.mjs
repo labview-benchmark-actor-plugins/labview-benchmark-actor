@@ -3,24 +3,26 @@
 // ffprobe's frame times. Writes wayland-probe.json beside this file, or to the path given as the first argument.
 //   npm run compile && node test/fixtures/capture-fps/wayland-probe.mjs [out.json]
 // FFMPEG_BIN names a folder holding ffmpeg and ffprobe; without it, on Windows, the gyan.dev release build is
-// downloaded into LBA_PROBE_DIR (default: <tmp>/lba-wayland-probe).
+// downloaded into LBA_PROBE_DIR (default: <tmp>/lba-wayland-probe). Relative paths are taken from the working directory
+// the probe starts in.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const platform = require(join(here, '..', '..', '..', 'out', 'capturePlatform.js'));
 const host = require(join(here, '..', '..', '..', 'out', 'captureHost.js'));
-const root = process.env.LBA_PROBE_DIR ?? join(tmpdir(), 'lba-wayland-probe');
-const outFile = process.argv[2] ?? join(here, 'wayland-probe.json');
+// Extraction runs in each case's folder, so every path the probe hands ffmpeg is made absolute against where it started.
+const root = resolve(process.env.LBA_PROBE_DIR ?? join(tmpdir(), 'lba-wayland-probe'));
+const outFile = resolve(process.argv[2] ?? join(here, 'wayland-probe.json'));
 mkdirSync(root, { recursive: true });
 
-let bin = process.env.FFMPEG_BIN;
+let bin = process.env.FFMPEG_BIN ? resolve(process.env.FFMPEG_BIN) : undefined;
 if (!bin) {
   if (process.platform !== 'win32') throw new Error('set FFMPEG_BIN to a folder holding ffmpeg and ffprobe');
   const zip = join(root, 'ffmpeg.zip');
