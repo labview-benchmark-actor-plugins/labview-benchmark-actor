@@ -100,6 +100,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   A `tdms` or stream folder replaced since TDMS made it gets no file, `index.json` or removal through it, a
   rebuild stops at a journal line of both kinds or over 1 MiB and does not take a split path through `..`,
   and a close failure that stops TDMS names its folder.
+  TDMS checks the `tdms` folder as well as the stream folder before each file it creates, publishes or
+  removes, so a `tdms` folder replaced by a junction to itself is refused, and a stream folder that already
+  holds an `index.json` gets no frame (`TDMS_VERIFY`). A rebuild uses the journal whenever there is one, even
+  beside a whole `index.json`, fails on a folder at `index.json` before it changes anything, and checks the
+  stream folder and the `tdms` folder again before each change, leaving everything as it is once either was
+  replaced (`TDMS_VERIFY`). A rollover whose close fails names its folder, and a finish that fails a check
+  is reported as `TDMS_VERIFY`, not `TDMS_FINISH`.
   `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's
@@ -154,6 +161,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 - An ffmpeg that takes more than 5 seconds to answer `-version`, as a freshly installed one can the first time
   it starts while it is scanned, is no longer reported missing: the check that ffmpeg can start now counts a
   probe that timed out as started.
+- The T-110 test design no longer overflows its wiki test page, which holds at most 16 KiB: it moved to
+  `docs/testing/tdms-capture-test-design.md`, published as its own wiki page, and the T-110 row of the test
+  plan names both test scripts and links it (#13).
 
 ## [1.6.7] - 2026-11-23
 

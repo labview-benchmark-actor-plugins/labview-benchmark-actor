@@ -150,6 +150,7 @@ interface FinishReply {
   unpublished?: TdmsUnpublished[];
   closeFailures?: TdmsCloseFailure[];
   error?: string;
+  code?: string;
 }
 
 export class CaptureTdmsSink {
@@ -329,7 +330,8 @@ export class CaptureTdmsSink {
     this.dropInFlight();
     if (reply.error && this.summary.stopped === null) {
       this.summary.stopped = reply.error;
-      this.summary.stoppedCode = 'TDMS_FINISH';
+      // A check that failed while finishing (a folder replaced, say) keeps its code; any other failure is TDMS_FINISH.
+      this.summary.stoppedCode = reply.code === 'TDMS_VERIFY' ? 'TDMS_VERIFY' : 'TDMS_FINISH';
     }
     // A worker stuck on its drive may not end when told to: its shutdown gets what is left of the worker's time, and
     // Stop does not wait for it beyond that.
@@ -385,7 +387,7 @@ export class CaptureTdmsSink {
   private receive(message: TdmsResponse): void {
     if (this.closed) return;
     if (message.type === 'finished') {
-      this.settleFinish?.({ streams: message.streams, unpublished: message.unpublished, closeFailures: message.closeFailures, error: message.error });
+      this.settleFinish?.({ streams: message.streams, unpublished: message.unpublished, closeFailures: message.closeFailures, error: message.error, code: message.code });
       return;
     }
     this.inFlight -= 1;

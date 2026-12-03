@@ -60,6 +60,8 @@ export type TdmsResponse =
     unpublished: TdmsUnpublished[];
     closeFailures: TdmsCloseFailure[];
     error?: string;
+    /** TDMS_VERIFY when `error` is a check that failed (a folder replaced, say); else none, an unclassified finish failure. */
+    code?: string;
   };
 
 /** A series whose index.json could not be written: its journal stays in `dir` for recovery. */
@@ -119,7 +121,8 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
       const streams: TdmsStreamResult[] = [];
       const unpublished: TdmsUnpublished[] = [];
       const closeFailures: TdmsCloseFailure[] = [];
-      let error = stopped?.error;
+      // The first failure, with its code: a check that failed while publishing stays TDMS_VERIFY in tdms.json.
+      let first = stopped;
       // Streams are reported by number: a stream whose first frames were deferred can open its series after a later one.
       for (const writer of [...series.values()].sort((a, b) => (a.stream as TdmsStreamInfo).stream - (b.stream as TdmsStreamInfo).stream)) {
         try {
@@ -127,19 +130,20 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
           streams.push(tdmsStreamResult(writer.stream as TdmsStreamInfo, writer.dir, writer.finish()));
         } catch (finishError) {
           // Listed even when TDMS had already stopped, so the folders whose journals still need recovery are named.
-          const failure = describe(finishError).error;
-          unpublished.push({ dir: writer.dir, error: failure });
-          error ??= failure;
+          const failure = describe(finishError);
+          unpublished.push({ dir: writer.dir, error: failure.error });
+          first ??= failure;
         }
         if (writer.closeFailure !== undefined) {
           const failure = { dir: writer.dir, error: writer.closeFailure };
           closeFailures.push(failure);
           // With its folder: another stream's split of the same number can fail to close with the same text.
-          error ??= tdmsCloseFailureReason(failure);
+          first ??= { error: tdmsCloseFailureReason(failure) };
         }
       }
       const total = (key: 'frames' | 'splits' | 'bytes'): number => streams.reduce((sum, stream) => sum + stream[key], 0);
-      post({ type: 'finished', frames: total('frames'), splits: total('splits'), bytes: total('bytes'), streams, unpublished, closeFailures, ...(error === undefined ? {} : { error }) });
+      const failed = first === undefined ? {} : { error: first.error, ...(first.code === 'TDMS_VERIFY' ? { code: first.code } : {}) };
+      post({ type: 'finished', frames: total('frames'), splits: total('splits'), bytes: total('bytes'), streams, unpublished, closeFailures, ...failed });
       return;
     }
     if (!stopped) {
