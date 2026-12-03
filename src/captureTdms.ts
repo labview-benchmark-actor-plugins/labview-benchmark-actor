@@ -286,7 +286,14 @@ export class CaptureTdmsSink {
         resolve(value);
       };
       if (this.workerGone) this.settleFinish({});
-      else this.backend.post({ type: 'finish' });
+      else {
+        // A post that throws is a finish that failed: the worker is still shut down and tdms.json still written.
+        try {
+          this.backend.post({ type: 'finish' });
+        } catch (error) {
+          this.settleFinish({ error: `the TDMS worker could not be told to finish: ${error instanceof Error ? error.message : String(error)}` });
+        }
+      }
     });
     this.settleFinish = undefined;
     this.closed = true;
@@ -385,19 +392,23 @@ export class CaptureTdmsSink {
    * worker is gone, else only an index.json already written. Takes no longer than the finish timeout; a series that
    * cannot be read is left out, and one with no folder had no frame written. A series whose recovery fails is listed
    * in `unpublished` with its folder and why, its journal kept; one with no folder, or whose recovery the deadline
-   * stopped, is not. Once the time is up no other stream is started and recovery stops before its next read or change
-   * on the drive.
+   * stopped, is not. Once the time is up no other stream is started, and recovery, or a read of index.json, stops
+   * before its next read or change on the drive.
    */
   private async salvage(recover: boolean): Promise<{ streams: TdmsStreamResult[]; unpublished: TdmsUnpublished[] }> {
     const found: TdmsStreamResult[] = [];
     const failed: TdmsUnpublished[] = [];
     let aborted = false;
+    // Once the time is up, a read of index.json in progress ends before its next step on the drive.
+    const stop = (): void => {
+      if (aborted) throw new Error('salvage stopped');
+    };
     const work = (async () => {
       for (const info of [...this.posted.values()].sort((a, b) => a.stream - b.stream)) {
         if (aborted) return;
         const dir = path.join(this.dir, tdmsStreamDirName(info));
         try {
-          const manifest = recover ? await recoverTdmsSeries(dir, () => aborted) : await readTdmsManifest(dir);
+          const manifest = recover ? await recoverTdmsSeries(dir, () => aborted) : await readTdmsManifest(dir, stop);
           if (manifest && !aborted) found.push(tdmsStreamResult(info, dir, manifest));
         } catch (error) {
           // Left out: its frames count as not written. A recovery the deadline stopped fails after the list is returned.
