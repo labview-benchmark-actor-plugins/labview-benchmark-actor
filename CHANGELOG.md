@@ -155,6 +155,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   removes markers from the latest or a picked capture, with the exact twins that 1.6.7 wrote already
   selected, and removes nothing if the markers changed while the pick was open. The MCP tool `remove_capture_marker` lets an agent remove one marker by `id` or `markerIndex`.
   Export Clip uses the markers that are left (LBA-REQ-115, #10).
+- A capture whose recorder exits or stops sending frames is reported while it runs. When ffmpeg (or the GNOME
+  Shell recorder) exits before Stop, a warning and the Output channel name its exit code or signal, the frames
+  taken and the time of the last one, with the last lines of its stderr; it is not restarted, and Stop keeps the
+  frames it sent. When ffmpeg sends no frame for longer than 5 s, or 10 frame periods when that is longer, a
+  warning says the capture stalled, and the Output channel says when frames come back. `capture-status.json`
+  carries a `frameSource` object with the state (`running`, `stalled` or `stopped`), the frame count,
+  `lastFrameAt`, the reason and the exit, rewritten at most once a second while capturing. On GNOME Wayland the
+  frames are only extracted at Stop, so only an exit is reported (LBA-REQ-116, #17).
 - A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
   `System-Requirements-Specification`), holds what the system around the extension shall do: capture storage
   on the operator's drive and its checks, frames in RAM before the drive, RAM admission, the capture never
@@ -167,6 +175,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 - A click, drag or double-click on the frame correlator timeline only moves the reference line. It no longer
   places a marker, so stray clicks and double-click twins are not written; markers are added with
   **Add marker** (LBA-REQ-114, #10).
+- An ffmpeg that exits during a capture no longer fails Stop: it is reported when it exits, and Stop assembles
+  the frames it sent. An ffmpeg that fails after Stop asks it to quit still fails Stop (LBA-REQ-116, #17).
 
 ### Fixed
 

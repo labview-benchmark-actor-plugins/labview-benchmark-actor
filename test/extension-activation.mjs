@@ -1962,6 +1962,128 @@ try {
         delete configStore.labviewPath;
       }
 
+      // LBA-REQ-116 (#17): a frame source that stalls or exits during a capture is told once, in a warning, the Output
+      // and capture-status.json; Stop keeps the frames it sent, and no watch timer is left running.
+      {
+        const watchMod = require(join(repoRoot, 'out', 'frameSourceWatch.js'));
+        const RealWatch = watchMod.FrameSourceWatch;
+        const watches = [];
+        let shortStallMs = 60;
+        // The threshold and the tick are shortened here; the threshold the extension asked for is kept to check.
+        watchMod.FrameSourceWatch = class extends RealWatch {
+          constructor(options) {
+            super({ ...options, stallMs: options.stallMs === null ? null : shortStallMs, tickMs: 15 });
+            this.asked = options.stallMs;
+            watches.push(this);
+          }
+        };
+        const stopCommand = registered.find((command) => command.id === 'labviewBenchmarkActor.stopCapture');
+        const statusOf = (dir) => JSON.parse(readFileSync(join(dir, 'capture-status.json'), 'utf8'));
+        const until = async (condition) => {
+          for (let waited = 0; !condition() && waited < 5000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
+        };
+        const sourceWarnings = (from) => warnMessages.slice(from).filter((message) => /^The capture('s frame source stopped| has had no frame)/.test(message));
+        const sourceLines = (from) => outputLines.slice(from).filter((line) => line.startsWith('capture frame source'));
+        const sent = [png(13, 16), png(14, 16)];
+        try {
+          // ffmpeg sends nothing for longer than the threshold: one warning however long that lasts, and the status says so.
+          const warningsBefore = warnMessages.length;
+          const linesBefore = outputLines.length;
+          const errorsBefore = errorMessages.length;
+          pipeExit = { code: 0, stderr: [Buffer.from('[gdigrab @ 0x3] Failed to capture image (error 6)\n')], ignoresQuit: true };
+          const spawnsBefore = spawnCalls.length;
+          const dir = await capture(reads(Buffer.concat(sent), 9), { stop: false });
+          const recorder = spawnCalls.slice(spawnsBefore).find((call) => call.args?.includes('gdigrab'));
+          const watch = watches.at(-1);
+          assert(watch.asked === 600000 && watch.watching, `a capture of one frame every 60 s is stalled after ten frame periods, watched from the handover (got ${watch.asked})`);
+          await until(() => sourceWarnings(warningsBefore).length > 0);
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          const stalled = statusOf(dir);
+          assert(sourceWarnings(warningsBefore).length === 1
+            && sourceWarnings(warningsBefore)[0] === 'The capture has had no frame for more than 0.06 s, before any frame. It goes on, and the Output says when frames come back; Stop it to keep the frames taken so far.',
+          `a stall is warned of once, however many ticks it lasts (got ${JSON.stringify(warnMessages.slice(warningsBefore))})`);
+          assert(stalled.state === 'capturing' && stalled.frameSource?.state === 'stalled' && stalled.frameSource.frames === 0 && stalled.frameSource.lastFrameAt === null
+            && stalled.frameSource.stalls === 1 && stalled.frameSource.reason === 'no frame for more than 0.06 s' && stalled.runDir === dir,
+          `capture-status.json records the stall while capturing (got ${JSON.stringify(stalled)})`);
+          assert(JSON.stringify(sourceLines(linesBefore)) === JSON.stringify(['capture frame source stalled: no frame for more than 0.06 s, before any frame']),
+            `the Output says the source stalled, once (got ${JSON.stringify(sourceLines(linesBefore))})`);
+
+          // It then sends its two frames and dies of a signal: one warning, the Output names the signal and stderr, and the
+          // status keeps the frames, the last frame's time and the exit.
+          recorder.proc.kill('SIGSEGV');
+          await until(() => sourceWarnings(warningsBefore).length > 1 && statusOf(dir).frameSource?.state === 'stopped');
+          const exited = statusOf(dir).frameSource;
+          const taken = `ffmpeg exited with signal SIGSEGV during the capture, after 2 frame(s), the last at ${exited.lastFrameAt}`;
+          assert(exited.frames === 2 && exited.signal === 'SIGSEGV' && exited.exitCode === null && exited.stalls === 1
+            && exited.reason === 'ffmpeg exited with signal SIGSEGV during the capture' && exited.stderrTail === '[gdigrab @ 0x3] Failed to capture image (error 6)'
+            && Math.abs(Date.parse(exited.lastFrameAt) - Date.now()) < 5000 && !watch.watching,
+          `an exit during the capture is recorded with its frames, the last frame's time, the signal and stderr, and ends the watch (got ${JSON.stringify(exited)})`);
+          assert(sourceWarnings(warningsBefore)[1] === `The capture's frame source stopped: ${taken}. It is not restarted; Stop the capture to keep the frames taken so far.`
+            && sourceLines(linesBefore)[1] === `capture frame source stopped: ${taken}; it is not restarted. It said:\n[gdigrab @ 0x3] Failed to capture image (error 6)`,
+          `the exit is warned of and logged with its signal and stderr (got ${JSON.stringify([sourceWarnings(warningsBefore), sourceLines(linesBefore)])})`);
+
+          // Stop assembles the frames that were sent, instead of failing for an exit already reported, and says no more.
+          writeFileSync(join(dir, 'resources.jsonl'), `${JSON.stringify({ ms: Date.now(), cpuPct: 1, ramMb: 1, diskPct: 0, disks: [] })}\n`);
+          await stopCommand.handler();
+          const final = statusOf(dir);
+          assert(JSON.parse(readFileSync(join(dir, 'capture.json'), 'utf8')).frameCount === 2 && readFileSync(join(dir, 'frame-00002.png')).equals(sent[1])
+            && errorMessages.length === errorsBefore && final.state === 'stopped' && final.frameSource?.state === 'stopped' && final.frameSource.frames === 2
+            && final.frameSource.signal === 'SIGSEGV' && final.frameSource.lastFrameAt === exited.lastFrameAt,
+          `Stop keeps the frames sent before the exit and the stop beacon keeps the frame source (got ${JSON.stringify([final, errorMessages.slice(errorsBefore)])})`);
+          assert(sourceWarnings(warningsBefore).length === 2 && sourceLines(linesBefore).length === 2 && !watch.watching, 'Stop reports nothing more about the frame source');
+          pipeExit = { code: 0, stderr: [] };
+
+          // An ffmpeg that ends with an exit code when Stop asks fails Stop (LBA-REQ-109); its frame source did not stop
+          // during the capture, and the failed beacon counts the frames it sent at Stop.
+          shortStallMs = 600000;
+          const atStopWarnings = warnMessages.length;
+          const atStopLines = outputLines.length;
+          const atStopErrors = errorMessages.length;
+          pipeExit = { code: 1, stderr: [Buffer.from('[gdigrab @ 0x4] Failed to capture image (error 6)\n')] };
+          const atStop = await capture(reads(Buffer.concat(sent), 9));
+          pipeExit = { code: 0, stderr: [] };
+          const atStopStatus = statusOf(atStop);
+          assert(errorMessages.slice(atStopErrors).some((message) => /ffmpeg ended with exit code 1 instead of quitting when Stop asked/.test(message))
+            && sourceWarnings(atStopWarnings).length === 0 && sourceLines(atStopLines).length === 0 && atStopStatus.state === 'failed'
+            && atStopStatus.frameSource?.state === 'running' && atStopStatus.frameSource.frames === 2 && atStopStatus.frameSource.exitCode === null && !watches.at(-1).watching,
+          `an exit at Stop is Stop's failure, not a frame source report (got ${JSON.stringify([atStopStatus, sourceWarnings(atStopWarnings)])})`);
+
+          // A capture whose frames keep coming is reported running, and Stop clears its timer.
+          const normalWarnings = warnMessages.length;
+          const normal = statusOf(await capture(reads(Buffer.concat(sent), 9)));
+          assert(normal.state === 'stopped' && normal.frameSource?.state === 'running' && normal.frameSource.frames === 2 && normal.frameSource.stalls === 0
+            && normal.frameSource.reason === null && typeof normal.frameSource.lastFrameAt === 'string' && sourceWarnings(normalWarnings).length === 0 && !watches.at(-1).watching,
+          `a capture whose frames keep coming ends with its frame source running (got ${JSON.stringify(normal)})`);
+
+          // Capture LabVIEW Launch at 1.3 fps: ten frame periods are 7.693 s.
+          configStore.labviewPath = process.execPath;
+          configStore.captureMaxFps = 1.3;
+          pipeChunks = [png(15, 16)];
+          await registered.find((command) => command.id === 'labviewBenchmarkActor.captureLaunch').handler();
+          pipeChunks = [];
+          await stopCommand.handler();
+          assert(watches.at(-1).asked === 7693 && !watches.at(-1).watching, `the launch capture's threshold is ten periods of its maximum frame rate (got ${watches.at(-1).asked})`);
+
+          // A start that fails after the recorder started stops the watch before the recorder: its exit is not reported.
+          spawnMode.throwSampler = true;
+          const failedWarnings = warnMessages.length;
+          const failedLines = outputLines.length;
+          const failedRun = await capture([png(9, 16)], { stop: false });
+          spawnMode.throwSampler = false;
+          const failedWatch = watches.at(-1);
+          assert(statusOf(failedRun).state === 'failed' && statusOf(failedRun).frameSource === undefined && failedWatch.state === 'running' && !failedWatch.watching
+            && sourceWarnings(failedWarnings).length === 0 && sourceLines(failedLines).length === 0,
+          `a failed start reports no frame source and leaves no watch timer (got ${JSON.stringify([statusOf(failedRun), sourceWarnings(failedWarnings)])})`);
+        } finally {
+          watchMod.FrameSourceWatch = RealWatch;
+          pipeExit = { code: 0, stderr: [] };
+          pipeChunks = [];
+          spawnMode.throwSampler = false;
+          delete configStore.captureMaxFps;
+          delete configStore.labviewPath;
+        }
+      }
+
       // A frame TDMS cannot take (a palette PNG) stops TDMS with a warning; the PNG capture goes on.
       const paletteHeader = Buffer.alloc(13);
       paletteHeader.writeUInt32BE(16, 0);
@@ -2416,6 +2538,30 @@ try {
           && errorMessages.slice(untimedErrors).some((m) => /Finalize visible Wayland capture/.test(m) && /timed 2/.test(m))
           && !existsSync(join(untimedDir, waylandTimesFile)) && !existsSync(join(untimedDir, 'capture.json')),
         `untimed Wayland frames fail the capture (got ${JSON.stringify(untimedStatus)} / ${JSON.stringify(errorMessages.slice(untimedErrors))})`);
+
+        // LBA-REQ-116: GNOME's frames are seen only in its recording at Stop, so nothing is timed; its exit during the
+        // capture is warned of and recorded, and Stop still takes the frames from what it recorded.
+        execFileHandler = waylandExtractor(['frame-00001.png', 'frame-00002.png'], [0, 0.1], []);
+        const exitedSpawnsBefore = spawnCalls.length;
+        const exitedWarnings = warnMessages.length;
+        const exitedErrors = errorMessages.length;
+        await registered.find((r) => r.id === 'labviewBenchmarkActor.captureLaunch').handler();
+        const exitedRecorder = spawnCalls.slice(exitedSpawnsBefore).find((call) => call.file === 'gjs');
+        const exitedDir = dirname(exitedRecorder.args.at(-1));
+        writeFileSync(`${exitedRecorder.args.at(-1)}.mp4`, 'mp4');
+        exitedRecorder.proc.kill();
+        const gnomeExit = () => JSON.parse(readFileSync(join(exitedDir, 'capture-status.json'), 'utf8')).frameSource;
+        for (let waited = 0; gnomeExit()?.state !== 'stopped' && waited < 5000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
+        const exitedSource = gnomeExit();
+        assert(exitedSource?.state === 'stopped' && exitedSource.reason === 'the GNOME Shell recorder exited with exit code 0 during the capture' && exitedSource.exitCode === 0
+          && exitedSource.frames === null && exitedSource.stallThresholdMs === null && exitedSource.lastFrameAt === null && /^READY:/.test(exitedSource.stderrTail ?? '')
+          && warnMessages.slice(exitedWarnings).includes("The capture's frame source stopped: the GNOME Shell recorder exited with exit code 0 during the capture. It is not restarted; Stop the capture to keep the frames taken so far."),
+        `a GNOME recorder that exits during the capture is warned of and recorded, with no frame count or threshold (got ${JSON.stringify([exitedSource, warnMessages.slice(exitedWarnings)])})`);
+        await registered.find((r) => r.id === 'labviewBenchmarkActor.stopCapture').handler();
+        const exitedStatus = JSON.parse(readFileSync(join(exitedDir, 'capture-status.json'), 'utf8'));
+        assert(exitedStatus.state === 'stopped' && exitedStatus.frameCount === 2 && exitedStatus.frameSource?.state === 'stopped'
+          && errorMessages.length === exitedErrors && warnMessages.length === exitedWarnings + 1,
+        `Stop still takes the GNOME recording's frames after its recorder exited (got ${JSON.stringify([exitedStatus, errorMessages.slice(exitedErrors)])})`);
         dirsAfter = readdirSync(captureRoot).length;
 
         delete process.env.DISPLAY;

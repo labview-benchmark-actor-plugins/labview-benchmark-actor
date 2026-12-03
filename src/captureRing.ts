@@ -351,7 +351,8 @@ export interface RecorderExit {
 /**
  * Why a recorder's end fails Stop, or undefined when it quit as Stop asked. A recorder that Stop had to kill fails
  * it, because the frames it had not sent yet are missing. With `checkExit` (ffmpeg), so does any other end than
- * exit code 0: a nonzero code or a signal, whether before Stop or after the ask. The GNOME Shell recorder's exit
+ * exit code 0: a nonzero code or a signal after the ask. (A recorder that exited before Stop was reported then, by
+ * the frame source watch of LBA-REQ-116, and Stop does not ask this.) The GNOME Shell recorder's exit
  * code says nothing about its video, so it passes `checkExit` false.
  */
 export function recorderExitFailure(name: string, exit: RecorderExit, outcome: 'quit' | 'killed', checkExit = true): Error | undefined {

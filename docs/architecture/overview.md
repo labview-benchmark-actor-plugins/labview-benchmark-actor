@@ -133,7 +133,7 @@ multi-VM / Codespace topology.
   bridge is secret-safe (ADR-0032); proven live — the agent detected a real
   `password:` prompt (exit 42) and handed off without answering.
 
-### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107, LBA-REQ-108, LBA-REQ-109, LBA-REQ-110, LBA-REQ-111, LBA-REQ-112
+### 3.3 Actor / run-result view — addresses LBA-REQ-003, LBA-REQ-009, LBA-REQ-107, LBA-REQ-108, LBA-REQ-109, LBA-REQ-110, LBA-REQ-111, LBA-REQ-112, LBA-REQ-116
 - The agentic actor drives a run and emits a **schema-versioned run result**:
   an ordered metric time-series and an ordered set of captured pictures, all on
   one run clock. This schema is the contract between actor and viewer.
@@ -155,8 +155,8 @@ multi-VM / Codespace topology.
   in `capture.json` counts it as a missing long payload; `frames.jsonl` receives
   each packet in frame order as soon as its frame is written or deferred (a bounded number wait in RAM);
   `ring.json` records the ring's peak use and drain rate. Stop waits for the recorder to close before it
-  finishes the ring, and fails when ffmpeg ended with an error, or had to be killed, instead of quitting, or
-  when its output ended inside a frame (LBA-REQ-109).
+  finishes the ring, and fails when ffmpeg ended with an error after Stop asked it to quit, or had to be
+  killed, or when its output ended inside a frame (LBA-REQ-109).
 - The ring hands each frame it has written to a TDMS sink (on by default, `captureTdms`). The sink keeps the
   first frame of each second, copies it once and posts it to a worker thread, which decodes the PNG to XRGB
   and appends it to `images-00001.tdms` and its `.tdms_index` in the wei05 layout, journaling each frame it
@@ -173,6 +173,14 @@ multi-VM / Codespace topology.
   upper limit): ffmpeg grabs at the maximum and passes through only the frames it grabbed, so the ring, the
   drive and TDMS never carry copies. `capture-meta.json` records the maximum and the Output channel reports
   the achieved rate from the frames' arrival times (LBA-REQ-112).
+- A frame source that stops or stalls is reported while the capture runs. A watch counts the frames the ring
+  takes in and looks at the count once a second from the handover: no frame for longer than max(5 s, 10 frame
+  periods) marks the source stalled, the next frame marks it running again, and a recorder that exits before
+  Stop marks it stopped with its exit code or signal and the end of its stderr. Each stall and exit is one
+  warning and an Output line, and `capture-status.json` carries an optional `frameSource` object (state,
+  frames, `lastFrameAt`, reason, exit), rewritten at a tick only when it changed, never once per frame. The
+  recorder is not restarted; Stop assembles the frames it sent. The GNOME Shell recorder's frames are only
+  seen at Stop, so on Wayland only its exit is reported (LBA-REQ-116).
 
 ### 3.4 Viewer view — addresses LBA-REQ-004, LBA-REQ-005
 - A single **selected-time** value is the source of truth. The draggable
