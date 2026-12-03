@@ -753,6 +753,8 @@ try {
   // A split whose close fails is still recorded: each of its frames was synced and read back before it was journaled,
   // so index.json never names a frame without its split. Both of its files are closed either way.
   const eioClose = () => Object.assign(new Error('EIO: i/o error, close'), { code: 'EIO' });
+  // LBA-REQ-110: a kept split's close failure says that the split stays in index.json.
+  const keptClose = (name) => `closing ${name} failed: EIO: i/o error, close; its frames were synced and read back, so ${name} stays in index.json`;
   {
     const closing = (failAt) => {
       const closes = [];
@@ -764,7 +766,7 @@ try {
     let writer = new tdmsMod.TdmsSeriesWriter(dir, { stream: RGBA_5x3, capBytes: STREAM_HEADER_RGBA + 2 * SEGMENT_5x3, io });
     writer.append(T(1), goldenPng(1));
     writer.append(T(2), goldenPng(2));
-    assert.throws(() => writer.append(T(3), goldenPng(3)), (error) => error.code === 'EIO' && error.message === 'closing images-00001.tdms failed: EIO: i/o error, close',
+    assert.throws(() => writer.append(T(3), goldenPng(3)), (error) => error.code === 'EIO' && error.message === keptClose('images-00001.tdms'),
       'a rollover whose close fails refuses the frame that rolled over');
     assert.equal(closes.length, 2, 'the index is closed even when closing the split failed');
     assert.match(readFileSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE), 'utf8'), /\{"Split":\{"SplitPath":"[^"]*images-00001\.tdms"/, 'the split is journaled as closed');
@@ -779,7 +781,7 @@ try {
     writer.append(T(1), goldenPng(1));
     manifest = writer.finish();
     assert.deepEqual([manifest.Frames.length, manifest.Splits.length, writer.closeFailure, closes.length, existsSync(join(dir, 'index.json')), existsSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE))],
-      [1, 1, 'closing images-00001.tdms failed: EIO: i/o error, close', 3, true, false], 'a close that fails at finish is kept for the worker to report, and index.json is written');
+      [1, 1, keptClose('images-00001.tdms'), 3, true, false], 'a close that fails at finish is kept for the worker to report, and index.json is written');
   }
 
   // An index.json that cannot be written fails finish, and the journal stays (closed) for recovery to publish later.
@@ -1015,6 +1017,26 @@ try {
     writeFileSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE), lines.filter((line) => !(line.startsWith('{"Frame"') && line.includes('images-00001.tdms"'))).join('\n'));
     recovered = await tdmsMod.recoverTdmsSeries(dir);
     assert.deepEqual(recovered.Splits.map((s) => basename(s.SplitPath)), ['images-00002.tdms', 'images-00003.tdms'], 'a closed split without journaled frames');
+
+    // LBA-REQ-110: a closed split whose journaled size ends before a frame journaled in it (its file cut to that size,
+    // so the size check passes) is left out with its frames, so the index.json published is one a reader takes.
+    dir = freshDir();
+    died = dying(dir);
+    for (const [ms, png] of fiveFrames) died.writer.append(ms, png);
+    died.release();
+    const shortSize = statSync(join(dir, 'images-00001.tdms')).size - 1;
+    const shortLines = readFileSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE), 'utf8').split('\n').map((line) => {
+      if (!(line.startsWith('{"Split"') && line.includes('images-00001.tdms"'))) return line;
+      const record = JSON.parse(line);
+      record.Split.ByteSize = shortSize;
+      return JSON.stringify(record);
+    });
+    writeFileSync(join(dir, tdmsMod.TDMS_JOURNAL_FILE), shortLines.join('\n'));
+    truncateSync(join(dir, 'images-00001.tdms'), shortSize);
+    recovered = await tdmsMod.recoverTdmsSeries(dir);
+    assert.deepEqual([recovered.Frames.map((f) => f.CaptureMs), recovered.Splits.map((s) => basename(s.SplitPath)), existsSync(join(dir, 'images-00001.tdms')), await tdmsMod.readTdmsManifest(dir)],
+      [[T(3), T(4), T(5)], ['images-00002.tdms', 'images-00003.tdms'], false, JSON.parse(JSON.stringify(recovered))],
+      'a closed split shorter than a frame journaled in it is left out with its frames, and the index.json written is taken');
 
     // A file recovery cannot read or change for another reason than being missing (EIO, EACCES; here an index.json or
     // journal that is a folder, and an lstat, open or cut through the open handle that fails with EIO) is not taken for
@@ -1413,29 +1435,43 @@ try {
       assert.equal(recovered.Frames.length, 5, `index.json ${partial} is not whole`);
     }
     // LBA-REQ-110: an index.json with a frame outside the splits it lists is not whole either: the frame's split is
-    // not listed, or its bytes end past the split's size. One whose frame ends at its split's size is published.
+    // not listed, or its bytes end past the split's size. One whose frame ends at its split's size is published. Nor is
+    // one whose split is not a split name directly in the series folder: copied from another series' folder (whose
+    // files a reader would open instead), relative, in a folder below it, or not named as the writer names a split.
     {
-      const frame = { CaptureMs: 1, SplitPath: 'images-00001.tdms', AbsoluteByteOffset: 100, ByteLength: 60, TdmsValueOffset: 0, Width: 5, Height: 3, PngSha256Hex: 'A', PixelSha256Hex: 'B' };
-      const manifestOf = (...splits) => JSON.stringify({ NorthStarPath: '', Frames: [frame], Splits: splits.map(([name, size]) => ({ SplitPath: name, StartMs: 1, EndMs: 1, ByteSize: size, Sha256Hex: 'C' })), Hits: [] });
-      const withoutPixels = { ...frame };
-      delete withoutPixels.PixelSha256Hex;
-      for (const [text, why] of [
-        [manifestOf(), 'a frame whose split is not listed'],
-        [manifestOf(['images-00002.tdms', 160]), 'a frame whose split is not listed, beside another split'],
-        [manifestOf(['images-00001.tdms', 159]), 'a frame that ends one byte past its split'],
-        [manifestOf(['images-00001.tdms', 160]).replace(JSON.stringify(frame), JSON.stringify(withoutPixels)), 'a frame without its pixels\' SHA-256, in a split listed'],
+      const frameIn = (d, file = join(d, 'images-00001.tdms')) => ({ CaptureMs: 1, SplitPath: file, AbsoluteByteOffset: 100, ByteLength: 60, TdmsValueOffset: 0, Width: 5, Height: 3, PngSha256Hex: 'A', PixelSha256Hex: 'B' });
+      const manifestOf = (frame, ...splits) => JSON.stringify({ NorthStarPath: '', Frames: [frame], Splits: splits.map(([file, size]) => ({ SplitPath: file, StartMs: 1, EndMs: 1, ByteSize: size, Sha256Hex: 'C' })), Hits: [] });
+      const elsewhere = (d, file) => manifestOf(frameIn(d, file), [file, 160]);
+      for (const [textOf, why] of [
+        [(d) => manifestOf(frameIn(d)), 'a frame whose split is not listed'],
+        [(d) => manifestOf(frameIn(d), [join(d, 'images-00002.tdms'), 160]), 'a frame whose split is not listed, beside another split'],
+        [(d) => manifestOf(frameIn(d), [join(d, 'images-00001.tdms'), 159]), 'a frame that ends one byte past its split'],
+        [(d) => { const frame = frameIn(d); delete frame.PixelSha256Hex; return manifestOf(frame, [join(d, 'images-00001.tdms'), 160]); }, 'a frame without its pixels\' SHA-256, in a split listed'],
+        [(d) => elsewhere(d, join(`${d}-other-run`, 'images-00001.tdms')), 'a split, and its frame, in another series\' folder'],
+        [(d) => elsewhere(d, 'images-00001.tdms'), 'a split named by a relative path'],
+        [(d) => elsewhere(d, join(d, 'sub', 'images-00001.tdms')), 'a split in a folder below the series\''],
+        [(d) => elsewhere(d, join(d, tdmsMod.TDMS_JOURNAL_FILE)), 'a split not named as the writer names one'],
       ]) {
         const { d, w } = oneSplit((lines) => lines.join('\n'));
-        writeFileSync(join(d, 'index.json'), text);
+        writeFileSync(join(d, 'index.json'), textOf(d));
         assert.equal(await tdmsMod.readTdmsManifest(d), undefined, `${why} is not a whole index.json`);
         recovered = await tdmsMod.recoverTdmsSeries(d);
         w.release();
-        assert.equal(recovered.Frames.length, 5, `${why}: the journal is replayed instead`);
+        assert.deepEqual([recovered.Frames.length, recovered.Splits.map((s) => s.SplitPath)], [5, [join(d, 'images-00001.tdms')]], `${why}: the journal is replayed instead`);
       }
       const d = freshDir();
       mkdirSync(d);
-      writeFileSync(join(d, 'index.json'), manifestOf(['images-00001.tdms', 160]));
-      assert.deepEqual(await tdmsMod.readTdmsManifest(d), JSON.parse(manifestOf(['images-00001.tdms', 160])), 'a frame that ends at its split\'s size is published');
+      const atSize = manifestOf(frameIn(d), [join(d, 'images-00001.tdms'), 160]);
+      writeFileSync(join(d, 'index.json'), atSize);
+      assert.deepEqual(await tdmsMod.readTdmsManifest(d), JSON.parse(atSize), 'a frame that ends at its split\'s size is published');
+      // With no journal to replay, an index.json not taken is not the series' to replace: recovery leaves it.
+      const copied = elsewhere(d, join(`${d}-other-run`, 'images-00001.tdms'));
+      writeFileSync(join(d, 'index.json'), copied);
+      await assert.rejects(tdmsMod.recoverTdmsSeries(d), {
+        code: 'TDMS_VERIFY',
+        message: `index.json is not one this series published (not whole, not its own, or naming files outside its folder) and there is no ${tdmsMod.TDMS_JOURNAL_FILE} to recover the series from, so it is left as it is`,
+      }, 'an index.json not taken, with no journal, fails recovery');
+      assert.deepEqual([readdirSync(d), readFileSync(join(d, 'index.json'), 'utf8')], [['index.json'], copied], 'and is left as it was');
     }
 
     // Stopped before any change on the drive: everything stays for a later recovery.
@@ -1579,30 +1615,49 @@ try {
     dir = freshDir();
     batchJournal(dir, 2 * tdmsMod.TDMS_REPLAY_BATCH);
     const batched = await traced(dir);
-    assert.deepEqual([batched.log.slice(batched.log.lastIndexOf(journalRead) + 1, batched.log.indexOf('lstat images-00001.tdms') + 1), batched.result.Frames],
-      [['check', 'check', 'lstat images-00001.tdms'], []],
-      'two batches of records: one stop check between them, then the missing split\'s own check');
+    // Lines are replayed as each chunk is read, so the check between the two batches falls between two reads.
+    const journalPart = batched.log.slice(batched.log.indexOf(journalRead), batched.log.indexOf('lstat images-00001.tdms'));
+    const journalReads = journalPart.filter((entry) => entry === journalRead).length;
+    assert.deepEqual([journalReads > 2, journalPart.filter((entry) => entry === 'check').length - journalReads, journalPart.slice(-2), batched.result.Frames],
+      [true, 1, [journalRead, 'check'], []],
+      'two batches of records, read in several chunks: one stop check between the batches, besides the one before each later read, then the missing split\'s own check');
+    // Replay, and the reading of the journal, end at its first line that is not a record: the chunks after the one
+    // that holds it are not read, so no record after it is replayed.
+    dir = freshDir();
+    batchJournal(dir, 2 * tdmsMod.TDMS_REPLAY_BATCH);
+    const badJournal = join(dir, tdmsMod.TDMS_JOURNAL_FILE);
+    writeFileSync(badJournal, readFileSync(badJournal, 'utf8').split('\n').map((line, i) => (i === 2 ? '{"Frame":' : line)).join('\n'));
+    const badLine = await traced(dir);
+    assert.deepEqual([badLine.log.filter((entry) => entry === journalRead).length, badLine.result.Frames], [1, []],
+      'a journal of many chunks whose third line is not a record is read no further than its first chunk');
     {
       dir = freshDir();
       batchJournal(dir, tdmsMod.TDMS_REPLAY_BATCH + 1);
       const untouched = filesOf(dir);
-      // The deadline's timer is set as the journal's handle closes; replay reaches the next batch without awaiting.
+      // The deadline's timer is set as the read that returns the end of record TDMS_REPLAY_BATCH + 1 returns, the last
+      // line: replay reaches that record's batch check without awaiting, so no further read or lstat follows.
       let fired = false;
-      let closed = false;
+      let armed = false;
+      let newlines = 0;
       const late = [];
       const real = { open: fsp.open, lstat: fsp.lstat };
       fsp.lstat = (target, ...rest) => {
-        if (closed) late.push(basename(String(target)));
+        if (armed) late.push(`lstat ${basename(String(target))}`);
         return real.lstat.call(fsp, target, ...rest);
       };
       fsp.open = async (target, ...rest) => {
         const handle = await real.open.call(fsp, target, ...rest);
         if (basename(String(target)) === tdmsMod.TDMS_JOURNAL_FILE) {
-          const close = handle.close.bind(handle);
-          handle.close = async () => {
-            await close();
-            setTimeout(() => { fired = true; }, 0);
-            closed = true;
+          const read = handle.read.bind(handle);
+          handle.read = async (buffer, ...more) => {
+            if (armed) late.push(journalRead);
+            const result = await read(buffer, ...more);
+            for (const byte of buffer.subarray(0, result.bytesRead)) if (byte === 0x0a) newlines += 1;
+            if (!armed && newlines > tdmsMod.TDMS_REPLAY_BATCH) {
+              setTimeout(() => { fired = true; }, 0);
+              armed = true;
+            }
+            return result;
           };
         }
         return handle;
@@ -1612,7 +1667,7 @@ try {
       } finally {
         Object.assign(fsp, real);
       }
-      assert.deepEqual([late, filesOf(dir)], [[], untouched], 'a deadline whose timer is due when replay ends a batch stops recovery there, before any split is read');
+      assert.deepEqual([armed, late, filesOf(dir)], [true, [], untouched], 'a deadline whose timer is due when replay ends a batch stops recovery there, before the journal is read again or any split is checked');
     }
 
     // A series moved to another folder (a run copied off the capture drive) is recovered where it is now; the folder
@@ -1680,7 +1735,19 @@ try {
     const file = freshDir();
     writeFileSync(file, '');
     await assert.rejects(tdmsMod.recoverTdmsSeries(file), isNotOwn(file), 'nor recovers a file');
+    assert.throws(() => new tdmsMod.TdmsSeriesWriter(file, { stream: RGBA_5x3 }), isNotOwn(file), 'nor writes a series where a file is: mkdir\'s EEXIST is the same refusal');
     assert.deepEqual(filesOf(elsewhere), before, 'the series the link leads to is left as it was');
+    {
+      // A file at the tdms folder's name, or at a stream folder's, stops TDMS with TDMS_VERIFY, not mkdir's EEXIST.
+      const filePosts = [];
+      workerMod.createTdmsWorkerHandler({ dir: file }, (message) => filePosts.push(message))({ type: 'frame', captureMs: 1000, png: goldenPng(1), stream: { ...RGBA_5x3, stream: 0 } });
+      const tdmsRoot = freshDir();
+      mkdirSync(tdmsRoot);
+      writeFileSync(join(tdmsRoot, 'stream-0-5x3'), '');
+      workerMod.createTdmsWorkerHandler({ dir: tdmsRoot }, (message) => filePosts.push(message))({ type: 'frame', captureMs: 1000, png: goldenPng(1), stream: { ...RGBA_5x3, stream: 0 } });
+      assert.deepEqual(filePosts.map((p) => [p.ok, p.code, p.error]), [[false, 'TDMS_VERIFY', notOwn(file)], [false, 'TDMS_VERIFY', notOwn(join(tdmsRoot, 'stream-0-5x3'))]],
+        'a file where the tdms folder, or a stream folder, goes stops TDMS as a link there does');
+    }
 
     const posts = [];
     const emptyElsewhere = freshDir();
@@ -1784,7 +1851,7 @@ try {
     } finally {
       tdmsMod.nodeTdmsFileIo.close = realClose;
     }
-    const closeFailed = 'closing images-00001.tdms failed: EIO: i/o error, close';
+    const closeFailed = keptClose('images-00001.tdms');
     assert.deepEqual([posts[1].frames, posts[1].splits, posts[1].error], [1, 1, closeFailed]);
     assert.deepEqual(posts[1].closeFailures, [{ dir: join(closeDir, 'stream-0-5x3'), error: closeFailed }], 'the close failure is listed with its series');
 
@@ -2398,17 +2465,17 @@ try {
     // stays; a close failure, unless it is the reason TDMS stopped, already in the summary line; and a tdms.json not
     // written after TDMS had stopped for another reason.
     const base = { unpublished: [], closeFailures: [], stopped: null };
-    const closeA = { dir: '/run/tdms/stream-0-5x3', error: 'closing images-00001.tdms failed: EIO: i/o error, close' };
-    const closeB = { dir: '/run/tdms/stream-1-4x4', error: 'closing images-00002.tdms failed: EIO: i/o error, close' };
+    const closeA = { dir: '/run/tdms/stream-0-5x3', error: keptClose('images-00001.tdms') };
+    const closeB = { dir: '/run/tdms/stream-1-4x4', error: 'closing images-00002.tdms failed: EIO: i/o error, close; images-00002.tdms is torn, so it and its frames are left out of index.json' };
     assert.deepEqual(sinkMod.tdmsFailureLines(base, undefined), [], 'a clean Stop adds no line');
     assert.deepEqual(sinkMod.tdmsFailureLines({ ...base, unpublished: [{ dir: '/run/tdms/stream-0-5x3', error: 'EIO: i/o error, write' }] }, undefined),
       ['TDMS: index.json could not be written in /run/tdms/stream-0-5x3 (EIO: i/o error, write); any index.journal.jsonl there is left in place for recovery.']);
     assert.deepEqual(sinkMod.tdmsFailureLines({ ...base, closeFailures: [closeA, closeB], stopped: 'frame is not a PNG (bad signature)' }, undefined), [
-      `TDMS: ${closeA.error} in ${closeA.dir}; its frames were synced and read back, so the split stays in index.json.`,
-      `TDMS: ${closeB.error} in ${closeB.dir}; its frames were synced and read back, so the split stays in index.json.`,
-    ], 'every close failure behind another reason is named');
+      `TDMS: ${closeA.error} in ${closeA.dir}.`,
+      `TDMS: ${closeB.error} in ${closeB.dir}.`,
+    ], 'every close failure behind another reason is named, as the writer says it: a kept split stays in index.json, a torn one is left out');
     assert.deepEqual(sinkMod.tdmsFailureLines({ ...base, closeFailures: [closeA, closeB], stopped: closeA.error }, undefined),
-      [`TDMS: ${closeB.error} in ${closeB.dir}; its frames were synced and read back, so the split stays in index.json.`], 'the close failure that stopped TDMS is not named twice');
+      [`TDMS: ${closeB.error} in ${closeB.dir}.`], 'the close failure that stopped TDMS is not named twice');
     assert.deepEqual([sinkMod.tdmsFailureLines({ ...base, stopped: 'x' }, 'tdms.json could not be written: EIO'), sinkMod.tdmsFailureLines({ ...base, stopped: 'tdms.json could not be written: EIO' }, 'tdms.json could not be written: EIO')],
       [['TDMS: tdms.json could not be written: EIO'], []], 'a tdms.json not written is named unless it is why TDMS stopped');
   }
