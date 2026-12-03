@@ -77,10 +77,19 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   and no longer ends the extension host. `index.json` and `tdms.json` are written to a new file, synced and
   renamed into place, so they are never written through a link. The background thread creates its split,
   index and journal files itself and never writes through or removes a file already at their names, and a
-  rebuild never takes an `index.json` that is a link or was replaced while it was read. A frame that cannot be
+  rebuild never takes an `index.json` that is a link or was replaced while it was read. A thread that met a
+  file at one of those names before it kept a frame writes no `index.json`, so a series already in the folder
+  stays usable. A rebuild reads its journal the same way and stops on one that is a link, removes only the
+  split files its journal names and its own temporary files, and rebuilds an `index.json` with an entry that
+  is not whole. A frame too big for a split of its own, header included, is refused before a split opens, and
+  a background thread that cannot be told to finish is reported in `tdms.json`. A frame that cannot be
   handed to the background thread stops TDMS (`TDMS_OFFER`), and a frame that wraps the ring with no RAM left
   to copy it fails the ring's drive writes like a failed write. A Stop while a capture is starting stops it
   once it has started, and a `gpu.json` or `tdms.json` that cannot be written is named in the Output.
+  A stream that never kept a frame writes no `index.json`, a split that fails to close at Stop is listed in
+  `tdms.json` (`closeFailures`), TDMS never writes or rebuilds through a `tdms` or stream folder that is a
+  link or junction, stops at 32 streams (`TDMS_STREAMS`), reads `index.json` and journals 64 KiB at a time,
+  and rebuilds the series of a background thread that could not be told to finish.
   `labviewBenchmarkActor.captureTdms` (default on) turns it off (LBA-REQ-110, #3).
 - Frames of different resolutions travel as separate streams. `frames.jsonl` announces each stream (size, bit
   depth, colour type, interlace, first frame) before its first frame and `ring.json` counts each stream's

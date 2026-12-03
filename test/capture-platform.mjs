@@ -121,6 +121,11 @@ assert.match(gnomeScreencastScript(1.3), /framerate: new GLib\.Variant\("i", 2\)
 assert.match(gnomeScreencastScript(60.5), /framerate: new GLib\.Variant\("i", 61\)/);
 assert.match(gnomeScreencastScript(), /framerate: new GLib\.Variant\("i", 12\)/);
 assert.throws(() => gnomeScreencastScript(0.5), /captureMaxFps/);
+// The recorder's framerate is a signed 32-bit integer: a maximum past it asks for its top, never a value GJS refuses.
+assert.match(gnomeScreencastScript(2147483647), /framerate: new GLib\.Variant\("i", 2147483647\)/);
+assert.match(gnomeScreencastScript(2147483646.5), /framerate: new GLib\.Variant\("i", 2147483647\)/);
+assert.match(gnomeScreencastScript(2147483647.5), /framerate: new GLib\.Variant\("i", 2147483647\)/);
+assert.match(gnomeScreencastScript(1e300), /framerate: new GLib\.Variant\("i", 2147483647\)/);
 // The GNOME recording's frames are selected, never resampled: the first in each 1/maximum slot, written with passthrough.
 assert.deepEqual(waylandFrameExtractionArgs('/run/visible-desktop.mp4', '/run/frame-%05d.png', 12.5, ['-fps_mode', 'passthrough']), [
   '-nostdin', '-hide_banner', '-loglevel', 'error', '-i', '/run/visible-desktop.mp4',

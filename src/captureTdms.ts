@@ -13,8 +13,8 @@ import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
 import type { CaptureShortPacket, CaptureStreamHeader } from './captureRing';
-import { readTdmsManifest, recoverTdmsSeries, tdmsFrameRamBytes, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo } from './tdms';
-import type { TdmsRequest, TdmsResponse, TdmsStreamResult, TdmsUnpublished, TdmsWorkerData } from './tdmsWorker';
+import { checkOwnFolder, readTdmsManifest, recoverTdmsSeries, tdmsFrameRamBytes, tdmsStreamDirName, tdmsStreamResult, type TdmsStreamInfo } from './tdms';
+import type { TdmsCloseFailure, TdmsRequest, TdmsResponse, TdmsStreamResult, TdmsUnpublished, TdmsWorkerData } from './tdmsWorker';
 
 export const CAPTURE_TDMS_SETTING = 'labviewBenchmarkActor.captureTdms';
 export const CAPTURE_TDMS_SCHEMA = 'labview-benchmark-actor/capture-tdms@1';
@@ -82,6 +82,8 @@ export interface CaptureTdmsSummary {
   streams: TdmsStreamResult[];
   /** The series whose index.json could not be written, or whose recovery failed, with why: their journals stay for recovery. */
   unpublished: TdmsUnpublished[];
+  /** The series whose last split failed to close at Stop, with why, whatever else stopped TDMS; each split stays in its index.json. */
+  closeFailures: TdmsCloseFailure[];
   /** Why TDMS stopped before the capture ended, or null. */
   stopped: string | null;
   stoppedCode: string | null;
@@ -99,6 +101,25 @@ export interface CaptureTdmsOptions {
 }
 
 const round3 = (ms: number): number => Math.round(ms * 1000) / 1000;
+
+/**
+ * LBA-REQ-110: the Output lines for what Stop could not finish, after the summary line (which holds `stopped`): each
+ * series left unpublished, each close failure other than the reason TDMS stopped, and a tdms.json that could not be
+ * written after TDMS had stopped for another reason.
+ */
+export function tdmsFailureLines(tdms: CaptureTdmsSummary, summaryError: string | undefined): string[] {
+  const lines: string[] = [];
+  for (const failure of tdms.unpublished) {
+    // The writer may have failed before it created a journal: only one that exists is left there.
+    lines.push(`TDMS: index.json could not be written in ${failure.dir} (${failure.error}); any index.journal.jsonl there is left in place for recovery.`);
+  }
+  // Listed whatever stopped TDMS: a close failure behind another reason is not in `stopped`.
+  for (const failure of tdms.closeFailures.filter((f) => f.error !== tdms.stopped)) {
+    lines.push(`TDMS: ${failure.error} in ${failure.dir}; its frames were synced and read back, so the split stays in index.json.`);
+  }
+  if (summaryError !== undefined && tdms.stopped !== summaryError) lines.push(`TDMS: ${summaryError}`);
+  return lines;
+}
 
 /**
  * Writes `text` as the whole of `file`, never through what is at its name: to a file created exclusively next to it
@@ -125,6 +146,7 @@ async function replaceFile(file: string, text: string): Promise<void> {
 interface FinishReply {
   streams?: TdmsStreamResult[];
   unpublished?: TdmsUnpublished[];
+  closeFailures?: TdmsCloseFailure[];
   error?: string;
 }
 
@@ -144,6 +166,8 @@ export class CaptureTdmsSink {
   private readonly inFlightRam: number[] = [];
   private inFlightRamBytes = 0;
   private workerGone = false;
+  /** The finish could not be posted: the worker never wrote its index.json files, so once it exits its journals are recovered. */
+  private finishNotPosted = false;
   /** Set once the summary is final: a late reply from a worker past its deadline changes nothing. */
   private closed = false;
   private finishing: Promise<CaptureTdmsSummary> | undefined;
@@ -182,6 +206,7 @@ export class CaptureTdmsSink {
       maxWriteMs: 0,
       streams: [],
       unpublished: [],
+      closeFailures: [],
       stopped: null,
       stoppedCode: null,
     };
@@ -286,7 +311,15 @@ export class CaptureTdmsSink {
         resolve(value);
       };
       if (this.workerGone) this.settleFinish({});
-      else this.backend.post({ type: 'finish' });
+      else {
+        // A post that throws is a finish that failed: the worker is still shut down and tdms.json still written.
+        try {
+          this.backend.post({ type: 'finish' });
+        } catch (error) {
+          this.finishNotPosted = true;
+          this.settleFinish({ error: `the TDMS worker could not be told to finish: ${error instanceof Error ? error.message : String(error)}` });
+        }
+      }
     });
     this.settleFinish = undefined;
     this.closed = true;
@@ -299,9 +332,11 @@ export class CaptureTdmsSink {
     // A worker stuck on its drive may not end when told to: its shutdown gets what is left of the worker's time, and
     // Stop does not wait for it beyond that.
     const exited = await this.closeBackend(workerDeadline);
-    // A worker that died never wrote its index.json files: recover them from their journals, once it is known to have
-    // exited. One that may still be writing has only the index.json files it has published read.
-    const salvaged = reply.streams === undefined ? await this.salvage(this.workerGone && exited) : { streams: reply.streams, unpublished: [] };
+    // A worker that died, or was never told to finish, never wrote its index.json files: recover them from their
+    // journals, once it is known to have exited. One that may still be writing has only the index.json files it has
+    // published read.
+    const recover = (this.workerGone || this.finishNotPosted) && exited;
+    const salvaged = reply.streams === undefined ? await this.salvage(recover) : { streams: reply.streams, unpublished: [] };
     const streams = salvaged.streams;
     // Count what the series hold: a torn split's frames were written, then left out of index.json, and a frame the
     // worker wrote but could not acknowledge before it died is in its recovered series.
@@ -312,6 +347,7 @@ export class CaptureTdmsSink {
     this.summary.splits = streams.reduce((sum, stream) => sum + stream.splits, 0);
     this.summary.streams = streams;
     this.summary.unpublished = [...(reply.unpublished ?? []), ...salvaged.unpublished];
+    this.summary.closeFailures = reply.closeFailures ?? [];
     const bounded = streams.filter((stream) => stream.firstCaptureMs !== null);
     this.summary.firstCaptureMs = bounded.length > 0 ? Math.min(...bounded.map((stream) => stream.firstCaptureMs as number)) : null;
     this.summary.lastCaptureMs = bounded.length > 0 ? Math.max(...bounded.map((stream) => stream.lastCaptureMs as number)) : null;
@@ -347,7 +383,7 @@ export class CaptureTdmsSink {
   private receive(message: TdmsResponse): void {
     if (this.closed) return;
     if (message.type === 'finished') {
-      this.settleFinish?.({ streams: message.streams, unpublished: message.unpublished, error: message.error });
+      this.settleFinish?.({ streams: message.streams, unpublished: message.unpublished, closeFailures: message.closeFailures, error: message.error });
       return;
     }
     this.inFlight -= 1;
@@ -385,19 +421,38 @@ export class CaptureTdmsSink {
    * worker is gone, else only an index.json already written. Takes no longer than the finish timeout; a series that
    * cannot be read is left out, and one with no folder had no frame written. A series whose recovery fails is listed
    * in `unpublished` with its folder and why, its journal kept; one with no folder, or whose recovery the deadline
-   * stopped, is not. Once the time is up no other stream is started and recovery stops before its next read or change
-   * on the drive.
+   * stopped, is not. Once the time is up no other stream is started, and recovery, or a read of index.json, stops
+   * before its next read or change on the drive. Nothing is read or recovered through a tdms or stream folder that is a
+   * symbolic link, a junction or a file (checkOwnFolder): when recovering, a tdms folder like that is listed in
+   * `unpublished`, and a stream folder like that fails its recovery.
    */
   private async salvage(recover: boolean): Promise<{ streams: TdmsStreamResult[]; unpublished: TdmsUnpublished[] }> {
     const found: TdmsStreamResult[] = [];
     const failed: TdmsUnpublished[] = [];
     let aborted = false;
+    // Once the time is up, a read of index.json in progress ends before its next step on the drive.
+    const stop = (): void => {
+      if (aborted) throw new Error('salvage stopped');
+    };
     const work = (async () => {
+      // A tdms folder that is a link or junction could lead to another run's series: none is read or recovered through it.
+      try {
+        await checkOwnFolder(this.dir, stop);
+      } catch (error) {
+        const missing = (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+        if (recover && !missing) failed.push({ dir: this.dir, error: `recovery failed: ${error instanceof Error ? error.message : String(error)}` });
+        return;
+      }
       for (const info of [...this.posted.values()].sort((a, b) => a.stream - b.stream)) {
         if (aborted) return;
         const dir = path.join(this.dir, tdmsStreamDirName(info));
         try {
-          const manifest = recover ? await recoverTdmsSeries(dir, () => aborted) : await readTdmsManifest(dir);
+          let manifest;
+          if (recover) manifest = await recoverTdmsSeries(dir, () => aborted);
+          else {
+            await checkOwnFolder(dir, stop);
+            manifest = await readTdmsManifest(dir, stop);
+          }
           if (manifest && !aborted) found.push(tdmsStreamResult(info, dir, manifest));
         } catch (error) {
           // Left out: its frames count as not written. A recovery the deadline stopped fails after the list is returned.

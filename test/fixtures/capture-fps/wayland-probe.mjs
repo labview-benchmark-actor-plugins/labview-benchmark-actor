@@ -3,24 +3,26 @@
 // ffprobe's frame times. Writes wayland-probe.json beside this file, or to the path given as the first argument.
 //   npm run compile && node test/fixtures/capture-fps/wayland-probe.mjs [out.json]
 // FFMPEG_BIN names a folder holding ffmpeg and ffprobe; without it, on Windows, the gyan.dev release build is
-// downloaded into LBA_PROBE_DIR (default: <tmp>/lba-wayland-probe).
+// downloaded into LBA_PROBE_DIR (default: <tmp>/lba-wayland-probe). Relative paths are taken from the working directory
+// the probe starts in.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const platform = require(join(here, '..', '..', '..', 'out', 'capturePlatform.js'));
 const host = require(join(here, '..', '..', '..', 'out', 'captureHost.js'));
-const root = process.env.LBA_PROBE_DIR ?? join(tmpdir(), 'lba-wayland-probe');
-const outFile = process.argv[2] ?? join(here, 'wayland-probe.json');
+// Extraction runs in each case's folder, so every path the probe hands ffmpeg is made absolute against where it started.
+const root = resolve(process.env.LBA_PROBE_DIR ?? join(tmpdir(), 'lba-wayland-probe'));
+const outFile = resolve(process.argv[2] ?? join(here, 'wayland-probe.json'));
 mkdirSync(root, { recursive: true });
 
-let bin = process.env.FFMPEG_BIN;
+let bin = process.env.FFMPEG_BIN ? resolve(process.env.FFMPEG_BIN) : undefined;
 if (!bin) {
   if (process.platform !== 'win32') throw new Error('set FFMPEG_BIN to a folder holding ffmpeg and ffprobe');
   const zip = join(root, 'ffmpeg.zip');
@@ -66,10 +68,13 @@ for (const [sourceName, sourceSpec] of Object.entries(sources)) {
   const video = join(root, `${sourceName}.mp4`);
   // The encoder's own time base would otherwise be 1/rate, which rounds the jitter back onto the regular grid.
   execFileSync(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc2=size=320x240:rate=${sourceSpec.rate}`, '-t', '4',
-    '-vf', filters, '-fps_mode', 'passthrough', '-enc_time_base', '1:90000', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-video_track_timescale', '90000', video]);
+    '-vf', filters, ...passthrough, '-enc_time_base', '1:90000', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-video_track_timescale', '90000', video]);
   sourceSpec.video = video;
-  sourceSpec.times = execFileSync(ffprobe, ['-v', 'error', '-select_streams', 'v', '-show_entries', 'frame=pts_time', '-of', 'csv=p=0', video], { encoding: 'utf8' })
-    .split(/\r?\n/).filter(Boolean).map(Number);
+  // ffprobe before 5.0 names a frame's time pkt_pts_time, and its CSV writer can append a separator to a frame with side
+  // data (x264's first), so the times are read as JSON under either name.
+  const probed = JSON.parse(execFileSync(ffprobe, ['-v', 'error', '-select_streams', 'v', '-show_entries', 'frame=pts_time,pkt_pts_time', '-of', 'json', video], { encoding: 'utf8' }));
+  sourceSpec.times = (probed.frames ?? []).map((frame) => Number(frame.pts_time ?? frame.pkt_pts_time));
+  if (sourceSpec.times.length === 0 || !sourceSpec.times.every(Number.isFinite)) throw new Error(`ffprobe gave no frame times for ${sourceName}`);
   // How far ffprobe finds the frames from the recording's regular 1/rate grid: above 1 ms only if the jitter survived.
   const [t0] = sourceSpec.times;
   sourceSpec.jitterMs = Number((Math.max(...sourceSpec.times.map((t) => Math.abs(t - t0 - Math.round((t - t0) * sourceSpec.rate) / sourceSpec.rate))) * 1000).toFixed(3));

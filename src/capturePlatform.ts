@@ -132,9 +132,16 @@ export function captureMetadataForPlatform(platform: NodeJS.Platform, sessionTyp
   return { workload: 'labview-launch', plane: 'WIN', source: 'ffmpeg-gdigrab' };
 }
 
-/** The GNOME Shell recorder client; the recorder takes a whole frame rate, so a fractional maximum rounds up (LBA-REQ-112). */
+/** The GNOME recorder's `framerate` option is a signed 32-bit integer (`GLib.Variant("i")`). */
+export const GNOME_RECORDER_MAX_FRAMERATE = 2147483647;
+
+/**
+ * The GNOME Shell recorder client; the recorder takes a whole frame rate, so a fractional maximum rounds up, and a
+ * maximum past the recorder's integer range asks for that range's top (LBA-REQ-112). Stop's selection and the
+ * capture's metadata keep the configured maximum.
+ */
 export function gnomeScreencastScript(maxFps: number = DEFAULT_CAPTURE_MAX_FPS): string {
-  const framerate = Math.ceil(captureMaxFps(maxFps));
+  const framerate = Math.min(GNOME_RECORDER_MAX_FRAMERATE, Math.ceil(captureMaxFps(maxFps)));
   return [
     'const { Gio, GLib, GLibUnix } = imports.gi;',
     'const proxy = Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, null, "org.gnome.Shell.Screencast", "/org/gnome/Shell/Screencast", "org.gnome.Shell.Screencast", null);',
