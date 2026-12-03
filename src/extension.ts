@@ -1823,17 +1823,26 @@ async function openCorrelatorForCapture(
   panel.webview.html = correlator.buildFrameCorrelatorHtml(model, getNonce(), panel.webview.cspSource);
 
   // Persist the correlator's marker edits into the capture metadata so they survive a reopen: an added marker
-  // (LBA-REQ-114) and a removal or its Undo (LBA-REQ-115). A removal is answered with the index capture.json had the
-  // marker at (null when no stored marker matched), which the correlator's Undo restores it to. Other messages are ignored.
+  // (LBA-REQ-114) and a removal or its Undo (LBA-REQ-115). Every removal with a request number is answered, because
+  // the correlator's Undo waits for each answer: with the index capture.json had the marker at, which Undo restores
+  // it to; with null when no stored marker matched (or the posted one is not a marker); or with `failed` when
+  // capture.json could not be written and still holds the marker. Other messages are ignored.
   const capturePath = path.join(dir, 'capture.json');
   panel.webview.onDidReceiveMessage(
     (msg: CorrelatorMarkerMessage | undefined) => {
-      if (!msg || !msg.marker || !CORRELATOR_MARKER_MESSAGES.has(String(msg.type))) {
+      if (!msg || !CORRELATOR_MARKER_MESSAGES.has(String(msg.type))) {
         return;
       }
-      const removedAt = applyCorrelatorMarkerMessage(output, capturePath, msg);
+      const outcome: CorrelatorMarkerOutcome = msg.marker && typeof msg.marker === 'object'
+        ? applyCorrelatorMarkerMessage(output, capturePath, msg)
+        : { index: null };
       if (msg.type === 'frame-marker-removed' && typeof msg.removal === 'number') {
-        void panel.webview.postMessage({ type: 'frame-marker-removal', removal: msg.removal, index: removedAt });
+        void panel.webview.postMessage({
+          type: 'frame-marker-removal',
+          removal: msg.removal,
+          index: outcome.index,
+          ...(outcome.failed === undefined ? {} : { failed: outcome.failed }),
+        });
       }
     },
     undefined,
@@ -1850,11 +1859,14 @@ interface CorrelatorMarkerMessage {
 }
 const CORRELATOR_MARKER_MESSAGES: ReadonlySet<string> = new Set(['frame-marker', 'frame-marker-removed', 'frame-marker-restored']);
 
-/**
- * LBA-REQ-114/115: apply one correlator marker message to capture.json; the Output line names the marker. Returns
- * the index a removed marker had in capture.json, or null.
- */
-function applyCorrelatorMarkerMessage(output: vscode.OutputChannel, capturePath: string, msg: CorrelatorMarkerMessage): number | null {
+/** The index a removed marker had in capture.json (else null), and why capture.json could not be read or written. */
+interface CorrelatorMarkerOutcome {
+  index: number | null;
+  failed?: string;
+}
+
+/** LBA-REQ-114/115: apply one correlator marker message to capture.json; the Output line names the marker. */
+function applyCorrelatorMarkerMessage(output: vscode.OutputChannel, capturePath: string, msg: CorrelatorMarkerMessage): CorrelatorMarkerOutcome {
   const marker = msg.marker as { frameIndex?: unknown; label?: unknown };
   const frame = String(marker.frameIndex);
   try {
@@ -1865,7 +1877,7 @@ function applyCorrelatorMarkerMessage(output: vscode.OutputChannel, capturePath:
           ? `removed marker @frame ${frame} (index ${removed.index}) from ${capturePath}: ${JSON.stringify(removed.marker)}`
           : `frame-marker-removed: no stored marker matches, capture.json is unchanged: ${JSON.stringify(marker)}`
       );
-      return removed ? removed.index : null;
+      return { index: removed ? removed.index : null };
     }
     if (msg.type === 'frame-marker-restored') {
       const index = restoreCaptureMarker(capturePath, marker, msg.index);
@@ -1874,7 +1886,7 @@ function applyCorrelatorMarkerMessage(output: vscode.OutputChannel, capturePath:
           ? `frame-marker-restored: not restored (already stored, or not a marker), capture.json is unchanged: ${JSON.stringify(marker)}`
           : `restored marker @frame ${frame} at index ${index} in ${capturePath}: ${JSON.stringify(marker)}`
       );
-      return null;
+      return { index: null };
     }
     let stored: unknown = marker;
     if (marker.label !== undefined) {
@@ -1882,15 +1894,16 @@ function applyCorrelatorMarkerMessage(output: vscode.OutputChannel, capturePath:
         stored = { ...marker, label: validateMarkerLabel(marker.label) };
       } catch (err) {
         output.appendLine(`frame-marker refused (${err instanceof Error ? err.message : String(err)}), capture.json is unchanged: ${JSON.stringify(marker)}`);
-        return null;
+        return { index: null };
       }
     }
     const count = appendCaptureMarker(capturePath, stored);
     output.appendLine(`persisted frame-marker @frame ${frame} (${count} total) to ${capturePath}`);
   } catch (err) {
     output.appendLine(`failed to persist ${String(msg.type)}: ${String(err)}`);
+    return { index: null, failed: err instanceof Error ? err.message : String(err) };
   }
-  return null;
+  return { index: null };
 }
 
 interface MarkerPickItem extends vscode.QuickPickItem {

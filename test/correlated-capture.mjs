@@ -1001,13 +1001,15 @@ function openCorrelator(model, { hold = false } = {}) {
   writeFileSync(capturePath, JSON.stringify({ markers: model.markers || [] }));
   const held = [];
   let hostWindow = null;
+  // failRemovals(reason) makes the host answer every later removal as one it could not write, removing nothing
+  let failure = null;
   const answer = (data) => hostWindow.dispatchEvent(new hostWindow.MessageEvent('message', { data }));
   const host = (m) => {
     if (m.type === 'frame-marker') markersMod.appendCaptureMarker(capturePath, m.marker);
     if (m.type === 'frame-marker-restored') markersMod.restoreCaptureMarker(capturePath, m.marker, m.index);
     if (m.type === 'frame-marker-removed') {
-      const removed = markersMod.removeCaptureMarker(capturePath, m.marker);
-      const reply = { type: 'frame-marker-removal', removal: m.removal, index: removed ? removed.index : null };
+      const removed = failure === null ? markersMod.removeCaptureMarker(capturePath, m.marker) : null;
+      const reply = { type: 'frame-marker-removal', removal: m.removal, index: removed ? removed.index : null, ...(failure === null ? {} : { failed: failure }) };
       if (hold) held.push(reply);
       else answer(reply);
     }
@@ -1034,6 +1036,7 @@ function openCorrelator(model, { hold = false } = {}) {
     capturePath,
     stored: () => JSON.parse(readFileSync(capturePath, 'utf8')).markers,
     release: () => { while (held.length) answer(held.shift()); },
+    failRemovals: (reason) => { failure = reason; },
     last: () => posted[posted.length - 1],
     attr: (name) => rootEl.getAttribute(name),
     pointer: (type, clientX, target = svg) => target.dispatchEvent(new window.MouseEvent(type, { clientX, clientY: 100, bubbles: true, cancelable: true })),
@@ -1257,6 +1260,34 @@ function openCorrelator(model, { hold = false } = {}) {
   reused.undo();
   assert(JSON.stringify(reused.rowIds()) === '["m-1-2","m-1-3"]' && JSON.stringify(reused.stored().map((m) => m.id)) === '["m-1-2","m-1-3"]', 'Undo brings the removed marker back beside the new one, with its own id');
   reused.window.close();
+
+  // a removal the host could not write (capture.json open elsewhere) puts the marker back and says why; it is no
+  // removal, so Undo has nothing to bring back for it, and an earlier removal can still be undone
+  const failing = openCorrelator({ title: 'failing', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: abc });
+  failing.row('a').querySelector('button.x').click();
+  failing.failRemovals('EPERM: operation not permitted');
+  failing.row('b').querySelector('button.x').click();
+  const failUndo = failing.doc.getElementById('fc-undo');
+  assert(JSON.stringify(failing.rowIds()) === '["b","c"]' && failing.pin('b') !== null && JSON.stringify(failing.stored().map((m) => m.id)) === '["b","c"]',
+    'the marker the host could not remove is back in the list and on the timeline, as capture.json still holds it');
+  assert(failing.toast().className === 'on' && failing.doc.getElementById('fc-toast-text').textContent === 'Could not remove marker at frame 3 (EPERM: operation not permitted); it is still stored. ' && failUndo.disabled === true,
+    `the toast says the removal failed and why, with Undo disabled (got ${JSON.stringify(failing.doc.getElementById('fc-toast-text').textContent)})`);
+  const beforeFailUndo = failing.posted.length;
+  failing.undo();
+  assert(failing.posted.length === beforeFailUndo, 'Undo does nothing for a removal that failed');
+  failing.key('z', { ctrlKey: true });
+  assert(failing.last().type === 'frame-marker-restored' && failing.last().marker.id === 'a' && JSON.stringify(failing.rowIds()) === '["a","b","c"]' && failing.doc.getElementById('fc-toast-text').textContent === '',
+    'Ctrl+Z still undoes the earlier removal, which clears the failure');
+  failing.window.close();
+
+  // an entry of capture.json that is not an object is not a marker: it is not listed, so a removal never waits on it
+  const nulls = openCorrelator({ title: 'nulls', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [null, abc[1]] });
+  assert(JSON.stringify(nulls.rowIds()) === '["b"]' && nulls.attr('data-marker-count') === '1', 'a null entry is not listed');
+  nulls.row('b').querySelector('button.x').click();
+  nulls.undo();
+  assert(nulls.last().type === 'frame-marker-restored' && nulls.last().index === 1 && JSON.stringify(nulls.stored()) === JSON.stringify([null, abc[1]]),
+    'the marker beside it is removed and restored at its index');
+  nulls.window.close();
 
   // the label limit comes from the host model (MAX_MARKER_LABEL_LENGTH); anything but a positive integer is 80
   const small = openCorrelator({ title: 'limit', fps: 1, selectedIndex: 0, frames: frames.slice(0, 3), maxMarkerLabelLength: 5 });

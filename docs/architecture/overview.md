@@ -250,7 +250,8 @@ multi-VM / Codespace topology.
 - Markers are removed with Undo instead of a confirmation. The page posts `frame-marker-removed` and
   `frame-marker-restored`; the host matches the stored marker by `id`, `kind`, `instantMs` and `frameIndex`
   and writes `capture.json` only when one matches. It answers each removal with `frame-marker-removal`,
-  the index the marker had in `capture.json`, and Undo restores the marker at that index, so an agent's
+  the index the marker had in `capture.json` (or `failed` when the file could not be written, and the page
+  puts the marker back), and Undo restores the marker at that index, so an agent's
   edit in between does not reorder the file. **Remove Capture Markers…** removes markers from a capture
   on disk, and the MCP tool `remove_capture_marker` is the agent's counterpart of `add_capture_marker`
   (LBA-REQ-115).

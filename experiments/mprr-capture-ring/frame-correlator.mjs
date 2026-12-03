@@ -237,6 +237,8 @@ const SCRIPT = `
   var removals = [];
   // removals posted to the host and not yet acknowledged, by request number; Undo waits for them
   var pendingRemovals = {};
+  // the last removal the host could not write to capture.json, which still holds the marker: { entry, error }
+  var removalFailure = null;
   var removalSeq = 0;
   var markerSeq = 0;
 
@@ -403,6 +405,12 @@ const SCRIPT = `
   }
   function showUndo() {
     var pending = pendingRemovalList();
+    if (removalFailure && !pending.length) {
+      toast.className = 'on';
+      toastText.textContent = 'Could not remove marker at ' + frameText(removalFailure.entry.m) + ' (' + removalFailure.error + '); it is still stored. ';
+      undoBtn.disabled = true;
+      return;
+    }
     var last = pending.length ? pending[pending.length - 1] : removals[removals.length - 1];
     toast.className = last ? 'on' : '';
     toastText.textContent = !last ? '' : (pending.length ? 'Removing marker at ' : 'Removed marker at ') + frameText(last.entry.m) + ': ';
@@ -413,6 +421,7 @@ const SCRIPT = `
   function removeMarker(entry) {
     var index = markers.indexOf(entry);
     if (index < 0) { return; }
+    removalFailure = null;
     markers.splice(index, 1);
     if (entry.pin && entry.pin.parentNode) { entry.pin.parentNode.removeChild(entry.pin); }
     entry.pin = null;
@@ -428,13 +437,19 @@ const SCRIPT = `
     showUndo();
     renderList();
   }
-  // the host's answer to a removal: the index capture.json had the marker at, or null when it no longer held it
-  // (removed elsewhere), which leaves nothing to put back
+  // the host's answer to a removal: the index capture.json had the marker at; null when it no longer held it (removed
+  // elsewhere), which leaves nothing to put back; or failed when capture.json could not be written and still holds
+  // the marker, which then comes back here too
   function removalAcknowledged(msg) {
     var removal = pendingRemovals[msg.removal];
     if (!removal) { return; }
     delete pendingRemovals[msg.removal];
-    if (typeof msg.index === 'number') {
+    if (typeof msg.failed === 'string') {
+      markers.splice(Math.min(removal.index, markers.length), 0, removal.entry);
+      drawMarkerPin(removal.entry);
+      removalFailure = { entry: removal.entry, error: msg.failed };
+      renderList();
+    } else if (typeof msg.index === 'number') {
       removal.hostIndex = msg.index;
       removals.push(removal);
     }
@@ -444,6 +459,7 @@ const SCRIPT = `
     if (pendingRemovalList().length) { return; }
     var last = removals.pop();
     if (!last) { return; }
+    removalFailure = null;
     markers.splice(Math.min(last.index, markers.length), 0, last.entry);
     drawMarkerPin(last.entry);
     post({ type: 'frame-marker-restored', marker: last.entry.stored, index: last.hostIndex });
@@ -514,13 +530,15 @@ const SCRIPT = `
     e.preventDefault();
   });
 
-  // pre-seeded markers, in capture.json order; each keeps the marker as stored, which a removal posts back
+  // pre-seeded markers, in capture.json order; each keeps the marker as stored, which a removal posts back. An entry
+  // that is not an object is not a marker: it is not shown, so it cannot be posted for removal.
   (model.markers || []).forEach(function (mk) {
+    if (!mk || typeof mk !== 'object') { return; }
     markerSeq += 1;
-    var inst = (mk && mk.instantMs != null) ? mk.instantMs : ((mk && mk.frameIndex != null) ? tMsOf(mk.frameIndex) : 0);
-    var grab = (mk && mk.imageGrab) ? mk.imageGrab : grabNearestImage(inst);
-    var fi = (mk && mk.frameIndex != null) ? mk.frameIndex : (grab.nearestFrameIndex == null ? 0 : grab.nearestFrameIndex);
-    addMarker({ id: (mk && mk.id) || ('m-seed-' + markerSeq), instantMs: inst, frameIndex: fi, kind: (mk && mk.kind) || 'seed', label: (mk && typeof mk.label === 'string') ? mk.label : undefined, imageGrab: grab }, mk);
+    var inst = mk.instantMs != null ? mk.instantMs : (mk.frameIndex != null ? tMsOf(mk.frameIndex) : 0);
+    var grab = mk.imageGrab ? mk.imageGrab : grabNearestImage(inst);
+    var fi = mk.frameIndex != null ? mk.frameIndex : (grab.nearestFrameIndex == null ? 0 : grab.nearestFrameIndex);
+    addMarker({ id: mk.id || ('m-seed-' + markerSeq), instantMs: inst, frameIndex: fi, kind: mk.kind || 'seed', label: typeof mk.label === 'string' ? mk.label : undefined, imageGrab: grab }, mk);
   });
   renderList();
   updateLabelLeft();
