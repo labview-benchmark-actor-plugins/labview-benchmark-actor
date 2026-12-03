@@ -16,6 +16,9 @@
   result.json, rows.json, frames.jsonl, ring.json, frame-grab-times.txt, a crop of one frame's barcode and the
   logs; the PNGs stay in the sandbox. The sandbox has no network and is stopped at the end. Sandbox runs queue on
   the mutex Local\ecosystem-wsb-test. Nothing runs on this host but wsb.
+  -Results names a new folder for this run (default %TEMP%\frame-clock-<yyyyMMdd-HHmmss>). A folder that already
+  exists is refused before anything runs, as the station drivers refuse an existing -Out; nothing is deleted on this
+  host.
 
 .EXAMPLE
   .\Invoke-FrameClockProbe.ps1 -FfmpegDir C:\tools\ffmpeg\bin
@@ -34,6 +37,7 @@ param(
   [switch] $Cold
 )
 $ErrorActionPreference = 'Stop'
+if ($Results -and (Test-Path -LiteralPath $Results)) { throw "LBA_USAGE: -Results $Results already exists; every run writes a new results folder" }
 if (-not $Repo) { $Repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path }
 $FfmpegDir = (Resolve-Path $FfmpegDir).Path
 if (-not (Test-Path (Join-Path $FfmpegDir 'ffmpeg.exe'))) { throw "no ffmpeg.exe in $FfmpegDir" }
@@ -45,9 +49,8 @@ if (-not $NodeDir) {
 $modules = Get-Item (Join-Path $Repo 'node_modules') -Force
 $modulesDir = if ($modules.LinkType) { @($modules.Target)[0] } else { $modules.FullName }
 if (-not $Results) { $Results = Join-Path $env:TEMP "frame-clock-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
-New-Item -ItemType Directory -Force -Path $Results | Out-Null
+New-Item -ItemType Directory -Path $Results | Out-Null
 $Results = (Resolve-Path $Results).Path
-Remove-Item (Join-Path $Results '*') -Recurse -Force -ErrorAction SilentlyContinue
 
 $logon = @'
 # Written by Invoke-FrameClockProbe.ps1; runs in the sandbox once its user has logged on.

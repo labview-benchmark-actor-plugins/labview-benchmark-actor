@@ -131,5 +131,6 @@ configuration disables networking and `-Network` exits 2, that the key map is re
 no key path is copied in, that `release-stage-win.ps1` keeps the hyperv order, that a planted private key exits 5, that
 a signed decision other than `-Verdict` is refused (exit 5) and a UI record of another decision is deleted, that a stale
 step `.exit` file is never read as a new step's result, that a `node.exe` without the `.nvmrc` ProductVersion is
-refused, and that `-WhatIf` calls no `wsb`. The pwsh cases need pwsh on Windows and are reported as skipped elsewhere. Run it inside
+refused, that the painted-clock harness refuses an existing `-Results` folder and leaves its files
+untouched, and that `-WhatIf` calls no `wsb`. The pwsh cases need pwsh on Windows and are reported as skipped elsewhere. Run it inside
 a Sandbox or on the Linux workstation, as all repository code.

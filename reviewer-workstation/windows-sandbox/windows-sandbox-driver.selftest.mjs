@@ -373,6 +373,35 @@ test('S13', 'a node.exe without the .nvmrc ProductVersion (empty, non-PE) is ref
   assert.match(plan[step(plan, 'sbx-run', 'bootstrap')].detail, new RegExp(`node --version must be v${process.version.slice(1).replace(/\./g, '\\.')}`));
 }, { needsPwsh: true });
 
+// The candidate's painted-clock harness (exercise.ps1 -Suite painted-clock) runs under Windows PowerShell. Its PATH
+// leads to a wsb.cmd that only records that it was called.
+const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+const probeScript = join(root, 'experiments', 'mprr-capture-ring', 'frame-clock', 'Invoke-FrameClockProbe.ps1');
+function frameClockProbe(params) {
+  const bin = join(work, 'fc-bin');
+  put(join(bin, 'wsb.cmd'), '@echo called> "%~dp0called.txt"\r\n@exit /b 1\r\n');
+  rmSync(join(bin, 'called.txt'), { force: true });
+  const repo = join(work, 'fc-repo');
+  mkdirSync(join(repo, 'node_modules'), { recursive: true });
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', probeScript, '-FfmpegDir', join(kit, 'ffmpeg', 'bin'), '-Repo', repo, '-NodeDir', node];
+  for (const [k, v] of Object.entries(params)) args.push(`-${k}`, String(v));
+  const r = spawnSync('powershell.exe', args, { encoding: 'utf8', env: { ...process.env, [pathKey]: `${bin};${process.env[pathKey]}` } });
+  return { ...r, text: `${r.stdout}${r.stderr}`.replace(/\s+/g, ''), wsbCalled: existsSync(join(bin, 'called.txt')) };
+}
+
+test('S14', 'the painted-clock harness refuses an existing -Results folder before anything runs and leaves its files untouched', () => {
+  const results = join(work, 'fc-existing');
+  put(join(results, 'keep.txt'), 'keep');
+  put(join(results, 'sub', 'nested.txt'), 'nested');
+  const r = frameClockProbe({ Results: results });
+  assert.notEqual(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.text, /LBA_USAGE:-Results.*alreadyexists;everyrunwritesanewresultsfolder/, r.stdout + r.stderr);
+  assert.deepEqual(readdirSync(results).sort(), ['keep.txt', 'sub']);
+  assert.equal(readFileSync(join(results, 'keep.txt'), 'utf8'), 'keep');
+  assert.equal(readFileSync(join(results, 'sub', 'nested.txt'), 'utf8'), 'nested');
+  assert.ok(!r.wsbCalled, 'the harness called wsb');
+}, { needsPwsh: true });
+
 let passed = 0;
 let skipped = 0;
 try {
