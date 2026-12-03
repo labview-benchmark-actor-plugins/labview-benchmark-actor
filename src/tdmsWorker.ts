@@ -17,6 +17,8 @@ export interface TdmsWorkerData {
   capBytes?: number;
   /** LBA-SYS-REQ-005: a shared word the sink sets to 1 while PNG frames wait for the drive in the ring. */
   backlog?: Int32Array;
+  /** LBA-REQ-110: the capture each series is written for, named in its TDMS_OWNER_FILE. */
+  owner?: string;
 }
 
 /** How often a waiting worker checks the PNG backlog again, in case a wake-up was missed. */
@@ -111,6 +113,7 @@ export function createTdmsWorkerHandler(data: TdmsWorkerData, post: (message: Td
         stream: info,
         pace: () => waitWhilePngBacklog(data.backlog),
         parent: tdmsFolder,
+        owner: data.owner,
       });
       series.set(info.stream, writer);
     }
