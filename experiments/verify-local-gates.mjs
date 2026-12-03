@@ -3555,23 +3555,32 @@ check('net-default-graceful', () => {
 // dispatch, REST-only GitHubGraphQL, Config fields) run in lbabus's CI: the cli-help-lists-no-discussion-subcommands
 // case and ci/source-guards.sh (#57 slice 3).
 
-// LBA-REQ-011 (extended): the frame-correlator CLICK-TO-MARKER wiring. Browser-free self-test (the built document
-// embeds the click-to-marker runtime + the authoritative classifyPointerGesture / resolveMarkerImageGrab spec the
-// runtime mirrors), plus a REPLAY of the committed REAL-pointer Playwright receipt: a real Chromium CLICK drops
-// exactly one marker, grabs the nearest frame image within tolerance, and posts it to the host, while a real DRAG
-// scrubs the selected frame and drops NO marker.
-check('frame-correlator-click-marker', () => {
+// LBA-REQ-114 / LBA-REQ-115: the frame-correlator MARKERS. Browser-free self-test (the built document embeds the
+// marker runtime, the label field, Add marker, the marker list and Undo, and the authoritative resolveMarkerImageGrab
+// spec the runtime mirrors), plus a REPLAY of the committed REAL-pointer Playwright receipt: a real Chromium click,
+// drag or double-click on the timeline only scrubs; Add marker, Enter and M add one user-marker at the reference
+// line with the trimmed label; x, Delete and Backspace remove the selected marker at once, and Undo and Ctrl+Z put it
+// back once the host answers that it stored it; a failed Undo keeps it removed and can be tried again; a failed add
+// takes the marker off and puts its label back.
+check('frame-correlator-markers', () => {
   execFileSync(process.execPath, [join(here, 'mprr-capture-ring', 'frameCorrelatorMarkers.selftest.mjs')], { stdio: 'pipe' });
   const r = JSON.parse(readFileSync(join(here, 'mprr-capture-ring', 'fixtures', 'frame-correlator-markers-playwright-receipt.json'), 'utf8'));
-  assert(r.schema === 'labview-benchmark-actor/frame-correlator-markers-receipt@v1' && r.requirement === 'LBA-REQ-011', 'committed marker receipt shape');
+  assert(r.schema === 'labview-benchmark-actor/frame-correlator-markers-receipt@v2' && JSON.stringify(r.requirements) === JSON.stringify(['LBA-REQ-114', 'LBA-REQ-115']), 'committed marker receipt shape');
   assert(r.pass === true, 'the committed real-pointer marker proof must pass');
   const byName = Object.fromEntries((r.checks || []).map((c) => [c.name, c.pass]));
-  for (const name of ['click drops exactly one marker', 'click marker image admitted within tolerance', 'click posts a frame-marker to the host', 'drag scrubs the selected frame', 'drag drops no new marker', 'double-click drops exactly one marker', 'double-click posts exactly one marker to the host', 'no page errors']) {
+  for (const name of [
+    'a click moves the reference line', 'a click adds no marker', 'a drag adds no marker', 'a double-click adds no marker', 'the arrow keys move the reference line',
+    'Add marker adds exactly one marker', 'the marker is at the reference-line frame', 'the marker is a user-marker with the trimmed label',
+    'M and [ typed in the label field go into the label', 'Enter in the label field adds a marker at the line', 'a label over 80 characters is refused',
+    'M adds an unlabelled marker at the line', '] and [ select the next and previous marker', 'x removes the marker at once', 'Undo puts the marker back at its index',
+    'Delete and Backspace remove the selected marker', 'Ctrl+Z restores the last removal first', 'Undo restores at the index capture.json gave, after an edit elsewhere',
+    'Undo waits for the host before the marker comes back', 'the marker comes back once the host stored it', 'a failed Undo keeps the marker removed and offers Undo again',
+    'Undo tries the failed restore again', 'a failed add takes the marker off and puts its label back', 'no page errors',
+  ]) {
     assert(byName[name] === true, `real-pointer proof: ${name}`);
   }
-  return { selftest: 'frameCorrelatorMarkers 4/4', playwright: `${(r.checks || []).filter((c) => c.pass).length}/${(r.checks || []).length} real-pointer checks` };
+  return { selftest: 'frameCorrelatorMarkers 3/3', playwright: `${(r.checks || []).filter((c) => c.pass).length}/${(r.checks || []).length} real-pointer checks` };
 });
-
 // CROSS-PLANE TREND-OF-TRENDS receipt: the WIN launchMs trend vs the LINUX launchMs trend (both REAL, both on
 // main). Re-computes the receipt from the two committed trends + asserts it matches the committed receipt
 // (no-rot). The cross-hypervisor mean delta is a WITNESS (substrate bias) -- reported, never gated; the gate is

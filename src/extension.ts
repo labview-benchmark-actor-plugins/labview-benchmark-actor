@@ -10,7 +10,18 @@ import * as path from 'node:path';
 import { registerBenchmarkActorMcpServerProvider } from './mcp/benchmarkActorMcpServerProvider';
 import { ActiveCapturePlane, ActiveCaptureState, buildActiveCaptureSession, newCaptureRunId, writeActiveCaptureSession } from './captureSession';
 import { exportCaptureClip, parseClipArgs } from './captureClip';
-import { appendCaptureMarker, MarkerImageGrabFn, resolveCaptureDir } from './captureMarkers';
+import {
+  appendCaptureMarker,
+  isTwinMarker,
+  listCaptureDirs,
+  MarkerImageGrabFn,
+  MAX_MARKER_LABEL_LENGTH,
+  removeCaptureMarker,
+  removeCaptureMarkersAt,
+  resolveCaptureDir,
+  restoreCaptureMarker,
+  validateMarkerLabel
+} from './captureMarkers';
 import { GpuSampler, gpuSeriesReport, nvidiaSmiRunner, startGpuSampler } from './gpuSamples';
 import { assembleCaptureFromDir, CaptureBuilder, frameFilesInSequence, LaunchCaptureRecord, readResourceSamples } from './captureAssemble';
 import { CaptureStorage, captureMinFreeBytes, DEFAULT_CAPTURE_MIN_FREE_GIB, preflightCaptureStorage, resolveCaptureStorage } from './captureStorage';
@@ -964,7 +975,7 @@ export function buildCorrelatorModel(
   markers: unknown,
   diskNames: unknown,
   capture: { workload?: unknown; fps?: unknown; gpu?: unknown } = {}
-): { title: string; fps: number; selectedIndex: number; frames: unknown[]; markers: unknown[]; diskNames: unknown; gpuQueryFallback?: unknown; gpuSeries?: unknown } {
+): { title: string; fps: number; selectedIndex: number; frames: unknown[]; markers: unknown[]; maxMarkerLabelLength: number; diskNames: unknown; gpuQueryFallback?: unknown; gpuSeries?: unknown } {
   const frames = Array.isArray(framesModel) ? framesModel : [];
   const existingMarkers = Array.isArray(markers) ? markers : [];
   const selectedIndex = clampFrameIndex(initialIndex, frames.length);
@@ -972,7 +983,8 @@ export function buildCorrelatorModel(
   const title = capture.workload === 'desktop-capture' ? 'Desktop capture' : 'LabVIEW launch \u2014 frame correlator';
   const gpuQueryFallback = capture.gpu && typeof capture.gpu === 'object' ? (capture.gpu as { queryFallback?: unknown }).queryFallback : undefined;
   const gpuSeries = gpuSeriesReport(capture.gpu);
-  return { title, fps, selectedIndex, frames, markers: existingMarkers, diskNames, ...(gpuQueryFallback ? { gpuQueryFallback } : {}), ...(gpuSeries ? { gpuSeries } : {}) };
+  // LBA-REQ-114: the label field checks the same limit as validateMarkerLabel.
+  return { title, fps, selectedIndex, frames, markers: existingMarkers, maxMarkerLabelLength: MAX_MARKER_LABEL_LENGTH, diskNames, ...(gpuQueryFallback ? { gpuQueryFallback } : {}), ...(gpuSeries ? { gpuSeries } : {}) };
 }
 
 /** Map one capture frame + its (webview) image src into the correlator's per-frame model (pure). */
@@ -1810,26 +1822,173 @@ async function openCorrelatorForCapture(
   const model = buildCorrelatorModel(framesModel, initialIndex, record.markers, record.diskNames, record);
   panel.webview.html = correlator.buildFrameCorrelatorHtml(model, getNonce(), panel.webview.cspSource);
 
-  // Persist a CLICK marker into the capture metadata ("mouse click -> label in metadata"): the webview posts
-  // { type:'frame-marker', marker } on each click; append it to capture.json so markers survive a reopen.
+  // Persist the correlator's marker edits into the capture metadata so they survive a reopen: an added marker
+  // (LBA-REQ-114) and a removal or its Undo (LBA-REQ-115). Every one of them with a request number is answered,
+  // because the correlator waits for each answer, and `failed` says why capture.json could not be read or written:
+  // - an add (`add`) as frame-marker-add, with `failed` also when the marker is not an object, its label is refused
+  //   or capture.json already holds an exact twin of it; with `failed` the correlator takes the marker off again;
+  // - a removal (`removal`) as frame-marker-removal, with the index capture.json had the marker at, which Undo
+  //   restores it to; null when no stored marker matched (or the posted one is not a marker); with `failed`
+  //   capture.json still holds the marker;
+  // - an Undo (`restore`) as frame-marker-restore, with the index capture.json got the marker back at; null when it
+  //   already held it (or the posted one is not a marker); the correlator shows the marker again only without `failed`.
+  // Other messages are ignored.
   const capturePath = path.join(dir, 'capture.json');
   panel.webview.onDidReceiveMessage(
-    (msg: { type?: string; marker?: unknown } | undefined) => {
-      if (!msg || msg.type !== 'frame-marker' || !msg.marker) {
+    (msg: CorrelatorMarkerMessage | undefined) => {
+      if (!msg || !CORRELATOR_MARKER_MESSAGES.has(String(msg.type))) {
         return;
       }
-      try {
-        const count = appendCaptureMarker(capturePath, msg.marker);
-        const m = msg.marker as { frameIndex?: unknown };
-        output.appendLine(`persisted frame-marker @frame ${String(m.frameIndex)} (${count} total) to ${capturePath}`);
-      } catch (err) {
-        output.appendLine(`failed to persist frame-marker: ${String(err)}`);
+      const outcome: CorrelatorMarkerOutcome = msg.marker && typeof msg.marker === 'object'
+        ? applyCorrelatorMarkerMessage(output, capturePath, msg)
+        : { index: null, ...(msg.type === 'frame-marker' ? { failed: 'the marker is not an object' } : {}) };
+      const failed = outcome.failed === undefined ? {} : { failed: outcome.failed };
+      if (msg.type === 'frame-marker-removed' && typeof msg.removal === 'number') {
+        void panel.webview.postMessage({ type: 'frame-marker-removal', removal: msg.removal, index: outcome.index, ...failed });
+      } else if (msg.type === 'frame-marker-restored' && typeof msg.restore === 'number') {
+        void panel.webview.postMessage({ type: 'frame-marker-restore', restore: msg.restore, index: outcome.index, ...failed });
+      } else if (msg.type === 'frame-marker' && typeof msg.add === 'number') {
+        void panel.webview.postMessage({ type: 'frame-marker-add', add: msg.add, ...failed });
       }
     },
     undefined,
     context.subscriptions
   );
   output.appendLine(`correlator opened for ${dir} (${framesModel.length} frames)`);
+}
+
+interface CorrelatorMarkerMessage {
+  type?: string;
+  marker?: unknown;
+  index?: unknown;
+  removal?: unknown;
+  restore?: unknown;
+  add?: unknown;
+}
+const CORRELATOR_MARKER_MESSAGES: ReadonlySet<string> = new Set(['frame-marker', 'frame-marker-removed', 'frame-marker-restored']);
+
+/**
+ * The index a removed marker had in capture.json, or a restored one got there (else null), and why capture.json
+ * could not be read or written, or did not store an added marker.
+ */
+interface CorrelatorMarkerOutcome {
+  index: number | null;
+  failed?: string;
+}
+
+/** LBA-REQ-114/115: apply one correlator marker message to capture.json; the Output line names the marker. */
+function applyCorrelatorMarkerMessage(output: vscode.OutputChannel, capturePath: string, msg: CorrelatorMarkerMessage): CorrelatorMarkerOutcome {
+  const marker = msg.marker as { frameIndex?: unknown; label?: unknown };
+  const frame = String(marker.frameIndex);
+  try {
+    if (msg.type === 'frame-marker-removed') {
+      const removed = removeCaptureMarker(capturePath, marker);
+      output.appendLine(
+        removed
+          ? `removed marker @frame ${frame} (index ${removed.index}) from ${capturePath}: ${JSON.stringify(removed.marker)}`
+          : `frame-marker-removed: no stored marker matches, capture.json is unchanged: ${JSON.stringify(marker)}`
+      );
+      return { index: removed ? removed.index : null };
+    }
+    if (msg.type === 'frame-marker-restored') {
+      const index = restoreCaptureMarker(capturePath, marker, msg.index);
+      output.appendLine(
+        index === null
+          ? `frame-marker-restored: not restored (already stored, or not a marker), capture.json is unchanged: ${JSON.stringify(marker)}`
+          : `restored marker @frame ${frame} at index ${index} in ${capturePath}: ${JSON.stringify(marker)}`
+      );
+      return { index };
+    }
+    let stored: unknown = marker;
+    if (marker.label !== undefined) {
+      try {
+        stored = { ...marker, label: validateMarkerLabel(marker.label) };
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        output.appendLine(`frame-marker refused (${reason}), capture.json is unchanged: ${JSON.stringify(marker)}`);
+        return { index: null, failed: reason };
+      }
+    }
+    // appendCaptureMarker skips an exact twin (#138) without a word; the correlator, which shows the marker, is told
+    const held = (JSON.parse(readFileSync(capturePath, 'utf8')) as { markers?: unknown }).markers;
+    if (Array.isArray(held) && held.some((existing) => isTwinMarker(existing, stored))) {
+      output.appendLine(`frame-marker not stored (capture.json already holds an exact twin of it), capture.json is unchanged: ${JSON.stringify(marker)}`);
+      return { index: null, failed: 'capture.json already holds an exact twin of it' };
+    }
+    const count = appendCaptureMarker(capturePath, stored);
+    output.appendLine(`persisted frame-marker @frame ${frame} (${count} total) to ${capturePath}`);
+  } catch (err) {
+    output.appendLine(`failed to persist ${String(msg.type)}: ${String(err)}`);
+    return { index: null, failed: err instanceof Error ? err.message : String(err) };
+  }
+  return { index: null };
+}
+
+interface MarkerPickItem extends vscode.QuickPickItem {
+  index: number;
+  instantMs: number;
+}
+
+/** One quick-pick row per stored marker: frame (from 1, as the correlator shows it), time, kind, label, index. */
+function markerPickItem(marker: unknown, index: number, twin: boolean): MarkerPickItem {
+  const m = (marker && typeof marker === 'object' ? marker : {}) as Record<string, unknown>;
+  const timed = typeof m.instantMs === 'number' && Number.isFinite(m.instantMs);
+  const frame = typeof m.frameIndex === 'number' ? `frame ${m.frameIndex + 1}` : 'no frame';
+  const time = timed ? `t=${Math.round(m.instantMs as number)} ms` : 't=?';
+  return {
+    label: `${frame} \u00b7 ${time} \u00b7 ${typeof m.kind === 'string' ? m.kind : 'marker'}`,
+    ...(typeof m.label === 'string' ? { description: m.label } : {}),
+    detail: `index ${index}${typeof m.id === 'string' ? `, id ${m.id}` : ''}${twin ? ', exact twin of an earlier marker' : ''}`,
+    picked: twin,
+    index,
+    instantMs: timed ? (m.instantMs as number) : Number.POSITIVE_INFINITY
+  };
+}
+
+// LBA-REQ-115: remove markers from a capture on disk. The latest capture, or the one the user picks; every marker in a
+// multi-select quick pick in time order, the later marker of each exact twin pair already selected; one write.
+async function removeCaptureMarkersCommand(context: vscode.ExtensionContext, output: vscode.OutputChannel): Promise<void> {
+  try {
+    const captures = listCaptureDirs(capturesRoot(context));
+    if (captures.length === 0) {
+      void vscode.window.showInformationMessage('No LabVIEW capture yet. Run "Capture LabVIEW Launch" to record one.');
+      return;
+    }
+    let capture = captures[0];
+    if (captures.length > 1) {
+      const pick = await vscode.window.showQuickPick(
+        captures.map((c, i) => ({ label: c.runId, ...(i === 0 ? { description: 'latest' } : {}), capture: c })),
+        { title: 'Remove Capture Markers', placeHolder: 'Pick the capture (the latest is first)' }
+      );
+      if (!pick) return;
+      capture = pick.capture;
+    }
+    const capturePath = path.join(capture.dir, 'capture.json');
+    const record = JSON.parse(readFileSync(capturePath, 'utf8')) as { markers?: unknown };
+    const markers: unknown[] = Array.isArray(record.markers) ? record.markers : [];
+    if (markers.length === 0) {
+      void vscode.window.showInformationMessage(`Capture ${capture.runId} has no markers.`);
+      return;
+    }
+    const items = markers
+      .map((marker, index) => markerPickItem(marker, index, markers.slice(0, index).some((earlier) => isTwinMarker(earlier, marker))))
+      .sort((a, b) => a.instantMs - b.instantMs || a.index - b.index);
+    const chosen = await vscode.window.showQuickPick(items, {
+      title: `Remove Capture Markers: capture ${capture.runId}`,
+      placeHolder: 'Select the markers to remove (exact twins are already selected)',
+      canPickMany: true
+    });
+    if (!chosen || chosen.length === 0) return;
+    // The picked indexes are into the markers listed above; an agent may have changed capture.json meanwhile.
+    const removed = removeCaptureMarkersAt(capturePath, chosen.map((item) => item.index), markers);
+    for (const { marker, index } of removed) {
+      const frame = String((marker as { frameIndex?: unknown } | null)?.frameIndex);
+      output.appendLine(`removed marker @frame ${frame} (index ${index}) from ${capturePath}: ${JSON.stringify(marker)}`);
+    }
+    void vscode.window.showInformationMessage(`Removed ${removed.length} marker(s) from capture ${capture.runId}.`);
+  } catch (err) {
+    reportUiError(output, 'Remove Capture Markers', err);
+  }
 }
 
 // #134 slice 1: export the frames between two markers of the latest local capture as an MP4 inside that capture's
@@ -2324,6 +2483,9 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand('labviewBenchmarkActor.exportClip', () =>
       exportClipCommand(context, output)
+    ),
+    vscode.commands.registerCommand('labviewBenchmarkActor.removeCaptureMarkers', () =>
+      removeCaptureMarkersCommand(context, output)
     )
   );
 

@@ -149,12 +149,33 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   Correlator shows dedicated memory as "of <total>" with its share, and the temperature as its own curve, or
   says the value was not reported or not sampled, judged from all of a GPU's samples rather than only those
   nearest the frames; older captures chart as before (LBA-REQ-113, LBA-SYS-REQ-010, #9).
+- The Benchmark Frame Correlator has an **Add marker** button and a label field. The button, Enter in the field
+  and M each add one `user-marker` at the frame under the reference line, with that frame's time and image and
+  the label typed: trimmed and at most 80 characters, the check agent cues use. The field shows the characters
+  left and clears after each marker. While it has focus, every key edits the field only. A marker that
+  `capture.json` could not store (it could not be read or written, or the label was refused) leaves the
+  correlator again, with its label back in the field and a message saying why. Markers stored as
+  `user-click` are still read (LBA-REQ-114, #10).
+- Markers can be removed. The correlator lists every marker under the timeline in time order. **×**, Delete or
+  Backspace remove the selected marker at once, and **Undo** or Ctrl+Z puts it back with its id, label and
+  place in `capture.json` once the extension has stored it again; when `capture.json` cannot be read or
+  written, the marker stays removed, the correlator says why, and **Undo** can try again, so no marker is
+  lost; **[** and **]** go to the previous and next marker. **Remove Capture Markers…**
+  removes markers from the latest or a picked capture, with the exact twins that 1.6.7 wrote already
+  selected, and removes nothing if the markers changed while the pick was open. The MCP tool `remove_capture_marker` lets an agent remove one marker by `id` or `markerIndex`.
+  Export Clip uses the markers that are left (LBA-REQ-115, #10).
 - A System Requirements Specification, `docs/requirements/syrs.md` (published in the wiki as
   `System-Requirements-Specification`), holds what the system around the extension shall do: capture storage
   on the operator's drive and its checks, frames in RAM before the drive, RAM admission, the capture never
   slowed by TDMS, review in Measurement Data Viewer 0.6.0, each stream's resolution before its frames, and the
   wei05 layout (LBA-SYS-REQ-001 to LBA-SYS-REQ-008). LBA-REQ-108 to LBA-REQ-111 now state what the extension
   shall do and name their system requirements; #6 moves the older system-level rows of the SRS.
+
+### Changed
+
+- A click, drag or double-click on the frame correlator timeline only moves the reference line. It no longer
+  places a marker, so stray clicks and double-click twins are not written; markers are added with
+  **Add marker** (LBA-REQ-114, #10).
 
 ### Fixed
 
@@ -166,8 +187,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
   any kind (Ollama `message.thinking` included), a new "answer started" cue marks the first content or tool
   call, and tokens/s is output tokens over first token to done on both sides. Before, the local rate was
   computed over the answer only while `eval_count` included the thinking tokens, which overstated it.
-- A double-click in the frame correlator stored two identical user-click markers. It now drops one marker,
-  and `capture.json` never stores an exact twin (same kind, instant and frame). The default clip of
+- A double-click in the frame correlator stored two identical user-click markers. A click now adds no marker
+  (LBA-REQ-114), and `capture.json` never stores an exact twin (same kind, instant and frame). The default clip of
   **Export Clip Between Markers**, `export_capture_clip` and `node out/captureClip.js` counts existing twins
   once, so captures recorded with 1.6.7 still give the right clip (#138).
 - An ffmpeg that takes more than 5 seconds to answer `-version`, as a freshly installed one can the first time

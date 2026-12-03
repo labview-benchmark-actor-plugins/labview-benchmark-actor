@@ -120,5 +120,7 @@
 | LBA-REQ-111 | Capture frames are separated into streams, each announced by a short header | Proven | §3.3 Actor / run-result | — | T-111 | 7 |
 | LBA-REQ-112 | Captures take as many frames as the host ingests, up to a maximum frame rate | Proven | §3.3 Actor / run-result | — | T-112 | 7 |
 | LBA-REQ-113 | Captures record each GPU's dedicated memory use and temperature | Proven | §3.7 Agentic-infrastructure | — | T-113 | 6 |
+| LBA-REQ-114 | Correlator markers are added on purpose at the reference line, with a label | Proven | §3.7 Agentic-infrastructure | — | T-114 | 8 |
+| LBA-REQ-115 | Correlator markers can be listed, removed and restored | Proven | §3.7 Agentic-infrastructure | — | T-115 | 11 |
 
-_Generated for 113 requirements._
+_Generated for 115 requirements._

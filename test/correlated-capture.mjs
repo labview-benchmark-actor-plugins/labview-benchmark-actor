@@ -2,7 +2,8 @@
 // Host-free tests for the correlated capture (#134 slices 1-3): the clip between two markers (src/captureClip.ts),
 // the nvidia-smi GPU samples + automatic GPU cues (src/gpuSamples.ts), the agent-cue markers that share the
 // user-click nearest-frame grab (src/captureMarkers.ts + media/markerImageGrab.mjs), their MCP tools
-// (export_capture_clip, add_capture_marker, get_benchmark_series runId) and the correlator's GPU curves.
+// (export_capture_clip, add_capture_marker, remove_capture_marker, get_benchmark_series runId), the correlator's GPU
+// curves, and the correlator's marker button, list, removal and Undo (LBA-REQ-114, LBA-REQ-115).
 // No real nvidia-smi or ffmpeg is needed: both are injected runners. Run after `npm run compile`.
 import { JSDOM } from 'jsdom';
 import { spawn } from 'node:child_process';
@@ -488,6 +489,66 @@ const grab = await markersMod.loadMarkerImageGrab(root);
   assert(JSON.stringify(stored) === JSON.stringify(twinA), 'the stored user-click marker keeps its id, fields and imageGrab shape');
 }
 
+// ---- 7b. LBA-REQ-115: remove, restore and remove-by-reference --------------------------------------------------
+{
+  const dir = join(work, 'remove');
+  mkdirSync(dir);
+  const capturePath = join(dir, 'capture.json');
+  const one = { id: 'm-500-1', instantMs: 500, frameIndex: 6, kind: 'user-marker', label: 'dialog shown', imageGrab: { nearestFrameIndex: 6, deltaMs: 0, admitted: true, imageSrc: 'f6.png' } };
+  const twin = { ...one, id: 'm-500-2' };
+  const legacy = { id: 'm-900-1', instantMs: 900, frameIndex: 11, kind: 'user-click', imageGrab: { nearestFrameIndex: 11, deltaMs: 12, admitted: true, imageSrc: null } };
+  const cue = { id: 'cue-90-4', instantMs: 90, frameIndex: 1, kind: 'agent-cue', label: 'tokens' };
+  const reset = (markers) => writeFileSync(capturePath, `${JSON.stringify({ fps: 12, frames: [{ index: 0, tMs: 0 }], markers }, null, 2)}\n`);
+  const storedMarkers = () => JSON.parse(readFileSync(capturePath, 'utf8')).markers;
+
+  assert(markersMod.sameStoredMarker(one, { ...one, label: 'other', imageGrab: null }) && !markersMod.sameStoredMarker(one, twin), 'the same stored marker is its id, kind, instant and frame');
+  assert(!markersMod.sameStoredMarker(one, { ...one, kind: 'user-click' }) && !markersMod.sameStoredMarker(one, { ...one, instantMs: 501 }) && !markersMod.sameStoredMarker(one, { ...one, frameIndex: 7 }) && !markersMod.sameStoredMarker(null, one), 'a different kind, instant or frame is another marker');
+
+  reset([one, twin, legacy]);
+  const removed = markersMod.removeCaptureMarker(capturePath, twin);
+  assert(removed && removed.index === 1 && JSON.stringify(removed.marker) === JSON.stringify(twin), 'removeCaptureMarker removes one of two twins and returns it with its index');
+  const afterRemove = JSON.parse(readFileSync(capturePath, 'utf8'));
+  assert(JSON.stringify(afterRemove.markers) === JSON.stringify([one, legacy]) && afterRemove.fps === 12 && afterRemove.frames.length === 1, 'the other twin, the user-click marker and the other fields stay');
+  const before = readFileSync(capturePath, 'utf8');
+  assert(markersMod.removeCaptureMarker(capturePath, { ...legacy, frameIndex: 12 }) === null && readFileSync(capturePath, 'utf8') === before, 'no match leaves capture.json byte-identical');
+
+  assert(markersMod.restoreCaptureMarker(capturePath, twin, 1) === 1 && JSON.stringify(storedMarkers()) === JSON.stringify([one, twin, legacy]), 'restoreCaptureMarker puts the marker back at its index');
+  const restoredText = readFileSync(capturePath, 'utf8');
+  assert(markersMod.restoreCaptureMarker(capturePath, twin, 0) === null && readFileSync(capturePath, 'utf8') === restoredText, 'a marker already stored is not restored twice');
+  for (const bad of [null, 'm', ['x']]) assert(markersMod.restoreCaptureMarker(capturePath, bad, 0) === null && readFileSync(capturePath, 'utf8') === restoredText, `a non-marker ${JSON.stringify(bad)} is not restored`);
+  reset([one]);
+  assert(markersMod.restoreCaptureMarker(capturePath, legacy, 9) === 1 && markersMod.restoreCaptureMarker(capturePath, cue, -1) === 2 && markersMod.restoreCaptureMarker(capturePath, twin, 0.5) === 3, 'an index past the end, negative or fractional appends');
+  assert(JSON.stringify(storedMarkers()) === JSON.stringify([one, legacy, cue, twin]), 'the appended markers keep their order');
+  reset([one, legacy]);
+  assert(markersMod.restoreCaptureMarker(capturePath, cue, 0) === 0 && storedMarkers()[0].id === 'cue-90-4', 'index 0 restores at the front');
+
+  reset([one, twin, legacy, cue]);
+  const many = markersMod.removeCaptureMarkersAt(capturePath, [3, 1, 1, 7, -1, 0.5]);
+  assert(JSON.stringify(many.map((r) => r.index)) === '[1,3]' && many[0].marker.id === 'm-500-2' && many[1].marker.id === 'cue-90-4', 'removeCaptureMarkersAt removes each valid index once, in stored order');
+  assert(JSON.stringify(storedMarkers()) === JSON.stringify([one, legacy]), 'the markers that were not chosen stay');
+  const keep = readFileSync(capturePath, 'utf8');
+  assert(markersMod.removeCaptureMarkersAt(capturePath, [5, -2]).length === 0 && readFileSync(capturePath, 'utf8') === keep, 'no valid index writes nothing');
+  // indexes chosen from a list that is no longer the stored one may name other markers: nothing is removed
+  let stale;
+  try { markersMod.removeCaptureMarkersAt(capturePath, [1], [legacy, one]); } catch (err) { stale = err; }
+  assert(/changed after they were listed, so none was removed/.test(String(stale?.message)) && readFileSync(capturePath, 'utf8') === keep, `a stale list removes nothing and is refused (got ${String(stale?.message)})`);
+  assert(markersMod.removeCaptureMarkersAt(capturePath, [1], [one, legacy]).map((r) => r.marker.id).join() === legacy.id && JSON.stringify(storedMarkers()) === JSON.stringify([one]), 'the list still stored is removed from');
+
+  reset([one, twin, legacy]);
+  const byIndex = markersMod.removeCaptureMarkerByRef(capturePath, { markerIndex: 2 });
+  assert(byIndex.index === 2 && byIndex.marker.id === 'm-900-1' && byIndex.remaining === 2 && storedMarkers().length === 2, 'removeCaptureMarkerByRef removes by index and reports the count left');
+  const byId = markersMod.removeCaptureMarkerByRef(capturePath, { id: 'm-500-2' });
+  assert(byId.index === 1 && byId.marker.id === 'm-500-2' && byId.remaining === 1 && JSON.stringify(storedMarkers()) === JSON.stringify([one]), 'removeCaptureMarkerByRef removes by a unique id');
+  reset([one, { ...legacy, id: 'm-500-1' }]);
+  const shared = readFileSync(capturePath, 'utf8');
+  await rejects(() => markersMod.removeCaptureMarkerByRef(capturePath, { id: 'm-500-1' }), /id "m-500-1" is held by markers 0, 1; give markerIndex instead/, 'an id two markers share is refused');
+  await rejects(() => markersMod.removeCaptureMarkerByRef(capturePath, { id: 'nope' }), /no marker has id "nope"/, 'an unknown id is refused');
+  await rejects(() => markersMod.removeCaptureMarkerByRef(capturePath, { markerIndex: 2 }), /markerIndex 2 is out of range: the capture has 2 marker\(s\)/, 'an index past the end is refused');
+  await rejects(() => markersMod.removeCaptureMarkerByRef(capturePath, { markerIndex: -1 }), /out of range/, 'a negative index is refused');
+  await rejects(() => markersMod.removeCaptureMarkerByRef(capturePath, {}), /give a marker id or a markerIndex/, 'no reference is refused');
+  assert(readFileSync(capturePath, 'utf8') === shared, 'a refused removal writes nothing');
+}
+
 // ---- 8. capture directory resolution -------------------------------------------------------------------------
 function makeCapture(rootDir, record, { meta = true, uuid = randomUUID() } = {}) {
   const dir = join(rootDir, `run-${uuid}`);
@@ -516,6 +577,9 @@ function makeCapture(rootDir, record, { meta = true, uuid = randomUUID() } = {})
   assert(explicit.runId === older.uuid && explicit.dir.endsWith(`run-${older.uuid}`), 'an explicit run id resolves case-insensitively');
   await rejects(() => markersMod.resolveCaptureDir(capRoot, randomUUID()), /not found/, 'an unknown run id is rejected');
   assert(markersMod.captureIdOf(older.dir) === older.uuid && markersMod.captureIdOf(join(work, 'plain-dir')) === 'plain-dir', 'captureIdOf is the run uuid, else the directory name');
+  const listed = markersMod.listCaptureDirs(capRoot);
+  assert(listed.length === 2 && listed[0].runId === newer.uuid && listed[1].runId === older.uuid && listed[1].dir.endsWith(`run-${older.uuid}`), 'listCaptureDirs lists the real captures, latest first');
+  assert(markersMod.listCaptureDirs(join(work, 'nope')).length === 0 && markersMod.listCaptureDirs('').length === 0, 'listCaptureDirs of a missing root is empty');
 }
 
 // ---- 9. clip planning + export (slice 1) ---------------------------------------------------------------------
@@ -707,7 +771,8 @@ const click = (frameIndex, admitted = true, extra = {}) => ({ id: `m-${frameInde
     pollCoordinationBus: fake('poll'),
     postCoordinationNote: fake('note'),
     exportCaptureClip: async (args) => ({ content: [{ type: 'text', text: JSON.stringify(args) }] }),
-    addCaptureMarker: async (args) => ({ content: [{ type: 'text', text: JSON.stringify(args) }] })
+    addCaptureMarker: async (args) => ({ content: [{ type: 'text', text: JSON.stringify(args) }] }),
+    removeCaptureMarker: async (args) => ({ content: [{ type: 'text', text: JSON.stringify(args) }] })
   };
   const call = (name, args, d = deps) => core.handleBenchmarkActorMcpMessage({ id: 1, method: 'tools/call', params: { name, arguments: args } }, d);
   const list = await core.handleBenchmarkActorMcpMessage({ id: 1, method: 'tools/list' }, deps);
@@ -715,6 +780,8 @@ const click = (frameIndex, admitted = true, extra = {}) => ({ id: `m-${frameInde
   assert(tools.export_capture_clip && tools.add_capture_marker, 'tools/list publishes export_capture_clip and add_capture_marker');
   assert(!core.OLLAMA_DEFAULT_TOOLS.has('export_capture_clip') && !core.OLLAMA_DEFAULT_TOOLS.has('add_capture_marker'), 'the new capture tools are opt-in (not in OLLAMA_DEFAULT_TOOLS)');
   assert(tools.add_capture_marker.inputSchema.properties.label.maxLength === 80 && tools.get_benchmark_series.inputSchema.properties.runId, 'schemas carry the label limit and the series runId');
+  const removeSchema = tools.remove_capture_marker && tools.remove_capture_marker.inputSchema;
+  assert(removeSchema && removeSchema.additionalProperties === false && removeSchema.properties.id.minLength === 1 && removeSchema.properties.markerIndex.minimum === 0 && removeSchema.properties.markerIndex.type === 'integer' && !core.OLLAMA_DEFAULT_TOOLS.has('remove_capture_marker'), 'LBA-REQ-115: remove_capture_marker is listed, opt-in, with id and markerIndex');
 
   await call('get_benchmark_series', undefined);
   await call('get_benchmark_series', { runId: 'latest' });
@@ -727,6 +794,10 @@ const click = (frameIndex, admitted = true, extra = {}) => ({ id: `m-${frameInde
   assert(JSON.stringify(JSON.parse(markerCall.result.content[0].text)) === JSON.stringify({ label: 'model ready', runId: 'latest', instantMs: 12.5 }), 'add_capture_marker forwards a trimmed label and the instant');
   const frameMarker = await call('add_capture_marker', { frameIndex: 2, label: 'x' });
   assert(JSON.parse(frameMarker.result.content[0].text).frameIndex === 2, 'add_capture_marker forwards a frame index');
+  const removeById = await call('remove_capture_marker', { runId: 'latest', id: 'm-500-2' });
+  assert(JSON.stringify(JSON.parse(removeById.result.content[0].text)) === JSON.stringify({ runId: 'latest', id: 'm-500-2' }), 'remove_capture_marker forwards the run and the id');
+  const removeByIndex = await call('remove_capture_marker', { markerIndex: 0 });
+  assert(JSON.stringify(JSON.parse(removeByIndex.result.content[0].text)) === JSON.stringify({ markerIndex: 0 }), 'remove_capture_marker forwards an index (0 included)');
   for (const [name, args, pattern] of [
     ['get_benchmark_series', { runId: '../etc' }, /runId/],
     ['get_benchmark_series', [], /arguments must be an object/],
@@ -743,15 +814,28 @@ const click = (frameIndex, admitted = true, extra = {}) => ({ id: `m-${frameInde
     ['add_capture_marker', { instantMs: '1', label: 'x' }, /instantMs/],
     ['add_capture_marker', { label: 'x' }, /exactly one/],
     ['add_capture_marker', { instantMs: 1, frameIndex: 1, label: 'x' }, /exactly one/],
-    ['add_capture_marker', { kind: 'user-click', instantMs: 1, label: 'x' }, /unknown argument "kind"/]
+    ['add_capture_marker', { kind: 'user-click', instantMs: 1, label: 'x' }, /unknown argument "kind"/],
+    ['remove_capture_marker', undefined, /exactly one of "id" or "markerIndex"/],
+    ['remove_capture_marker', {}, /exactly one of "id" or "markerIndex"/],
+    ['remove_capture_marker', { id: 'a', markerIndex: 0 }, /exactly one of "id" or "markerIndex"/],
+    ['remove_capture_marker', { id: '' }, /"id" must be a non-empty string/],
+    ['remove_capture_marker', { id: 7 }, /"id" must be a non-empty string/],
+    ['remove_capture_marker', { markerIndex: -1 }, /"markerIndex" must be an integer >= 0/],
+    ['remove_capture_marker', { markerIndex: 1.5 }, /"markerIndex" must be an integer >= 0/],
+    ['remove_capture_marker', { markerIndex: '0' }, /"markerIndex" must be an integer >= 0/],
+    ['remove_capture_marker', { runId: '../etc', id: 'a' }, /runId/],
+    ['remove_capture_marker', { id: 'a', label: 'x' }, /unknown argument "label"/],
+    ['remove_capture_marker', ['a'], /arguments must be an object/]
   ]) {
     const res = await call(name, args);
     assert(res.error && res.error.code === -32602 && pattern.test(res.error.message), `${name} ${JSON.stringify(args)} -> -32602 ${res.error && res.error.message}`);
   }
-  const bare = { ...deps, exportCaptureClip: undefined, addCaptureMarker: undefined };
+  const bare = { ...deps, exportCaptureClip: undefined, addCaptureMarker: undefined, removeCaptureMarker: undefined };
   const unavailable = await call('export_capture_clip', {}, bare);
   const unavailableMarker = await call('add_capture_marker', { instantMs: 0, label: 'x' }, bare);
   assert(unavailable.result.isError && /capture tools are not available/.test(unavailable.result.content[0].text) && unavailableMarker.result.isError, 'servers without capture deps answer with a tool error');
+  const unavailableRemove = await call('remove_capture_marker', { id: 'a' }, bare);
+  assert(unavailableRemove.result.isError && /capture tools are not available/.test(unavailableRemove.result.content[0].text), 'remove_capture_marker without the capture deps is a tool error');
 }
 
 // ---- 11. MCP runner deps over a capture root -----------------------------------------------------------------
@@ -808,6 +892,25 @@ const click = (frameIndex, admitted = true, extra = {}) => ({ id: `m-${frameInde
   assert(again.markerIndex === 2 && again.marker.id === addedBody.marker.id && JSON.parse(readFileSync(join(cap.dir, 'capture.json'), 'utf8')).markers.length === 3, 'an identical cue is not stored twice; the stored one is reported (#138)');
   const addFail = await tools.addCaptureMarker({ runId: randomUUID(), instantMs: 0, label: 'x' });
   assert(addFail.isError && /not found/.test(addFail.content[0].text), 'a cue for an unknown capture is a tool error');
+
+  // LBA-REQ-115: remove_capture_marker over the capture root.
+  const capFile = join(cap.dir, 'capture.json');
+  const storedIds = () => JSON.parse(readFileSync(capFile, 'utf8')).markers.map((m) => m.id);
+  assert(JSON.stringify(storedIds()) === JSON.stringify(['m-0', 'm-2', addedBody.marker.id]), 'the capture holds two clicks and the cue');
+  const rmCue = await tools.removeCaptureMarker({ runId: cap.uuid, id: addedBody.marker.id });
+  const rmCueBody = JSON.parse(rmCue.content[0].text);
+  assert(!rmCue.isError && rmCueBody.runId === cap.uuid && rmCueBody.markerIndex === 2 && rmCueBody.marker.id === addedBody.marker.id && rmCueBody.markers === 2 && JSON.stringify(storedIds()) === '["m-0","m-2"]', 'remove_capture_marker removes a marker by id and reports it and the count left');
+  const rmFirst = JSON.parse((await tools.removeCaptureMarker({ runId: cap.uuid, markerIndex: 0 })).content[0].text);
+  assert(rmFirst.markerIndex === 0 && rmFirst.marker.id === 'm-0' && rmFirst.markers === 1 && JSON.stringify(storedIds()) === '["m-2"]', 'remove_capture_marker removes a marker by index');
+  const keepText = readFileSync(capFile, 'utf8');
+  const rmOut = await tools.removeCaptureMarker({ runId: cap.uuid, markerIndex: 1 });
+  const rmUnknown = await tools.removeCaptureMarker({ runId: cap.uuid, id: 'm-9' });
+  const rmNoCapture = await tools.removeCaptureMarker({ runId: randomUUID(), id: 'm-2' });
+  assert(rmOut.isError && /out of range: the capture has 1 marker/.test(rmOut.content[0].text) && rmUnknown.isError && /no marker has id "m-9"/.test(rmUnknown.content[0].text) && rmNoCapture.isError && /not found/.test(rmNoCapture.content[0].text), 'a bad index, an unknown id or an unknown capture is a tool error');
+  assert(readFileSync(capFile, 'utf8') === keepText, 'a refused removal leaves capture.json unchanged');
+  writeFileSync(capFile, `${JSON.stringify({ ...JSON.parse(keepText), markers: [click(0), click(0, true, { frameIndex: 3 })] }, null, 2)}\n`);
+  const rmShared = await tools.removeCaptureMarker({ runId: cap.uuid, id: 'm-0' });
+  assert(rmShared.isError && /held by markers 0, 1; give markerIndex instead/.test(rmShared.content[0].text) && storedIds().length === 2, 'an id two markers share is refused through MCP');
 }
 
 // ---- 12. correlator: GPU indicators and labelled agent cues ---------------------------------------------------
@@ -889,33 +992,622 @@ const click = (frameIndex, admitted = true, extra = {}) => ({ id: `m-${frameInde
     'a gpuSeries total that is not a number above 0 is no total');
 }
 
-// ---- 13. correlator: one marker per click, and a double-click is not a twin pair (#138) ---------------------------
-{
-  const px = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
-  const frames = Array.from({ length: 55 }, (_, i) => ({ index: i, tMs: i * 1000 + 0.68, cpuPct: 10, ramMb: 100, diskPct: 1, imageSrc: px }));
-  const html = buildFrameCorrelatorHtml({ title: 'dup', fps: 1, selectedIndex: 0, frames }, 'dup-nonce-000000000000000000000000', 'vscode-webview://render');
+// ---- 13. correlator: markers on purpose (LBA-REQ-114), removal with Undo (LBA-REQ-115) ----------------------------
+// The host is a capture.json the correlator's messages edit with the extension's own functions, as the extension
+// does (a label it refuses, or an exact twin of a stored marker, is not stored). It answers each add, removal and Undo
+// that carries a request number, at once or, with hold, when release() or releaseOne() is called. blockWrites() makes
+// every write fail (a directory where the atomic write stages its file) while reads still work, breakFile() makes
+// capture.json unreadable, and failRemovals(reason) makes every later removal fail with that reason.
+function openCorrelator(model, { hold = false } = {}) {
   const posted = [];
-  const dom = new JSDOM(html, {
+  const capturePath = join(mkdtempSync(join(work, 'correlator-')), 'capture.json');
+  writeFileSync(capturePath, JSON.stringify({ markers: model.markers || [] }));
+  const staging = `${capturePath}.${process.pid}.tmp`;
+  const held = [];
+  // one line per answer: the request, then done or why it failed (refused, twin, read, write), and unstored for a
+  // removal of a marker capture.json never held
+  const log = [];
+  const everStored = new Set();
+  let hostWindow = null;
+  let failure = null;
+  let blocked = false;
+  let broken = null;
+  const storedNow = () => JSON.parse(broken === null ? readFileSync(capturePath, 'utf8') : broken).markers;
+  const noteStored = () => storedNow().forEach((m) => { if (m && typeof m === 'object') everStored.add(m.id); });
+  noteStored();
+  const answer = (data) => hostWindow.dispatchEvent(new hostWindow.MessageEvent('message', { data }));
+  const apply = (m) => {
+    if (m.type === 'frame-marker-removed') {
+      if (failure !== null) return { index: null, failed: failure };
+      const removed = markersMod.removeCaptureMarker(capturePath, m.marker);
+      return { index: removed ? removed.index : null };
+    }
+    if (m.type === 'frame-marker-restored') return { index: markersMod.restoreCaptureMarker(capturePath, m.marker, m.index) };
+    const marker = m.marker.label === undefined ? m.marker : { ...m.marker, label: markersMod.validateMarkerLabel(m.marker.label) };
+    if (JSON.parse(readFileSync(capturePath, 'utf8')).markers.some((x) => markersMod.isTwinMarker(x, marker))) {
+      return { index: null, failed: 'capture.json already holds an exact twin of it' };
+    }
+    markersMod.appendCaptureMarker(capturePath, marker);
+    return { index: null };
+  };
+  const host = (m) => {
+    const unstored = m.type === 'frame-marker-removed' && !everStored.has(m.marker.id);
+    let outcome;
+    try {
+      outcome = apply(m);
+    } catch (error) {
+      outcome = { index: null, failed: error.message };
+    }
+    if (broken === null) noteStored();
+    const failed = outcome.failed === undefined ? {} : { failed: outcome.failed };
+    const reply = m.type === 'frame-marker-removed' && typeof m.removal === 'number' ? { type: 'frame-marker-removal', removal: m.removal, index: outcome.index, ...failed }
+      : m.type === 'frame-marker-restored' && typeof m.restore === 'number' ? { type: 'frame-marker-restore', restore: m.restore, index: outcome.index, ...failed }
+      : m.type === 'frame-marker' && typeof m.add === 'number' ? { type: 'frame-marker-add', add: m.add, ...failed }
+      : null;
+    if (reply === null) return;
+    const why = outcome.failed === undefined ? 'done'
+      : /^label must/.test(outcome.failed) ? 'refused'
+      : /twin/.test(outcome.failed) ? 'twin'
+      : broken !== null ? 'read'
+      : blocked || failure !== null ? 'write'
+      : 'other';
+    log.push(`${m.type} ${why}${unstored ? ' unstored' : ''}`);
+    if (hold) held.push(reply);
+    else answer(reply);
+  };
+  const dom = new JSDOM(buildFrameCorrelatorHtml(model, 'mk-nonce-00000000000000000000000000', 'vscode-webview://render'), {
     runScripts: 'dangerously',
     pretendToBeVisual: true,
     beforeParse(window) {
-      window.acquireVsCodeApi = () => ({ postMessage: (m) => posted.push(m) });
+      hostWindow = window;
+      window.acquireVsCodeApi = () => ({ postMessage: (m) => { posted.push(m); host(m); } });
       window.SVGElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 300, right: 1000, bottom: 300, x: 0, y: 0 });
     }
   });
   const { window } = dom;
-  const svg = window.document.getElementById('fc-graph');
-  const pointer = (type, clientX) => svg.dispatchEvent(new window.MouseEvent(type, { clientX, clientY: 100, bubbles: true, cancelable: true }));
-  const count = () => window.document.getElementById('fc-root').getAttribute('data-marker-count');
-  // the real Chromium double-click sequence (see frameCorrelatorMarkers.playwright.cjs): two presses, one pixel
-  for (const type of ['pointerdown', 'pointerup', 'click', 'pointerdown', 'pointerup', 'click', 'dblclick']) pointer(type, 185);
-  assert(count() === '1' && posted.length === 1 && posted[0].type === 'frame-marker', `a double-click drops and posts exactly one marker (got ${count()}, ${posted.length} posted)`);
-  const first = posted[0].marker;
-  assert(first.id === `m-${Math.round(first.instantMs)}-1` && first.kind === 'user-click' && first.frameIndex === 10 && JSON.stringify(Object.keys(first)) === '["id","instantMs","frameIndex","kind","imageGrab"]', 'the click marker keeps its id and fields');
-  assert(JSON.stringify(Object.keys(first.imageGrab)) === '["nearestFrameIndex","deltaMs","admitted","imageSrc"]', 'the click marker keeps its imageGrab shape');
-  for (const type of ['pointerdown', 'pointerup', 'pointerup', 'lostpointercapture']) pointer(type, 540);
-  assert(count() === '2' && posted.length === 2 && posted[1].marker.id === `m-${Math.round(posted[1].marker.instantMs)}-2`, 'a repeated pointerup drops at most one marker per pointerdown; ids stay consecutive');
-  window.close();
+  const doc = window.document;
+  const rootEl = doc.getElementById('fc-root');
+  const svg = doc.getElementById('fc-graph');
+  const label = doc.getElementById('fc-label');
+  const ui = {
+    window,
+    doc,
+    posted,
+    label,
+    capturePath,
+    stored: storedNow,
+    everStored: () => [...everStored],
+    log: () => log,
+    held: () => held.length,
+    reply: (data) => answer(data),
+    release: () => { while (held.length) answer(held.shift()); },
+    releaseOne: () => { if (held.length) answer(held.shift()); },
+    failRemovals: (reason) => { failure = reason; },
+    blockWrites: () => { if (!blocked) { mkdirSync(staging); blocked = true; } },
+    unblockWrites: () => { if (blocked) { rmSync(staging, { recursive: true, force: true }); blocked = false; } },
+    blocked: () => blocked,
+    breakFile: () => { if (broken === null) { broken = readFileSync(capturePath, 'utf8'); writeFileSync(capturePath, 'not json{'); } },
+    mendFile: () => { if (broken !== null) { writeFileSync(capturePath, broken); broken = null; } },
+    broken: () => broken !== null,
+    last: () => posted[posted.length - 1],
+    attr: (name) => rootEl.getAttribute(name),
+    pointer: (type, clientX, target = svg) => target.dispatchEvent(new window.MouseEvent(type, { clientX, clientY: 100, bubbles: true, cancelable: true })),
+    key: (key, init = {}, target = doc.body) => target.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init })),
+    type: (text) => {
+      label.value = text;
+      label.dispatchEvent(new window.Event('input', { bubbles: true }));
+    },
+    add: () => doc.getElementById('fc-add').click(),
+    undo: () => doc.getElementById('fc-undo').click(),
+    undoButton: () => doc.getElementById('fc-undo'),
+    left: () => doc.getElementById('fc-label-left'),
+    toast: () => doc.getElementById('fc-toast'),
+    toastText: () => doc.getElementById('fc-toast-text').textContent,
+    rowIds: () => [...doc.querySelectorAll('#fc-markerlist li')].map((li) => li.getAttribute('data-marker-id')),
+    row: (id) => doc.querySelector(`#fc-markerlist li[data-marker-id="${id}"]`),
+    rowText: (id) => [...ui.row(id).querySelectorAll('span')].map((s) => s.textContent).join('|'),
+    pin: (id) => svg.querySelector(`polygon[data-marker-id="${id}"]`),
+    goTo: (frame) => {
+      ui.key('Home');
+      for (let i = 0; i < frame; i += 1) ui.key('ArrowRight');
+    }
+  };
+  return ui;
+}
+{
+  const frames = Array.from({ length: 55 }, (_, i) => ({ index: i, tMs: i * 1000 + 0.68, cpuPct: 10, ramMb: 100, diskPct: 1, imageSrc: `img-${i}.png` }));
+  // capture.json order: an agent cue, then a 1.6.7 double-click twin pair (kind user-click, still read)
+  const cue = { id: 'cue-20001-3', instantMs: 20000.68, frameIndex: 20, kind: 'agent-cue', label: 'tokens streaming', imageGrab: { toleranceMs: 200, nearestFrameIndex: 20, deltaMs: 0, admitted: true, imageRef: 'frame-00021.png' } };
+  const legacyA = { id: 'm-3001-1', instantMs: 3000.68, frameIndex: 3, kind: 'user-click', imageGrab: { nearestFrameIndex: 3, deltaMs: 0, admitted: true, imageSrc: null }, createdAt: '2026-11-25T00:00:00.000Z' };
+  const legacyB = { ...legacyA, id: 'm-3001-2' };
+  const ui = openCorrelator({ title: 'markers', fps: 1, selectedIndex: 0, frames, markers: [cue, legacyA, legacyB], maxMarkerLabelLength: 80 });
+  const { doc, posted, label } = ui;
+  assert(!/CLICK a spot to drop a marker/i.test(doc.getElementById('fc-hint').textContent) && /Add marker/.test(doc.getElementById('fc-hint').textContent), 'the hint describes the Add marker button, not a click');
+  assert(ui.attr('data-marker-count') === '3' && JSON.stringify(ui.rowIds()) === '["m-3001-1","m-3001-2","cue-20001-3"]', 'the list shows every marker in time order; the twins are two rows');
+  assert(ui.rowText('m-3001-2') === 'frame 4|t=3001ms|user-click|' && ui.rowText('cue-20001-3') === 'frame 21|t=20001ms|agent-cue|tokens streaming', 'a row shows the frame, the time, the kind and the label');
+  assert(ui.left().textContent === '80 characters left' && ui.attr('data-selected-marker') === '', 'the label field starts empty, with 80 characters left');
+
+  // LBA-REQ-114: a click, a double-click or a drag on the timeline only moves the reference line
+  for (const type of ['pointerdown', 'pointerup', 'click', 'pointerdown', 'pointerup', 'click', 'dblclick']) ui.pointer(type, 185);
+  assert(posted.length === 0 && ui.attr('data-marker-count') === '3' && ui.attr('data-selected-index') === '10', 'a double-click moves the line to frame 11 and adds no marker');
+  ui.pointer('pointerdown', 185);
+  ui.pointer('pointermove', 540);
+  assert(ui.attr('data-selected-index') === '29', 'a drag scrubs');
+  ui.pointer('pointerup', 540);
+  ui.pointer('pointermove', 700);
+  assert(ui.attr('data-selected-index') === '29' && posted.length === 0, 'the drag ends on pointerup and adds no marker');
+  for (const end of ['pointercancel', 'lostpointercapture']) {
+    ui.pointer('pointerdown', 185);
+    ui.pointer(end, 185);
+    ui.pointer('pointermove', 540);
+    assert(ui.attr('data-selected-index') === '10', `the drag ends on ${end}`);
+  }
+  label.focus();
+  ui.pointer('pointerdown', 185);
+  ui.pointer('pointerup', 185);
+  assert(doc.activeElement !== label, 'pressing on the timeline leaves the label field, so the keys scrub again');
+
+  // LBA-REQ-114: Add marker puts one user-marker at the reference line, with the trimmed label
+  ui.goTo(12);
+  ui.type('  dialog shown  ');
+  assert(ui.left().textContent === '68 characters left', 'the counter counts the trimmed label');
+  ui.add();
+  const added = ui.last();
+  assert(posted.length === 1 && added.type === 'frame-marker' && /^m-12001-\d+$/.test(added.marker.id) && ![cue, legacyA, legacyB].some((m) => m.id === added.marker.id), 'Add marker posts one frame-marker with a new id');
+  assert(JSON.stringify(added.marker) === JSON.stringify({ id: added.marker.id, instantMs: 12000.68, frameIndex: 12, kind: 'user-marker', label: 'dialog shown', imageGrab: { nearestFrameIndex: 12, deltaMs: 0, admitted: true, imageSrc: 'img-12.png' } }),
+    `the marker is at the reference-line frame, its instant and image, kind user-marker, with the trimmed label (got ${JSON.stringify(added.marker)})`);
+  const firstId = added.marker.id;
+  assert(label.value === '' && ui.left().textContent === '80 characters left' && ui.attr('data-marker-count') === '4' && ui.attr('data-last-marker-frame') === '12', 'the field is cleared and the marker is drawn');
+  assert(ui.attr('data-selected-marker') === firstId && ui.row(firstId).className === 'sel' && ui.pin(firstId).getAttribute('class') === 'fc-marker sel' && ui.rowText(firstId) === 'frame 13|t=12001ms|user-marker|dialog shown', 'the new marker is selected in the list and on the timeline');
+  assert(/user-marker: dialog shown/.test(doc.getElementById('fc-markreadout').textContent), 'the readout shows the new label');
+  ui.type('dialog shown');
+  ui.add();
+  assert(posted.length === 1 && ui.attr('data-marker-count') === '4' && ui.attr('data-selected-marker') === firstId && label.value === '', 'the same marker again is not added twice; the one there is selected (#138)');
+  ui.key('ArrowRight');
+  assert(ui.attr('data-selected-marker') === '', 'moving the line off a marker clears the selection');
+  ui.add();
+  assert(posted.length === 2 && ui.last().marker.frameIndex === 13 && ui.last().marker.id !== firstId && JSON.stringify(Object.keys(ui.last().marker)) === '["id","instantMs","frameIndex","kind","imageGrab"]', 'an empty label adds a marker without a label');
+
+  // the 80-character limit
+  ui.key('ArrowRight');
+  ui.type('x'.repeat(81));
+  assert(ui.left().textContent === '1 characters over the limit of 80' && ui.left().className === 'over', 'the counter shows a label over the limit');
+  ui.add();
+  assert(posted.length === 2 && ui.left().textContent === 'Label refused: 81 characters; the limit is 80.' && label.value === 'x'.repeat(81), 'an 81-character label is refused and kept in the field');
+  ui.type(` ${'y'.repeat(80)} `);
+  assert(ui.left().textContent === '0 characters left' && ui.left().className === '', 'exactly 80 characters fit');
+  ui.key('Enter', {}, label);
+  assert(posted.length === 3 && ui.last().marker.label === 'y'.repeat(80) && ui.last().marker.frameIndex === 14, 'Enter in the label field adds the marker with an 80-character label');
+
+  // the focused label field keeps every key; only Enter adds
+  label.focus();
+  ui.type('m');
+  for (const key of ['m', 'M', 'Delete', 'Backspace', '[', ']', 'ArrowLeft', 'ArrowRight', 'Home', 'End']) ui.key(key, {}, label);
+  ui.key('z', { ctrlKey: true }, label);
+  ui.key('Enter', { isComposing: true }, label);
+  assert(posted.length === 3 && ui.attr('data-selected-index') === '14' && ui.attr('data-marker-count') === '6' && ui.attr('data-selected-marker') === ui.last().marker.id, 'keys typed in the label field do not add, remove, scrub or navigate; Enter while composing does not add');
+  label.blur();
+  ui.type('');
+
+  // M adds at the line; with Ctrl, Cmd or Alt it does not
+  ui.key('ArrowRight');
+  for (const mod of ['ctrlKey', 'metaKey', 'altKey']) ui.key('m', { [mod]: true });
+  assert(posted.length === 3, 'Ctrl, Cmd or Alt with M adds nothing');
+  ui.key('m');
+  ui.key('ArrowRight');
+  ui.key('M');
+  assert(posted.length === 5 && posted[3].marker.frameIndex === 15 && posted[4].marker.frameIndex === 16 && posted[4].marker.kind === 'user-marker', 'M adds a marker at the line');
+
+  // [ and ] step through the markers in time order
+  ui.key('Home');
+  ui.key(']');
+  assert(ui.attr('data-selected-marker') === 'm-3001-1' && ui.attr('data-selected-index') === '3', '] from the line selects the next marker and moves the line to it');
+  ui.key(']');
+  assert(ui.attr('data-selected-marker') === 'm-3001-2', '] steps to the twin at the same instant');
+  ui.key(']');
+  assert(ui.attr('data-selected-marker') === firstId && ui.attr('data-selected-index') === '12', '] steps to the next marker in time');
+  ui.key('[');
+  ui.key('[');
+  ui.key('[');
+  assert(ui.attr('data-selected-marker') === 'm-3001-1', '[ steps back and stops at the first marker');
+  ui.key('End');
+  ui.key('[');
+  assert(ui.attr('data-selected-marker') === 'cue-20001-3' && ui.attr('data-selected-index') === '20', '[ from the line selects the previous marker');
+  ui.key(']');
+  assert(ui.attr('data-selected-marker') === 'cue-20001-3', '] stops at the last marker');
+  ui.goTo(17);
+  ui.key(']');
+  assert(ui.attr('data-selected-marker') === 'cue-20001-3', '] from a line between markers selects the next one');
+
+  // LBA-REQ-115: x removes at once and posts the marker as stored; Undo restores it at its index
+  ui.row('m-3001-2').querySelector('button.x').click();
+  assert(ui.last().type === 'frame-marker-removed' && JSON.stringify(ui.last().marker) === JSON.stringify(legacyB), 'x posts the removal of that twin as stored');
+  assert(ui.attr('data-marker-count') === '7' && !ui.row('m-3001-2') && !ui.pin('m-3001-2') && ui.row('m-3001-1') && ui.pin('m-3001-1'), 'the twin leaves the list and the timeline; the other twin stays');
+  assert(ui.toast().className === 'on' && doc.getElementById('fc-toast-text').textContent === 'Removed marker at frame 4: ', 'the removal offers Undo');
+  ui.undo();
+  assert(ui.last().type === 'frame-marker-restored' && JSON.stringify(ui.last().marker) === JSON.stringify(legacyB) && ui.last().index === 2, 'Undo posts the marker back at its stored index');
+  assert(ui.attr('data-marker-count') === '8' && ui.row('m-3001-2') && ui.pin('m-3001-2') && ui.attr('data-selected-marker') === 'm-3001-2' && ui.toast().className === '', 'Undo puts the marker back in the list and selects it');
+  const beforeDelete = posted.length;
+  ui.key('Delete');
+  assert(posted.length === beforeDelete + 1 && ui.last().type === 'frame-marker-removed' && ui.last().marker.id === 'm-3001-2' && ui.attr('data-selected-marker') === '', 'Delete removes the selected marker');
+  ui.key('Delete');
+  ui.key('Backspace');
+  assert(posted.length === beforeDelete + 1, 'Delete or Backspace with no marker selected removes nothing');
+  ui.row('cue-20001-3').click();
+  assert(ui.attr('data-selected-marker') === 'cue-20001-3' && ui.attr('data-selected-index') === '20', 'a click on a row selects that marker');
+  ui.key('Backspace');
+  assert(ui.last().type === 'frame-marker-removed' && JSON.stringify(ui.last().marker) === JSON.stringify(cue) && ui.attr('data-marker-count') === '6', 'Backspace removes the selected marker, the first one stored included');
+  ui.key('z', { ctrlKey: true, shiftKey: true });
+  ui.key('z', { ctrlKey: true, altKey: true });
+  assert(ui.last().type === 'frame-marker-removed', 'Ctrl+Shift+Z and Ctrl+Alt+Z do not undo');
+  ui.key('z', { ctrlKey: true });
+  assert(ui.last().type === 'frame-marker-restored' && ui.last().marker.id === 'cue-20001-3' && ui.last().index === 0, 'Ctrl+Z restores the latest removal first, at index 0');
+  ui.key('Z', { metaKey: true });
+  assert(ui.last().type === 'frame-marker-restored' && ui.last().marker.id === 'm-3001-2' && ui.last().index === 2 && ui.attr('data-marker-count') === '8', 'Cmd+Z restores the earlier removal next');
+  const afterUndo = posted.length;
+  ui.key('z', { ctrlKey: true });
+  ui.undo();
+  assert(posted.length === afterUndo, 'with nothing removed, Undo does nothing');
+
+  // a pin selects its marker without scrubbing
+  ui.pointer('pointerdown', 0, ui.pin(firstId));
+  ui.pointer('pointerup', 0);
+  assert(ui.attr('data-selected-marker') === firstId && ui.attr('data-selected-index') === '12' && posted.length === afterUndo, 'pressing a pin selects its marker, does not scrub and adds nothing');
+  // Undo puts a twin back in its place: the twin stored first is listed first again
+  ui.row('m-3001-1').querySelector('button.x').click();
+  ui.undo();
+  assert(JSON.stringify(ui.rowIds().slice(0, 2)) === '["m-3001-1","m-3001-2"]' && ui.last().index === 1, 'Undo puts the first twin back ahead of the second, at its stored index');
+  ui.window.close();
+
+  // LBA-REQ-115: Undo restores a marker at the index capture.json had it at, which an agent's removal through MCP
+  // shifted after the correlator opened ([A,B,C], A removed elsewhere, B removed here: Undo gives [B,C], not [C,B]).
+  const abc = ['a', 'b', 'c'].map((id, i) => ({ id, instantMs: (i + 1) * 1000 + 0.68, frameIndex: i + 1, kind: 'agent-cue', label: id }));
+  const shifted = openCorrelator({ title: 'elsewhere', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: abc });
+  markersMod.removeCaptureMarkerByRef(shifted.capturePath, { id: 'a' });
+  shifted.row('b').querySelector('button.x').click();
+  assert(shifted.last().type === 'frame-marker-removed' && shifted.last().removal === 1 && JSON.stringify(shifted.stored().map((m) => m.id)) === '["c"]', 'the removal names its request, which the host answers with the index');
+  shifted.undo();
+  assert(shifted.last().type === 'frame-marker-restored' && shifted.last().marker.id === 'b' && shifted.last().index === 0, `Undo posts the index capture.json gave the marker (got ${shifted.last().index})`);
+  assert(JSON.stringify(shifted.stored().map((m) => m.id)) === '["b","c"]' && JSON.stringify(shifted.rowIds()) === '["a","b","c"]', 'capture.json keeps its order; the list shows B back');
+  // a marker capture.json no longer holds is removed from the list, with nothing to put back
+  const beforeGone = shifted.posted.length;
+  shifted.row('a').querySelector('button.x').click();
+  assert(shifted.posted.length === beforeGone + 1 && JSON.stringify(shifted.rowIds()) === '["b","c"]' && shifted.toast().className === '', 'a removal capture.json had nothing for offers no Undo');
+  shifted.undo();
+  shifted.key('z', { ctrlKey: true });
+  assert(shifted.posted.length === beforeGone + 1 && JSON.stringify(shifted.stored().map((m) => m.id)) === '["b","c"]', 'Undo does not bring back a marker capture.json no longer had');
+  shifted.window.close();
+
+  // Undo waits for the host's answer; until then the toast says the marker is being removed and Undo is disabled.
+  // An id waiting for the answer, or in the Undo history, is never given to a new marker (m-1-3 here: two markers
+  // were seeded, so the next id at frame 1 would be m-1-3).
+  const old = { id: 'm-1-3', instantMs: 0.68, frameIndex: 0, kind: 'user-marker', label: 'old' };
+  const cue2 = { id: 'cue-2', instantMs: 2000.68, frameIndex: 2, kind: 'agent-cue', label: 'cue' };
+  const waiting = openCorrelator({ title: 'waiting', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [cue2, old] }, { hold: true });
+  waiting.row('cue-2').querySelector('button.x').click();
+  waiting.release();
+  waiting.row('m-1-3').querySelector('button.x').click();
+  const undoBtn = waiting.doc.getElementById('fc-undo');
+  assert(waiting.toast().className === 'on' && waiting.doc.getElementById('fc-toast-text').textContent === 'Removing marker at frame 1: ' && undoBtn.disabled === true, 'until the host answers, the toast says Removing and Undo is disabled');
+  const beforeWait = waiting.posted.length;
+  waiting.key('z', { ctrlKey: true });
+  assert(waiting.posted.length === beforeWait && waiting.attr('data-marker-count') === '0', 'Ctrl+Z before the answer restores nothing, not even the earlier removal');
+  waiting.key('Home');
+  waiting.type('new');
+  waiting.add();
+  assert(waiting.last().type === 'frame-marker' && waiting.last().marker.id === 'm-1-4', `a new marker does not take the id of one waiting for the host (got ${waiting.last().marker.id})`);
+  waiting.release();
+  assert(waiting.toastText() === 'Removed marker at frame 1: ' && undoBtn.disabled === false, 'the answer offers Undo');
+  // LBA-REQ-115: Undo waits for the host too; the marker is shown again only once capture.json holds it again
+  waiting.key('z', { ctrlKey: true });
+  const restoring = waiting.last();
+  assert(restoring.type === 'frame-marker-restored' && restoring.marker.id === 'm-1-3' && restoring.index === 0 && restoring.restore === 1, 'Ctrl+Z posts the latest answered removal with its index and a request number');
+  assert(!waiting.row('m-1-3') && !waiting.pin('m-1-3') && waiting.attr('data-marker-count') === '1' && JSON.stringify(waiting.stored().map((m) => m.id)) === '["m-1-3","m-1-4"]',
+    'the marker is not shown again before the host answers, even though capture.json already holds it');
+  assert(waiting.toast().className === 'on' && waiting.toastText() === 'Restoring marker at frame 1\u2026 ' && undoBtn.disabled === true, 'until the host answers, the toast says Restoring and Undo is disabled');
+  waiting.reply({ type: 'frame-marker-restore', restore: 2, index: 0 });
+  assert(!waiting.row('m-1-3') && waiting.toastText() === 'Restoring marker at frame 1\u2026 ', 'an answer to another restore request is ignored');
+  const beforeRestored = waiting.posted.length;
+  waiting.key('z', { ctrlKey: true });
+  waiting.undo();
+  assert(waiting.posted.length === beforeRestored, 'Ctrl+Z and Undo while a restore waits for the host restore nothing more');
+  waiting.release();
+  assert(waiting.row('m-1-3') && waiting.pin('m-1-3') && waiting.attr('data-selected-marker') === 'm-1-3' && waiting.toastText() === 'Removed marker at frame 3: ' && undoBtn.disabled === false,
+    'the answer shows the marker again, selected, and Undo offers the earlier removal');
+  waiting.key('z', { ctrlKey: true });
+  waiting.release();
+  const restored = waiting.posted.filter((m) => m.type === 'frame-marker-restored');
+  assert(restored.map((m) => `${m.marker.id}:${m.index}:${m.restore}`).join() === 'm-1-3:0:1,cue-2:0:2', 'Ctrl+Z restores the latest answered removal first, then the earlier one, at their indexes');
+  assert(JSON.stringify(waiting.stored().map((m) => m.id)) === '["cue-2","m-1-3","m-1-4"]' && waiting.attr('data-marker-count') === '3', 'both come back beside the new marker, each id once');
+  waiting.window.close();
+
+  // without the host's answer pending, an id in the Undo history is still never reused (one seed: the next id is m-1-2)
+  const reused = openCorrelator({ title: 'reuse', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [{ ...old, id: 'm-1-2' }] });
+  reused.row('m-1-2').querySelector('button.x').click();
+  reused.key('Home');
+  reused.add();
+  assert(reused.last().marker.id === 'm-1-3', `a new marker does not take the id of a removed one Undo can bring back (got ${reused.last().marker.id})`);
+  reused.undo();
+  assert(JSON.stringify(reused.rowIds()) === '["m-1-2","m-1-3"]' && JSON.stringify(reused.stored().map((m) => m.id)) === '["m-1-2","m-1-3"]', 'Undo brings the removed marker back beside the new one, with its own id');
+  reused.window.close();
+  // nor is the id of a marker waiting to be restored
+  const reviving = openCorrelator({ title: 'reviving', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [{ ...old, id: 'm-1-2' }] }, { hold: true });
+  reviving.row('m-1-2').querySelector('button.x').click();
+  reviving.release();
+  reviving.key('z', { ctrlKey: true });
+  reviving.key('Home');
+  reviving.add();
+  assert(reviving.last().type === 'frame-marker' && reviving.last().marker.id === 'm-1-3', `a new marker does not take the id of one waiting to be restored (got ${reviving.last().marker.id})`);
+  reviving.release();
+  assert(JSON.stringify(reviving.rowIds().sort()) === '["m-1-2","m-1-3"]' && JSON.stringify(reviving.stored().map((m) => m.id).sort()) === '["m-1-2","m-1-3"]', 'the restored marker and the new one each keep their own id');
+  reviving.window.close();
+
+  // a removal the host could not write (capture.json open elsewhere) puts the marker back and says why; it is no
+  // removal, so Undo has nothing to bring back for it, and an earlier removal can still be undone
+  const failing = openCorrelator({ title: 'failing', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: abc });
+  failing.row('a').querySelector('button.x').click();
+  failing.failRemovals('EPERM: operation not permitted');
+  failing.row('b').querySelector('button.x').click();
+  const failUndo = failing.doc.getElementById('fc-undo');
+  assert(JSON.stringify(failing.rowIds()) === '["b","c"]' && failing.pin('b') !== null && JSON.stringify(failing.stored().map((m) => m.id)) === '["b","c"]',
+    'the marker the host could not remove is back in the list and on the timeline, as capture.json still holds it');
+  assert(failing.toast().className === 'on' && failing.doc.getElementById('fc-toast-text').textContent === 'Could not remove marker at frame 3 (EPERM: operation not permitted); it is still stored. ' && failUndo.disabled === true,
+    `the toast says the removal failed and why, with Undo disabled (got ${JSON.stringify(failing.doc.getElementById('fc-toast-text').textContent)})`);
+  const beforeFailUndo = failing.posted.length;
+  failing.undo();
+  assert(failing.posted.length === beforeFailUndo, 'Undo does nothing for a removal that failed');
+  failing.key('z', { ctrlKey: true });
+  assert(failing.last().type === 'frame-marker-restored' && failing.last().marker.id === 'a' && JSON.stringify(failing.rowIds()) === '["a","b","c"]' && failing.doc.getElementById('fc-toast-text').textContent === '',
+    'Ctrl+Z still undoes the earlier removal, which clears the failure');
+  failing.window.close();
+
+  // the review's case: A is removed; then capture.json cannot be written, so removing B fails and B comes back. Ctrl+Z
+  // asks the host to restore A, which fails too: A is not shown, as capture.json does not hold it, and its removal
+  // stays on top of the Undo history, so Undo restores it once capture.json can be written again.
+  const review = openCorrelator({ title: 'review', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [abc[0], abc[1]] });
+  const reviewUndo = review.undoButton();
+  review.row('a').querySelector('button.x').click();
+  assert(JSON.stringify(review.stored().map((m) => m.id)) === '["b"]' && review.toastText() === 'Removed marker at frame 2: ', 'A is removed from capture.json, with Undo');
+  review.blockWrites();
+  review.row('b').querySelector('button.x').click();
+  assert(JSON.stringify(review.rowIds()) === '["b"]' && /^Could not remove marker at frame 3 \(.+\); it is still stored\. $/.test(review.toastText()) && reviewUndo.disabled === true,
+    `capture.json cannot be written: removing B fails and B comes back (got ${JSON.stringify(review.toastText())})`);
+  review.key('z', { ctrlKey: true });
+  assert(review.last().type === 'frame-marker-restored' && review.last().marker.id === 'a' && review.last().index === 0 && review.last().restore === 1, 'Ctrl+Z asks the host to restore A at its index');
+  assert(JSON.stringify(review.rowIds()) === '["b"]' && !review.pin('a') && JSON.stringify(review.stored().map((m) => m.id)) === '["b"]', 'the restore fails: A is not shown, as capture.json does not hold it');
+  const restoreFailure = review.toastText();
+  assert(/^Could not restore marker at frame 2 \(.+\); it is still removed\. $/.test(restoreFailure) && review.toast().className === 'on' && reviewUndo.disabled === false,
+    `the toast says the restore failed and why, with Undo enabled to try again (got ${JSON.stringify(restoreFailure)})`);
+  review.undo();
+  assert(review.last().restore === 2 && JSON.stringify(review.rowIds()) === '["b"]' && review.toastText() === restoreFailure && reviewUndo.disabled === false, 'Undo tries again; while capture.json cannot be written A stays removed');
+  review.unblockWrites();
+  review.key('z', { ctrlKey: true });
+  assert(JSON.stringify(review.rowIds()) === '["a","b"]' && review.pin('a') && review.attr('data-selected-marker') === 'a' && review.toast().className === '' && JSON.stringify(review.stored().map((m) => m.id)) === '["a","b"]',
+    'once capture.json can be written, Ctrl+Z restores A: it is stored, shown and selected again, and nothing is lost');
+  review.window.close();
+
+  // a restore that fails while a later removal waits for the host: once that removal is answered it is on top of the
+  // Undo history, so the toast still says the restore failed but Undo is disabled, as it would bring back the other
+  // marker; Ctrl+Z restores that one, and then Undo the one whose restore failed
+  const crossing = openCorrelator({ title: 'crossing', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: abc }, { hold: true });
+  crossing.row('a').querySelector('button.x').click();
+  crossing.release();
+  crossing.blockWrites();
+  crossing.key('z', { ctrlKey: true });
+  crossing.unblockWrites();
+  crossing.row('b').querySelector('button.x').click();
+  crossing.releaseOne();
+  assert(crossing.toastText() === 'Removing marker at frame 3: ' && crossing.undoButton().disabled === true && JSON.stringify(crossing.rowIds()) === '["c"]', 'the failed restore is answered while the removal still waits');
+  crossing.releaseOne();
+  assert(/^Could not restore marker at frame 2 \(.+\); it is still removed\. $/.test(crossing.toastText()) && crossing.undoButton().disabled === true,
+    `once the removal is answered the failure is still shown, with Undo disabled (got ${JSON.stringify(crossing.toastText())})`);
+  crossing.key('z', { ctrlKey: true });
+  crossing.release();
+  assert(JSON.stringify(crossing.rowIds()) === '["b","c"]' && crossing.toastText() === 'Removed marker at frame 2: ' && crossing.undoButton().disabled === false, 'Ctrl+Z restores the later removal first');
+  crossing.undo();
+  crossing.release();
+  assert(JSON.stringify(crossing.rowIds()) === '["a","b","c"]' && JSON.stringify(crossing.stored().map((m) => m.id)) === '["a","b","c"]', 'then Undo restores the marker whose restore failed: nothing is lost');
+  crossing.window.close();
+
+  // a restore while capture.json cannot be read fails the same way; Undo restores the marker once it can
+  const unreadable = openCorrelator({ title: 'unreadable', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: abc });
+  unreadable.row('c').querySelector('button.x').click();
+  unreadable.breakFile();
+  unreadable.undo();
+  assert(JSON.stringify(unreadable.rowIds()) === '["a","b"]' && !unreadable.pin('c') && /^Could not restore marker at frame 4 \(.+\); it is still removed\. $/.test(unreadable.toastText()) && unreadable.undoButton().disabled === false,
+    `a restore capture.json cannot be read for leaves the marker removed, with Undo enabled (got ${JSON.stringify(unreadable.toastText())})`);
+  unreadable.mendFile();
+  unreadable.undo();
+  assert(JSON.stringify(unreadable.rowIds()) === '["a","b","c"]' && JSON.stringify(unreadable.stored().map((m) => m.id)) === '["a","b","c"]' && unreadable.attr('data-selected-marker') === 'c' && unreadable.toast().className === '',
+    'Undo once capture.json can be read restores the marker at its index');
+  // a restore capture.json already holds (put back elsewhere meanwhile) is answered with no index; the marker is shown once
+  unreadable.row('b').querySelector('button.x').click();
+  markersMod.restoreCaptureMarker(unreadable.capturePath, abc[1], 1);
+  unreadable.undo();
+  assert(JSON.stringify(unreadable.rowIds()) === '["a","b","c"]' && JSON.stringify(unreadable.stored().map((m) => m.id)) === '["a","b","c"]' && unreadable.attr('data-selected-marker') === 'b',
+    'a restore of a marker capture.json already holds shows it again, once');
+  unreadable.window.close();
+
+  // LBA-REQ-114: an added marker is shown at once; when capture.json does not store it, it leaves the page again, its
+  // label goes back into the label field when the field is empty, and the toast says why
+  const adding = openCorrelator({ title: 'adding', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [abc[0]] }, { hold: true });
+  adding.blockWrites();
+  adding.goTo(2);
+  adding.type('  dialog  ');
+  adding.add();
+  const addPost = adding.last();
+  const addId = addPost.marker.id;
+  assert(addPost.type === 'frame-marker' && addPost.add === 1 && adding.row(addId) && adding.pin(addId) && adding.attr('data-selected-marker') === addId && adding.label.value === '',
+    'Add marker posts the marker with a request number, and shows and selects it at once');
+  adding.release();
+  assert(!adding.row(addId) && !adding.pin(addId) && adding.attr('data-selected-marker') === '' && adding.attr('data-marker-count') === '1' && JSON.stringify(adding.stored().map((m) => m.id)) === '["a"]',
+    'a marker capture.json could not store leaves the list, the timeline and the selection');
+  assert(adding.label.value === 'dialog' && adding.left().textContent === '74 characters left', 'its label goes back into the empty label field');
+  assert(adding.toast().className === 'on' && /^Could not add marker at frame 3 \(.+\); it is not stored\. $/.test(adding.toastText()) && adding.undoButton().disabled === true,
+    `the toast says the marker is not stored and why (got ${JSON.stringify(adding.toastText())})`);
+  adding.add();
+  adding.type('typed meanwhile');
+  adding.release();
+  assert(adding.label.value === 'typed meanwhile' && adding.attr('data-marker-count') === '1', 'a label typed while the host answered stays in the field');
+  adding.unblockWrites();
+  adding.add();
+  adding.release();
+  assert(adding.attr('data-marker-count') === '2' && adding.stored().length === 2 && adding.stored()[1].label === 'typed meanwhile' && adding.toast().className === '',
+    'an add capture.json stores stays, and clears the message');
+  adding.window.close();
+
+  // a label the host refuses (a page limit above MAX_MARKER_LABEL_LENGTH) is not stored either
+  const refusing = openCorrelator({ title: 'refusing', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), maxMarkerLabelLength: 90 });
+  refusing.type('r'.repeat(85));
+  refusing.add();
+  assert(refusing.last().type === 'frame-marker' && refusing.last().marker.label === 'r'.repeat(85) && refusing.attr('data-marker-count') === '0' && JSON.stringify(refusing.stored()) === '[]',
+    'the host refuses an 85-character label: the marker leaves the page and capture.json is unchanged');
+  assert(refusing.label.value === 'r'.repeat(85) && refusing.toastText() === 'Could not add marker at frame 1 (label must be at most 80 characters); it is not stored. ',
+    `the label goes back into the field and the toast names the refusal (got ${JSON.stringify(refusing.toastText())})`);
+  refusing.window.close();
+
+  // a marker removed while its add waits for the host, whose add then fails, does not come back with the removal's
+  // answer, even when that answer is a failure too (capture.json unreadable), and Undo has nothing to bring back
+  const racing = openCorrelator({ title: 'racing', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [abc[0]] }, { hold: true });
+  racing.breakFile();
+  racing.goTo(3);
+  racing.type('gone');
+  racing.add();
+  const racingId = racing.last().marker.id;
+  racing.key('Delete');
+  assert(racing.last().type === 'frame-marker-removed' && racing.last().marker.id === racingId && !racing.row(racingId) && racing.held() === 2, 'the new marker is removed while its add waits for the host');
+  racing.releaseOne();
+  assert(!racing.row(racingId) && racing.label.value === 'gone' && racing.toastText() === 'Removing marker at frame 4: ', 'its add fails: the label is back, and the removal still waits');
+  racing.releaseOne();
+  assert(!racing.row(racingId) && !racing.pin(racingId) && JSON.stringify(racing.rowIds()) === '["a"]' && /^Could not add marker at frame 4 \(.+\); it is not stored\. $/.test(racing.toastText()),
+    `the removal's failed answer does not bring back a marker capture.json never held (got ${JSON.stringify(racing.toastText())})`);
+  racing.mendFile();
+  const beforeRacingUndo = racing.posted.length;
+  racing.key('z', { ctrlKey: true });
+  racing.undo();
+  assert(racing.posted.length === beforeRacingUndo && JSON.stringify(racing.stored().map((m) => m.id)) === '["a"]', 'Undo has nothing to bring back for it');
+  racing.row('a').querySelector('button.x').click();
+  racing.release();
+  assert(racing.toastText() === 'Removed marker at frame 2: ' && racing.undoButton().disabled === false, 'a later removal replaces the message, with Undo');
+  racing.window.close();
+
+  // an exact twin added while the marker it twins waits to be restored: capture.json holds the restored one again, so
+  // the twin is not stored and leaves the page (#138)
+  const twinOf = { id: 'u-1', instantMs: 2000.68, frameIndex: 2, kind: 'user-marker', label: 'twin' };
+  const twinning = openCorrelator({ title: 'twinning', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [twinOf] }, { hold: true });
+  twinning.row('u-1').querySelector('button.x').click();
+  twinning.release();
+  twinning.key('z', { ctrlKey: true });
+  twinning.goTo(2);
+  twinning.type('twin');
+  twinning.add();
+  const twinId = twinning.last().marker.id;
+  assert(twinning.last().type === 'frame-marker' && JSON.stringify(twinning.rowIds()) === JSON.stringify([twinId]), 'the twin is added while the marker it twins is not shown');
+  twinning.release();
+  assert(JSON.stringify(twinning.rowIds()) === '["u-1"]' && JSON.stringify(twinning.stored().map((m) => m.id)) === '["u-1"]'
+    && twinning.toastText() === 'Could not add marker at frame 3 (capture.json already holds an exact twin of it); it is not stored. ',
+    `the restored marker comes back and the twin leaves the page, as capture.json does not store it (got ${JSON.stringify(twinning.toastText())})`);
+  twinning.window.close();
+
+  // the invariant over 200 seeded sequences of adds (a label the host refuses and exact twins included), removals (x
+  // or Delete), Undos (the button or Ctrl+Z) and answers released one by one or all at once, while capture.json now
+  // and then cannot be written or read: whenever every request is answered, the page lists exactly the markers
+  // capture.json holds, each once; at the end, Undo brings back every marker capture.json ever held, each once (a
+  // failed Undo loses nothing, and a marker capture.json never held is never offered).
+  {
+    const mulberry32 = (seed) => () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const sorted = (ids) => JSON.stringify([...ids].sort());
+    const once = (ids) => new Set(ids).size === ids.length;
+    const seeded = [{ id: 's-1', instantMs: 1000.68, frameIndex: 1, kind: 'agent-cue', label: 'a' }, { id: 's-2', instantMs: 2000.68, frameIndex: 2, kind: 'user-marker', label: 'a' }];
+    const seen = new Set();
+    for (let seed = 1; seed <= 200; seed += 1) {
+      const rnd = mulberry32(seed);
+      const pick = (list) => list[Math.floor(rnd() * list.length)];
+      const r = openCorrelator({ title: `seed ${seed}`, fps: 1, selectedIndex: 0, frames: frames.slice(0, 4), markers: seeded, maxMarkerLabelLength: 90 }, { hold: true });
+      const problems = [];
+      const agree = (when) => {
+        const page = r.rowIds();
+        const stored = r.stored().map((m) => m.id);
+        if (!once(page) || !once(stored) || sorted(page) !== sorted(stored)) problems.push(`${when}: the page lists ${JSON.stringify(page)}, capture.json holds ${JSON.stringify(stored)}`);
+      };
+      for (let step = 0; step < 40; step += 1) {
+        const op = rnd();
+        if (op < 0.25) {
+          r.goTo(Math.floor(rnd() * 4));
+          r.type(pick(['', 'a', 'b', 'x'.repeat(85)]));
+          r.add();
+        } else if (op < 0.42) {
+          const ids = r.rowIds();
+          if (ids.length) {
+            const id = pick(ids);
+            if (rnd() < 0.5) r.row(id).querySelector('button.x').click();
+            else {
+              r.row(id).click();
+              r.key('Delete');
+            }
+          }
+        } else if (op < 0.58) {
+          if (rnd() < 0.5) r.undo();
+          else r.key('z', { ctrlKey: true });
+        } else if (op < 0.74) r.releaseOne();
+        else if (op < 0.84) r.release();
+        else if (op < 0.93) {
+          if (r.blocked()) r.unblockWrites();
+          else r.blockWrites();
+        } else if (r.broken()) r.mendFile();
+        else r.breakFile();
+        if (r.held() === 0) agree(`step ${step}`);
+      }
+      r.unblockWrites();
+      r.mendFile();
+      r.release();
+      agree('at the end');
+      for (let more = true; more;) {
+        const before = r.posted.length;
+        r.key('z', { ctrlKey: true });
+        r.release();
+        more = r.posted.length > before;
+      }
+      const page = r.rowIds();
+      const stored = r.stored().map((m) => m.id);
+      if (!once(page) || sorted(page) !== sorted(stored) || sorted(stored) !== sorted(r.everStored())) {
+        problems.push(`after every Undo: the page lists ${JSON.stringify(page)}, capture.json holds ${JSON.stringify(stored)} and held ${JSON.stringify(r.everStored())}`);
+      }
+      r.log().forEach((line) => seen.add(line));
+      assert(problems.length === 0, `seed ${seed}: once every request is answered the page lists what capture.json holds (${problems.join('; ')})`);
+      r.window.close();
+    }
+    const answers = ['frame-marker done', 'frame-marker write', 'frame-marker read', 'frame-marker refused', 'frame-marker twin', 'frame-marker-removed done', 'frame-marker-removed write',
+      'frame-marker-removed read', 'frame-marker-removed read unstored', 'frame-marker-restored done', 'frame-marker-restored write', 'frame-marker-restored read'];
+    assert(answers.every((line) => seen.has(line)) && [...seen].every((line) => !/ other/.test(line)),
+      `the sequences cover every answer, failed or not (missing ${JSON.stringify(answers.filter((line) => !seen.has(line)))}, seen ${JSON.stringify([...seen].sort())})`);
+  }
+
+  // an entry of capture.json that is not an object is not a marker: it is not listed, so a removal never waits on it
+  const nulls = openCorrelator({ title: 'nulls', fps: 1, selectedIndex: 0, frames: frames.slice(0, 5), markers: [null, abc[1]] });
+  assert(JSON.stringify(nulls.rowIds()) === '["b"]' && nulls.attr('data-marker-count') === '1', 'a null entry is not listed');
+  nulls.row('b').querySelector('button.x').click();
+  nulls.undo();
+  assert(nulls.last().type === 'frame-marker-restored' && nulls.last().index === 1 && JSON.stringify(nulls.stored()) === JSON.stringify([null, abc[1]]),
+    'the marker beside it is removed and restored at its index');
+  nulls.window.close();
+
+  // the label limit comes from the host model (MAX_MARKER_LABEL_LENGTH); anything but a positive integer is 80
+  const small = openCorrelator({ title: 'limit', fps: 1, selectedIndex: 0, frames: frames.slice(0, 3), maxMarkerLabelLength: 5 });
+  small.type('abcdef');
+  small.add();
+  assert(small.left().textContent === 'Label refused: 6 characters; the limit is 5.' && small.posted.length === 0, 'the label limit is the model limit');
+  small.window.close();
+  for (const limit of [undefined, 0, -3, 2.5, '80']) {
+    const other = openCorrelator({ title: 'limit', fps: 1, selectedIndex: 0, frames: frames.slice(0, 3), maxMarkerLabelLength: limit });
+    assert(other.left().textContent === '80 characters left', `a model limit of ${JSON.stringify(limit)} falls back to 80`);
+    other.window.close();
+  }
 }
 
 rmSync(work, { recursive: true, force: true });
