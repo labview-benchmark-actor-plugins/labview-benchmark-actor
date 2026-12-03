@@ -3507,10 +3507,11 @@ progressively.
     a journal it created, which holds no whole line.
     A split with frames that closes is recorded even when closing it or its index fails, since each of its
     frames was fsynced and read back: both files are closed on their own, a rollover whose close fails
-    refuses the frame that rolled over (TDMS stops), and a close that fails at finish is reported while
-    `index.json` still lists the split. A split left out (torn, or holding no frame) whose close fails is
-    reported the same way, saying that the split is left out, and a torn split whose close fails refuses the
-    next frame, as a rollover does.
+    refuses the frame that rolled over (TDMS stops), and a close that fails at finish is reported, saying
+    that the split stays in `index.json` because its frames were synced and read back. A split left out
+    (torn, or holding no frame) whose close fails is reported the same way, saying that the split is left
+    out, and a torn split whose close fails refuses the next frame, as a rollover does; the Output channel
+    prints each report as the writer words it.
   - Once a frame counts, the writer appends its `index.json` entry and the lengths of both files as a line of
     `index.journal.jsonl` in the series folder, and a frame whose line cannot be written is rolled back like a
     failed write; a split that closes adds its `index.json` entry. Finish writes `index.json`, then removes the
@@ -3524,15 +3525,19 @@ progressively.
     link, read without following a link through a handle checked to be the file checked, so a hard or
     symbolic link (to another series' `index.json`) or a file replaced while it is opened is not taken, nor
     is one with a frame or split entry that lacks a field of the journal's records (below), nor one with a
-    frame outside the splits it lists (its split not listed, or its bytes ending past that split's size).
+    frame outside the splits it lists (its split not listed, or its bytes ending past that split's size),
+    nor one with a split that is not a split name directly in the series folder (copied from another
+    series' folder, relative, in a folder below it, or not named as the writer names a split).
     The journal is
     read the same way, and one that is not the series' own fails recovery (`TDMS_VERIFY`) with every file
-    kept, since it could list another series' frames. The
+    kept, since it could list another series' frames; with no journal, an `index.json` that is not taken
+    fails recovery (`TDMS_VERIFY`) too and is left as it is, not replaced by an empty series. The
     replay stops at the first line that is not a whole JSON record of a known kind
     with every field of that kind (a frame's split, PNG and pixel SHA-256, capture time, size, offsets and
     length and both file lengths; a split's path, times, size and SHA-256);
     a split number taken again drops the frames journaled for the earlier file; a closed split is kept only at
-    its journaled size with its `.tdms_index` at the length journaled for its last frame; an open split is kept only when both files are at least their journaled length and
+    its journaled size, when every frame journaled in it ends within that size, with its `.tdms_index` at the
+    length journaled for its last frame; an open split is kept only when both files are at least their journaled length and
     each frame's pixels read back with their journaled SHA-256, and is then cut back to its last journaled
     frame. `index.json` is written, and only once it is in place are the split files the journal names that
     are not kept and the temporary `index.json` files an earlier write of this process left removed, then
@@ -3556,7 +3561,9 @@ progressively.
     and cut through handles on the files checked (opened without following a link where the platform can, and
     checked to be the file seen): a split file that is a link or has another name is left out with its frames,
     and only its name in the series folder is removed, never the file it names. `index.json` and the journal
-    are read 64 KiB at a time (`TDMS_TEXT_CHUNK_BYTES`). Recovery checks whether it was
+    are read 64 KiB at a time (`TDMS_TEXT_CHUNK_BYTES`), and each journal line is replayed as the chunk that
+    ends it is read, so the journal is never held whole and is read no further than its first line that is
+    not a record. Recovery checks whether it was
     stopped before each read (the check of the series folder, listing the folder, the check, open, check of the
     opened file and each chunk read of `index.json` and of the journal, each `lstat`, open, check of an opened split and read-back chunk) and
     each cut, removal and write (the temporary `index.json`'s open, write, fsync and rename included), and
@@ -3618,7 +3625,7 @@ progressively.
     names each series left unpublished (any journal there is left in place for recovery) and each close failure
     other than the reason TDMS stopped.
 - Verification: `node test/capture-tdms.mjs` and `node test/extension-activation.mjs` (T-110). Two hundred and
-  forty-seven mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
+  fifty-eight mutants each fail a check: ignoring the IHDR compression and filter methods, the first-row Paeth filter, the
   free-space margin, the index truncation, selecting every frame instead of one per second, the in-flight
   limit, losing queued frames at finish, losing them on a worker crash, the worker's stop reason, the ring
   tap, the RAM reserve, the setting, and finishing TDMS when the recorder cannot start; and, from the PR #7
@@ -3705,7 +3712,13 @@ progressively.
   listed, its bytes past the split's size, or a frame ending at that size taken as past it), dropping the close
   failure of a split left out or not saying that it is left out, a torn split's close failure not refusing the
   next frame, and replaying the journal with no stop check between batches, without letting timers run or
-  letting only immediates run, or batching from the wrong record. One more mutant, from the fifth round, starting another stream's recovery after the deadline, is
+  letting only immediates run, or batching from the wrong record; and, from its fourteenth round, taking an
+  `index.json` whose splits are named only by their file name or not checked at all, replacing an `index.json`
+  not taken with an empty series when there is no journal, keeping a closed split shorter than a frame in it
+  (or one that a frame ends exactly at), throwing when a series or `tdms` folder's name is a file instead of
+  naming it, not saying that a kept split stays in `index.json` or the Output adding the old suffix, reading
+  the journal on past its first line that is not a record, only its first chunk, or dropping a line that
+  spans two chunks. One more mutant, from the fifth round, starting another stream's recovery after the deadline, is
   equivalent since the eleventh round: each read or recovery of a stream now checks the deadline before its first
   step on the drive, so without the loop's own check no file is touched and the result is the same.
 

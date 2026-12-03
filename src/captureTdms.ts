@@ -113,9 +113,10 @@ export function tdmsFailureLines(tdms: CaptureTdmsSummary, summaryError: string 
     // The writer may have failed before it created a journal: only one that exists is left there.
     lines.push(`TDMS: index.json could not be written in ${failure.dir} (${failure.error}); any index.journal.jsonl there is left in place for recovery.`);
   }
-  // Listed whatever stopped TDMS: a close failure behind another reason is not in `stopped`.
+  // Listed whatever stopped TDMS: a close failure behind another reason is not in `stopped`. Its error says whether the
+  // split stays in index.json or is left out.
   for (const failure of tdms.closeFailures.filter((f) => f.error !== tdms.stopped)) {
-    lines.push(`TDMS: ${failure.error} in ${failure.dir}; its frames were synced and read back, so the split stays in index.json.`);
+    lines.push(`TDMS: ${failure.error} in ${failure.dir}.`);
   }
   if (summaryError !== undefined && tdms.stopped !== summaryError) lines.push(`TDMS: ${summaryError}`);
   return lines;
