@@ -39,7 +39,7 @@ Run `node test/capture-tdms.mjs`:
 Run `node test/extension-activation.mjs`:
 
 - admission names the 256 MiB TDMS reserve and drops it with `captureTdms` off;
-- a piped capture writes `images-00001.tdms`, `index.json` and `tdms.json` with one frame per second per stream at its arrival time and names each stream's split for Measurement Data Viewer in the Output channel;
+- a piped capture writes `images-00001.tdms`, `index.json` and `tdms.json` with one frame per second per stream at the frame's time (LBA-REQ-117) and names each stream's split for Measurement Data Viewer in the Output channel;
 - `captureTdms` off writes no TDMS;
 - a palette PNG stops TDMS with a warning while both PNG frames are kept;
 - a recorder that cannot start, by a throw or by an `error` event, still leaves `tdms.json`, replaces the capturing beacon with a failed one and lets the next capture start;

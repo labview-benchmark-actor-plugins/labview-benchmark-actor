@@ -9,7 +9,20 @@ export interface CaptureMetadata {
   frameIntervalSeconds?: number;
   /** #134 local-model loop: a desktop capture at a frame rate (frames per second) instead of an interval. */
   framesPerSecond?: number;
+  /** LBA-REQ-117: what each frame's time is, written at Stop (see CaptureFrameClock). */
+  frameClock?: CaptureFrameClock;
+  /** LBA-REQ-117: why frames are timed by their arrival instead of by when ffmpeg grabbed them. */
+  frameClockReason?: string;
+  /** LBA-REQ-117: the first frame timed by its arrival after ffmpeg's grab times were refused; the frames before it keep their grab times. */
+  frameClockFallbackFrame?: number;
 }
+
+/**
+ * LBA-REQ-117: what a capture's frame times are. `recorder`: the time ffmpeg grabbed each frame from the screen.
+ * `arrival`: the time each frame's PNG reached the extension, some frames after the grab. `recording`: a GNOME
+ * Wayland frame's timestamp in the recording, counted from the capture's start.
+ */
+export type CaptureFrameClock = 'recorder' | 'arrival' | 'recording';
 
 export const CAPTURE_SOURCES = ['ffmpeg-gdigrab', 'ffmpeg-x11grab', 'gnome-shell-screencast', 'ffmpeg-lavfi-testsrc'] as const;
 export type CaptureSource = (typeof CAPTURE_SOURCES)[number];
@@ -79,11 +92,26 @@ export function waylandFrameTimes(text: string): number[] {
   });
 }
 
-/** LBA-REQ-112: the rate a capture achieved, from its frames' arrival times: intervals over elapsed seconds, or null below two frames. */
-export function achievedFramesPerSecond(arrivalMs: readonly number[]): number | null {
-  if (arrivalMs.length < 2) return null;
-  const elapsedMs = arrivalMs[arrivalMs.length - 1] - arrivalMs[0];
-  return elapsedMs > 0 ? ((arrivalMs.length - 1) * 1000) / elapsedMs : null;
+/** LBA-REQ-117: the file in a run folder where ffmpeg lists the time it grabbed each frame of a piped capture. */
+export const FRAME_GRAB_TIMES_FILE = 'frame-grab-times.txt';
+
+/** LBA-REQ-117: the time base, in ticks per second, of the integer `pts` ffmpeg lists in FRAME_GRAB_TIMES_FILE. */
+export const FRAME_GRAB_TIME_BASE = 1_000_000;
+
+/**
+ * LBA-REQ-117: whether an ffmpeg can list each frame's grab time as the frame passes, from what
+ * `<ffmpeg> -hide_banner -h filter=metadata` prints: its `metadata` filter needs the `direct` option (ffmpeg 4.3 and
+ * later), which writes each line at once instead of when a buffer fills.
+ */
+export function ffmpegFrameGrabTimesSupported(metadataHelp: string): boolean {
+  return /^\s+direct\s+</m.test(metadataHelp);
+}
+
+/** LBA-REQ-112: the rate a capture achieved, from its frames' times (LBA-REQ-117): intervals over elapsed seconds, or null below two frames. */
+export function achievedFramesPerSecond(frameMs: readonly number[]): number | null {
+  if (frameMs.length < 2) return null;
+  const elapsedMs = frameMs[frameMs.length - 1] - frameMs[0];
+  return elapsedMs > 0 ? ((frameMs.length - 1) * 1000) / elapsedMs : null;
 }
 
 export function desktopCaptureInterval(value: unknown): number {
@@ -186,6 +214,13 @@ export function ffmpegCaptureArgsForPlatform(
  * LBA-REQ-109: the same capture, streaming PNG frames to stdout so the extension's RAM ring writes the files.
  * LBA-REQ-112: `passthrough` (from ffmpegPassthroughArgs) makes ffmpeg write only the frames it grabbed, so a host
  * that cannot reach the maximum gives fewer frames instead of copies.
+ * LBA-REQ-117: with `grabTimes`, ffmpeg also lists each frame's grab time in FRAME_GRAB_TIMES_FILE, a name relative
+ * to the run folder ffmpeg runs in, before it writes the frame's PNG. gdigrab and x11grab stamp each frame with the
+ * wall clock in microseconds as they take it: `-copyts` keeps that stamp, `settb` lists it as an integer `pts` in
+ * microseconds (`pts_time` has too few digits), and `direct` writes each line at once. `-enc_time_base` keeps the
+ * microseconds up to the PNG encoder, so two frames in one 1/maximum slot are not reported as non-monotonic. The list
+ * is made before ffmpeg's rate conversion, which at a constant rate adds and drops frames, so `grabTimes` needs
+ * `passthrough` to keep one listed time per frame written.
  */
 export function ffmpegPipeCaptureArgsForPlatform(
   platform: NodeJS.Platform,
@@ -194,9 +229,20 @@ export function ffmpegPipeCaptureArgsForPlatform(
   frameIntervalSeconds?: number,
   maxFps: number = DEFAULT_CAPTURE_MAX_FPS,
   passthrough: readonly string[] = [],
+  grabTimes = false,
 ): string[] {
   const args = ffmpegCaptureArgsForPlatform(platform, 'pipe:1', env, x11VideoSize, frameIntervalSeconds, maxFps);
-  return [...args.slice(0, -1), ...passthrough, '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'];
+  if (grabTimes && passthrough.length === 0) throw new Error('ffmpeg can list each frame\'s grab time only with its passthrough option, which keeps one listed time per frame written');
+  const timed = grabTimes
+    ? [
+      '-copyts',
+      '-vf',
+      `settb=1/${FRAME_GRAB_TIME_BASE},metadata=mode=add:key=lba_frame:value=1,metadata=mode=print:key=lba_frame:direct=1:file=${FRAME_GRAB_TIMES_FILE}`,
+      '-enc_time_base',
+      `1/${FRAME_GRAB_TIME_BASE}`,
+    ]
+    : [];
+  return [...args.slice(0, -1), ...passthrough, ...timed, '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'];
 }
 
 /** The desktop frame-sequence capture argv (gdigrab on Windows, x11grab on Xorg) at an ffmpeg `-framerate` value. */

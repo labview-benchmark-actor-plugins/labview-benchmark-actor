@@ -23,6 +23,7 @@ const {
   captureMaxFps,
   captureMetadataForPlatform,
   ffmpegCaptureArgsForPlatform,
+  ffmpegFrameGrabTimesSupported,
   ffmpegPassthroughArgs,
   ffmpegPipeCaptureArgsForPlatform,
   gnomeScreencastScript,
@@ -114,6 +115,41 @@ assert.deepEqual(
   ['-y', '-f', 'gdigrab', '-framerate', '12.5', '-i', 'desktop', '-fps_mode', 'passthrough', '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'],
 );
 assert.deepEqual(ffmpegCaptureArgsForPlatform('win32', 'f-%05d.png', {}, undefined, undefined, 1.3).slice(0, 5), ['-y', '-f', 'gdigrab', '-framerate', '1.3']);
+// LBA-REQ-117 (#19): an ffmpeg whose metadata filter has the direct option (4.3 and later) lists each frame's grab time,
+// as an integer pts in microseconds of the wall clock, in frame-grab-times.txt in the folder it runs in, before it
+// writes the frame; without the option the arguments are exactly as before.
+const listsGrabTimes = ['-copyts', '-vf', 'settb=1/1000000,metadata=mode=add:key=lba_frame:value=1,metadata=mode=print:key=lba_frame:direct=1:file=frame-grab-times.txt', '-enc_time_base', '1/1000000'];
+assert.deepEqual(
+  ffmpegPipeCaptureArgsForPlatform('win32', {}, undefined, undefined, 12, ['-fps_mode', 'passthrough'], true),
+  ['-y', '-f', 'gdigrab', '-framerate', '12', '-i', 'desktop', '-fps_mode', 'passthrough', ...listsGrabTimes, '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'],
+);
+assert.deepEqual(
+  ffmpegPipeCaptureArgsForPlatform('linux', { DISPLAY: ':1', XDG_SESSION_TYPE: 'x11' }, '1920x1080', 60, undefined, ['-vsync', 'passthrough'], true),
+  ['-y', '-f', 'x11grab', '-framerate', '1/60', '-video_size', '1920x1080', '-draw_mouse', '0', '-i', ':1', '-vsync', 'passthrough', ...listsGrabTimes, '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'],
+);
+assert.deepEqual(
+  ffmpegPipeCaptureArgsForPlatform('win32', {}, undefined, undefined, 12.5, ['-fps_mode', 'passthrough'], false),
+  ['-y', '-f', 'gdigrab', '-framerate', '12.5', '-i', 'desktop', '-fps_mode', 'passthrough', '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'],
+);
+// The times are listed before ffmpeg's rate conversion: only passthrough keeps one listed time per frame written.
+assert.throws(() => ffmpegPipeCaptureArgsForPlatform('win32', {}, undefined, undefined, 12, [], true), /^Error: ffmpeg can list each frame's grab time only with its passthrough option/);
+const metadataHelp = (indent, options) => [
+  'Filter metadata',
+  '  Manipulate video frame metadata.',
+  'metadata AVOptions:',
+  ...options.map(([name, type, help]) => `${indent}${name.padEnd(18)}${type.padEnd(13)}..FV....... ${help}`),
+  '',
+  "This filter has support for timeline through the 'enable' option.",
+].join('\n');
+const fileOption = ['file', '<string>', 'set file where to print metadata information'];
+const directOption = ['direct', '<boolean>', 'reduce buffering when printing to user-set file or pipe (default false)'];
+assert.equal(ffmpegFrameGrabTimesSupported(metadataHelp('   ', [fileOption, directOption])), true, 'ffmpeg 8 indents its options by three spaces');
+assert.equal(ffmpegFrameGrabTimesSupported(metadataHelp('  ', [fileOption, directOption])), true, 'ffmpeg 4.4 indents them by two');
+assert.equal(ffmpegFrameGrabTimesSupported(metadataHelp('  ', [fileOption])), false, 'ffmpeg 4.2 and earlier have no direct option');
+assert.equal(ffmpegFrameGrabTimesSupported(metadataHelp('   ', [fileOption, ['directory', '<string>', 'not the direct option']])), false);
+assert.equal(ffmpegFrameGrabTimesSupported(metadataHelp('   ', [['file', '<string>', 'set file, direct to disk']])), false);
+assert.equal(ffmpegFrameGrabTimesSupported("Unknown filter 'metadata'.\n"), false);
+assert.equal(ffmpegFrameGrabTimesSupported(''), false, 'an ffmpeg that cannot say lists no grab times');
 assert.deepEqual(ffmpegCaptureArgsForPlatform('win32', 'f-%05d.png', {}, undefined, undefined, 240).slice(0, 5), ['-y', '-f', 'gdigrab', '-framerate', '240']);
 assert.throws(() => ffmpegCaptureArgsForPlatform('win32', 'f-%05d.png', {}, undefined, undefined, 0.5), /captureMaxFps/);
 assert.match(gnomeScreencastScript(12.5), /framerate: new GLib\.Variant\("i", 13\)/);

@@ -2,7 +2,8 @@
  * LBA-REQ-109 (#3 slice 2): a capture streams through RAM before it reaches the drive.
  *
  * ffmpeg writes PNG frames to its stdout. Each frame is copied once into one preallocated ring (the mprr long-packet
- * ring, see experiments/mprr-ring and ADR-0005) and gets a short packet with its index and arrival time. A drain
+ * ring, see experiments/mprr-ring and ADR-0005) and gets a short packet with its index, its time (when ffmpeg grabbed
+ * it, LBA-REQ-117, or else its arrival) and its arrival tick. A drain
  * writes the oldest frame to its file while later frames keep arriving, so a slow or stalled drive uses ring space
  * instead of losing frames. A frame that does not fit in the ring is deferred: its short packet is kept and its PNG
  * is not written (mprr policy: short-packet continuity before long-packet completeness).
@@ -190,7 +191,7 @@ export interface FrameFileWriter {
   write(file: string, data: Uint8Array, epochMs: number): Promise<void>;
 }
 
-/** Write to `<file>.tmp`, stamp the frame's arrival time as its mtime, then rename: a frame file is whole or absent. */
+/** Write to `<file>.tmp`, stamp the frame's time (LBA-REQ-117) as its mtime, then rename: a frame file is whole or absent. */
 export const nodeFrameFileWriter: FrameFileWriter = {
   async write(file, data, epochMs) {
     const tmp = `${file}.tmp`;
@@ -206,7 +207,9 @@ export interface CaptureShortPacket {
   /** LBA-REQ-111: the frame's stream (its PNG format), numbered from 0 in order of first appearance. */
   stream: number;
   file: string | null;
+  /** The frame's arrival, in 100 ns ticks of the ring's monotonic clock: for ordering and drain diagnostics. */
   timingTicks64: string;
+  /** LBA-REQ-117: the frame's time in epoch ms, from the frameTime option (when ffmpeg grabbed it), else its arrival. */
   epochMs: number;
   bytes: number;
   written: boolean;
@@ -305,6 +308,12 @@ export interface CaptureRingOptions {
    * a frame has reached the drive and left the ring; an exception thrown here is ignored.
    */
   onBacklogChange?: () => void;
+  /**
+   * LBA-REQ-117: the time of frame `frameIndex` (from 1), which arrived at `arrivalEpochMs`, in epoch ms: its packet's
+   * epochMs, its stream header's firstEpochMs and its file's mtime. Called once per frame taken, in frame order.
+   * Without it, or when it throws or gives no finite time, the frame keeps its arrival time.
+   */
+  frameTime?: (frameIndex: number, arrivalEpochMs: number) => number;
 }
 
 /** A stop ask (ffmpeg `q`, or SIGINT) gets this long before the recorder is killed. */
@@ -397,6 +406,7 @@ export class CaptureRing {
   private readonly maxStreams: number;
   private readonly onFrameWritten?: (packet: CaptureShortPacket, bytes: Uint8Array, stream: CaptureStreamHeader) => void;
   private readonly onBacklogChange?: () => void;
+  private readonly frameTime?: (frameIndex: number, arrivalEpochMs: number) => number;
   private head = 0;
   private tail = 0;
   private frameStart = 0;
@@ -447,6 +457,7 @@ export class CaptureRing {
     this.maxStreams = options.maxStreams ?? CAPTURE_MAX_STREAMS;
     this.onFrameWritten = options.onFrameWritten;
     this.onBacklogChange = options.onBacklogChange;
+    this.frameTime = options.frameTime;
   }
 
   /** Feed bytes from ffmpeg's stdout. */
@@ -581,10 +592,11 @@ export class CaptureRing {
     }
     const frameIndex = this.nextIndex;
     this.nextIndex += 1;
+    const frameEpochMs = this.frameTimeOf(frameIndex, epochMs);
     if (stream === undefined) {
       stream = this.streams.length;
       this.streamOfFormat.set(key, stream);
-      const header: CaptureStreamHeader = { record: 'stream', stream, ...format, firstFrameIndex: frameIndex, firstEpochMs: epochMs };
+      const header: CaptureStreamHeader = { record: 'stream', stream, ...format, firstFrameIndex: frameIndex, firstEpochMs: frameEpochMs };
       this.streams.push(header);
       const { record: _record, ...summary } = header;
       this.streamSummaries.push({ ...summary, framesReceived: 0, framesWritten: 0 });
@@ -595,7 +607,7 @@ export class CaptureRing {
       stream,
       file: this.dropping ? null : frameFileName(frameIndex),
       timingTicks64: ticks.toString(),
-      epochMs,
+      epochMs: frameEpochMs,
       bytes: this.frameBytes,
       written: false,
     };
@@ -619,6 +631,17 @@ export class CaptureRing {
 
   private packetsWaiting(): number {
     return this.waiting.length - this.waitingHead + this.logLines.length + this.logInFlight;
+  }
+
+  /** LBA-REQ-117: the frame's time from the frameTime option, or its arrival time. */
+  private frameTimeOf(frameIndex: number, arrivalEpochMs: number): number {
+    if (this.frameTime === undefined) return arrivalEpochMs;
+    try {
+      const epochMs = this.frameTime(frameIndex, arrivalEpochMs);
+      return Number.isFinite(epochMs) ? epochMs : arrivalEpochMs;
+    } catch {
+      return arrivalEpochMs;
+    }
   }
 
   /**
